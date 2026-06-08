@@ -12,5 +12,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "UDP2Mic"
+rootProject.name = "UDP2CAL"
 include(":app")

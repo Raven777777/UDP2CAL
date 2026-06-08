@@ -23,7 +23,7 @@ typedef struct {
 } EncoderState;
 
 JNIEXPORT jlong JNICALL
-Java_com_udp2mic_app_native_OpusNative_encoderCreate(
+Java_com_udp2cal_app_native_OpusNative_encoderCreate(
     JNIEnv* env, jclass clazz, jint sampleRate, jint bitrate,
     jint complexity, jint signalType, jint bandwidth,
     jint dtx, jint vbr, jint fec, jint packetLoss, jint vbrConstraint) {
@@ -68,7 +68,7 @@ Java_com_udp2mic_app_native_OpusNative_encoderCreate(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_udp2mic_app_native_OpusNative_encoderEncodeTo(
+Java_com_udp2cal_app_native_OpusNative_encoderEncodeTo(
     JNIEnv* env, jclass clazz, jlong handle, jshortArray pcmData,
     jbyteArray dest, jint offset) {
 
@@ -123,7 +123,7 @@ Java_com_udp2mic_app_native_OpusNative_encoderEncodeTo(
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_udp2mic_app_native_OpusNative_encoderEncode(
+Java_com_udp2cal_app_native_OpusNative_encoderEncode(
     JNIEnv* env, jclass clazz, jlong handle, jshortArray pcmData) {
 
     if (handle == 0) return NULL;
@@ -157,14 +157,14 @@ Java_com_udp2mic_app_native_OpusNative_encoderEncode(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_udp2mic_app_native_OpusNative_encoderGetFrameSize(
+Java_com_udp2cal_app_native_OpusNative_encoderGetFrameSize(
     JNIEnv* env, jclass clazz, jlong handle) {
     if (handle == 0) return 0;
     return ((EncoderState*)(uintptr_t)handle)->frame_size;
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_udp2mic_app_native_OpusNative_encoderUpdate(
+Java_com_udp2cal_app_native_OpusNative_encoderUpdate(
     JNIEnv* env, jclass clazz, jlong handle,
     jint complexity, jint signalType, jint bandwidth,
     jint dtx, jint vbr, jint bitrate,
@@ -197,7 +197,7 @@ Java_com_udp2mic_app_native_OpusNative_encoderUpdate(
 }
 
 JNIEXPORT void JNICALL
-Java_com_udp2mic_app_native_OpusNative_encoderDestroy(
+Java_com_udp2cal_app_native_OpusNative_encoderDestroy(
     JNIEnv* env, jclass clazz, jlong handle) {
     if (handle == 0) return;
     EncoderState* state = (EncoderState*)(uintptr_t)handle;
