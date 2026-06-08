@@ -1,4 +1,4 @@
-package com.udp2mic.app
+package com.udp2cal.app
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType

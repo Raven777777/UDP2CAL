@@ -1,4 +1,4 @@
-﻿package com.udp2mic.app.native
+package com.udp2cal.app.native
 
 object OpusNative {
     init {

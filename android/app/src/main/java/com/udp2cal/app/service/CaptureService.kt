@@ -1,4 +1,4 @@
-package com.udp2mic.app.service
+package com.udp2cal.app.service
 
 import android.app.*
 import android.content.Context
@@ -6,17 +6,21 @@ import android.content.Intent
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.udp2mic.app.DiscoveryManager
-import com.udp2mic.app.Prefs
-import com.udp2mic.app.Udp2MicProtocol
-import com.udp2mic.app.UdpSender
-import com.udp2mic.app.native.OpusEncoder
+import java.net.DatagramPacket
+import com.udp2cal.app.AudioPlayer
+import com.udp2cal.app.DiscoveryManager
+import com.udp2cal.app.Prefs
+import com.udp2cal.app.Udp2CalProtocol
+import com.udp2cal.app.UdpSender
+import com.udp2cal.app.native.OpusDecoder as ReverseOpusDecoder
+import com.udp2cal.app.native.OpusEncoder
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,7 +33,10 @@ class CaptureService : Service() {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     @Volatile private var captureJob: Job? = null
+    private var reverseAudioJob: Job? = null
     private var hasNewCapture = false
+    /** 模式切换标记：true 时 finally 保留网络层和反向解码器 */
+    @Volatile private var isModeRestart = false
 
     private val _status = MutableStateFlow(CaptureStatus())
     val status: StateFlow<CaptureStatus> = _status.asStateFlow()
@@ -39,6 +46,9 @@ class CaptureService : Service() {
     private var udpSender: UdpSender? = null
     /** 音频帧通道引用，用于 stopCapture 时强制关闭 */
     private var audioChannel: Channel<ShortArray>? = null
+    /** 反向音频（PC→Phone） */
+    private var reverseDecoder: ReverseOpusDecoder? = null
+    private var audioPlayer: AudioPlayer? = null
 
     private data class CaptureParams(
         val sampleRateHz: Int, val bitrateKbps: Int, val targetIp: String, val targetPort: Int,
@@ -51,6 +61,8 @@ class CaptureService : Service() {
         const val MIC_RAW = "MIC直出"                    // 裸麦克风，硬件降噪关闭
         const val SYSTEM_NS = "系统硬件降噪"              // VOICE_COMMUNICATION，安卓系统原生降噪
         const val SYSTEM_NS_FALLBACK = "系统硬件降噪(已回退MIC)" // VOICE_COMMUNICATION失败，回退MIC
+        const val AEC_ENABLED = " + AEC已启用"
+        const val AEC_UNAVAILABLE = " + AEC不可用"
     }
 
     data class CaptureStatus(
@@ -63,7 +75,10 @@ class CaptureService : Service() {
         val opusMode: String = "",               // "语音模式" / "全频模式"
         val errorMsg: String = "",
         val connected: Boolean = false,          // P2P 独占连接状态
-        val deviceId: String = ""                // 本机设备 ID
+        val deviceId: String = "",               // 本机设备 ID
+        val reverseAudio: Boolean = false,       // 反向串流是否活跃
+        val reverseBitrateKbps: Float = 0f,      // 反向串流码率
+        val reverseBw: String = ""               // 反向串流音频带宽
     )
 
     inner class LocalBinder : Binder() { fun getService(): CaptureService = this@CaptureService }
@@ -79,6 +94,14 @@ class CaptureService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // 动态更新通知栏状态
+        serviceScope.launch {
+            _status.collect {
+                try {
+                    startForeground(1, buildNotification())
+                } catch (_: Exception) {}
+            }
+        }
         return START_STICKY
     }
 
@@ -90,6 +113,7 @@ class CaptureService : Service() {
             return
         }
         pendingRestart = null
+        isModeRestart = false
         doStartCapture(sampleRateHz, bitrateKbps, targetIp, targetPort, testTone)
     }
 
@@ -106,7 +130,7 @@ class CaptureService : Service() {
         testTone: Boolean
     ) {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UDP2Mic:Capture")
+        val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UDP2CAL:Capture")
         try { wakeLock.acquire(10 * 60 * 1000L) } catch (_: Exception) {}
 
         hasNewCapture = true
@@ -117,11 +141,16 @@ class CaptureService : Service() {
             _status.value = _status.value.copy(isRunning = true, errorMsg = "")
 
             try {
-                udpSender = UdpSender(targetIp, targetPort)
-                if (!udpSender!!.connect()) {
-                    _status.value = _status.value.copy(isRunning = false, errorMsg = "网络连接失败")
-                    stopSelf()
-                    return@launch
+                if (isModeRestart && udpSender != null) {
+                    // 模式切换：复用已有 UdpSender，不发新 CONNECT（端口不变）
+                    Log.i(TAG, "🔄 模式切换，复用已有 UdpSender")
+                } else {
+                    udpSender = UdpSender(targetIp, targetPort)
+                    if (!udpSender!!.connect()) {
+                        _status.value = _status.value.copy(isRunning = false, errorMsg = "网络连接失败")
+                        stopSelf()
+                        return@launch
+                    }
                 }
                 encoder = OpusEncoder(sampleRateHz, bitrateKbps).also {
                     it.deviceId = udpSender!!.getDeviceId() ?: DiscoveryManager.getOrCreateDeviceId()
@@ -156,7 +185,7 @@ class CaptureService : Service() {
 
                     _status.value = _status.value.copy(isRunning = true)
 
-                    val sendBuffer = ByteArray(Udp2MicProtocol.MAX_PACKET)
+                    val sendBuffer = ByteArray(Udp2CalProtocol.MAX_PACKET)
 
                     while (isActive) {
                         for (i in 0 until frameSize) {
@@ -248,11 +277,51 @@ class CaptureService : Service() {
                     val readSize = frameSize * 2
                     audioRecord?.startRecording()
 
+                    // ═══ 启用安卓原生 AEC（声学回声消除）═══
+                    if (startIsVoiceMode && AcousticEchoCanceler.isAvailable()) {
+                        try {
+                            val aec = AcousticEchoCanceler.create(audioRecord!!.audioSessionId)
+                            if (aec != null) {
+                                aec.enabled = true
+                                audioSourceLabel += AudioSourceLabel.AEC_ENABLED
+                                Log.i(TAG, "AEC 已启用")
+                            } else {
+                                audioSourceLabel += AudioSourceLabel.AEC_UNAVAILABLE
+                            }
+                        } catch (e: Exception) {
+                            audioSourceLabel += AudioSourceLabel.AEC_UNAVAILABLE
+                            Log.w(TAG, "AEC create 失败", e)
+                        }
+                    } else {
+                        audioSourceLabel += if (startIsVoiceMode) AudioSourceLabel.AEC_UNAVAILABLE else ""
+                    }
+
+                    // ═══ 初始化反向音频（PC→Phone 解码+播放，立体声）═══
+                    if (reverseDecoder == null) {
+                        // 首次创建解码器（模式切换时复用旧解码器）
+                        reverseDecoder = ReverseOpusDecoder(sampleRateHz, channels = 2).also {
+                            if (!it.start()) {
+                                Log.w(TAG, "反向音频解码器初始化失败，继续运行")
+                            }
+                        }
+                    }
+                    // 每次采集启动都重建 AudioPlayer（确保路由/声道与新模式一致）
+                    audioPlayer = AudioPlayer(this@CaptureService).also { player ->
+                        val aecSessionId = (audioRecord?.audioSessionId ?: 0)
+                        if (!player.start(aecSessionId, startIsVoiceMode)) {
+                            Log.w(TAG, "反向音频播放器初始化失败，继续运行")
+                        } else {
+                            if (player.isVoiceCommActive) {
+                                audioSourceLabel += " [AEC管线]"
+                            }
+                        }
+                    }
+
                 _status.value = _status.value.copy(
                     isRunning = true,
                     audioSource = audioSourceLabel,
                     connected = false,      // 尚未收到 CONNECT_ACK，不乐观标记连接
-                    deviceId = Udp2MicProtocol.deviceIdToString(DiscoveryManager.getOrCreateDeviceId())
+                    deviceId = Udp2CalProtocol.deviceIdToString(DiscoveryManager.getOrCreateDeviceId())
                 )
 
                     // ── 音频帧通道（容量 3：无需无限增长，又提供足够并行度）──
@@ -261,8 +330,8 @@ class CaptureService : Service() {
 
                     // ── 乒乓发送缓冲区：2 个轮流使用，防止上一帧 send 未完成时被 encodeTo 覆盖 ──
                     val sendBuffers = arrayOf(
-                        ByteArray(Udp2MicProtocol.MAX_PACKET),
-                        ByteArray(Udp2MicProtocol.MAX_PACKET)
+                        ByteArray(Udp2CalProtocol.MAX_PACKET),
+                        ByteArray(Udp2CalProtocol.MAX_PACKET)
                     )
                     var bufIndex = 0
 
@@ -307,23 +376,38 @@ class CaptureService : Service() {
                         var reconnectCounter = 0
                         val RECONNECT_INTERVAL = 50 // ~1秒(20ms每帧)
                         var p2pConnected = false // 初始未连接，收到 ACK 后方可发包
+                        var reverseJob: Job? = null
+
+                        // 模式重启时：如果有任何历史 ACK，立即恢复连接
+                        if ((udpSender?.getLastAckTime() ?: 0L) > 0) {
+                            p2pConnected = true
+                            _status.value = _status.value.copy(connected = true, errorMsg = "")
+                            reverseJob = launchReverseAudio()
+                            reverseAudioJob = reverseJob
+                        }
 
                         for (frame in ch) {
                             // ── 非阻塞漏极: 每帧检查 ACK ──
                             if (udpSender?.drainAck() == true && !p2pConnected) {
                                 p2pConnected = true
                                 _status.value = _status.value.copy(connected = true, errorMsg = "")
+                                // 连接确认后启动反向音频协程（独立 socket，不干扰正向）
+                                reverseJob = launchReverseAudio()
+                                reverseAudioJob = reverseJob
                             }
 
-                            // ── 保活 CONNECT: 每5秒发送（无论连接状态）──
+                            // ── 保活 CONNECT：持续发送（Win 端对异设备静默拒绝，不影响已有连接）──
                             reconnectCounter++
                             if (reconnectCounter >= RECONNECT_INTERVAL) {
                                 reconnectCounter = 0
                                 try {
                                     val devId = DiscoveryManager.getOrCreateDeviceId()
-                                    val ping = Udp2MicProtocol.buildPacket(
-                                        isAudio = false, msgType = Udp2MicProtocol.TYPE_CONNECT,
-                                        sampleRate = 0, seqNum = 0, deviceId = devId, payload = ByteArray(0)
+                                    // 保活 CONNECT 携带反向端口，使 Win 重启后能正确恢复反向串流
+                                    val revPort = udpSender?.reversePort ?: 0
+                                    val payload = byteArrayOf((revPort shr 8).toByte(), revPort.toByte())
+                                    val ping = Udp2CalProtocol.buildPacket(
+                                        isAudio = false, msgType = Udp2CalProtocol.TYPE_CONNECT,
+                                        sampleRate = 0, seqNum = 0, deviceId = devId, payload = payload
                                     )
                                     udpSender?.send(ping, 0, ping.size)
                                 } catch (_: Exception) {}
@@ -335,7 +419,9 @@ class CaptureService : Service() {
                                 val elapsed = System.currentTimeMillis() - ackTime
                                 if (elapsed > 3000) {
                                     p2pConnected = false
-                                    _status.value = _status.value.copy(connected = false, errorMsg = "已断开（等待重连）")
+                                    reverseJob?.cancel()
+                                    reverseJob = null
+                                    _status.value = _status.value.copy(connected = false, reverseAudio = false, errorMsg = "已断开（等待重连）")
                                 }
                             }
 
@@ -359,6 +445,7 @@ class CaptureService : Service() {
                             val newIsVoiceMode = isVoiceMode()
                             if (newIsVoiceMode != startIsVoiceMode) {
                                 Log.i(TAG, "🔄 Opus信号类型变更(isVoiceMode: $startIsVoiceMode→$newIsVoiceMode)，触发音频源重建")
+                                isModeRestart = true
                                 pendingRestart = CaptureParams(
                                     sampleRateHz, bitrateKbps,
                                     Prefs.targetIp, Prefs.targetPort, testTone
@@ -443,8 +530,21 @@ class CaptureService : Service() {
                 audioRecord = null
                 encoder?.stop()
                 encoder = null
-                try { udpSender?.close() } catch (_: Exception){}
-                udpSender = null
+                if (isModeRestart) {
+                    // 模式切换：保留UdpSender和reverseDecoder，audioPlayer由doStartCapture重建
+                    Log.i(TAG, "🔄 模式切换，保留UdpSender/reverseDecoder")
+                    reverseAudioJob?.cancel()
+                    audioPlayer?.stop()
+                } else {
+                    try { udpSender?.close() } catch (_: Exception){}
+                    udpSender = null
+                    reverseAudioJob?.cancel()
+                    reverseDecoder?.stop()
+                    audioPlayer?.stop()
+                    reverseDecoder = null
+                    audioPlayer = null
+                }
+                isModeRestart = false
                 try { if (wakeLock.isHeld) wakeLock.release() } catch (_: Exception){}
 
                 // ✅ 熔断保护：硬件初始化硬故障（麦克风被占用/不支持/编码器失败）时拒绝无限重启，防止 ANR
@@ -469,6 +569,96 @@ class CaptureService : Service() {
         }
     }
 
+    /** 启动独立协程，在反向 socket 上接收 PC→Phone 音频 */
+    private fun launchReverseAudio(): Job {
+        return serviceScope.launch(Dispatchers.IO) {
+            val revSock = udpSender?.reverseSock ?: return@launch
+            val dec = reverseDecoder ?: return@launch
+            val player = audioPlayer ?: return@launch
+            if (dec.frameSize <= 0) return@launch
+
+            val recvBuf = ByteArray(Udp2CalProtocol.MAX_PACKET)
+            val pkt = DatagramPacket(recvBuf, recvBuf.size)
+            val pcmBuf = ShortArray(dec.pcmBufferSize)
+            var hasAudio = false
+            var lastAudioTime = 0L
+            var byteCount = 0L
+            var lastReport = System.currentTimeMillis()
+            var bandwidthLabel = ""
+
+            Log.i(TAG, "反向音频接收器已启动")
+
+            while (isActive) {
+                try {
+                    revSock.soTimeout = 1000
+                    pkt.length = recvBuf.size
+                    revSock.receive(pkt)
+                    val len = pkt.length
+                    if (len < Udp2CalProtocol.HEADER_SIZE) continue
+
+                    val hdr = Udp2CalProtocol.decodeHeader(
+                        recvBuf.copyOfRange(0, len.coerceAtMost(Udp2CalProtocol.HEADER_SIZE))
+                    ) ?: continue
+
+                    if (!hdr.isAudio || hdr.payloadLen <= 0) continue
+
+                    val plen = hdr.payloadLen.coerceAtMost(len - Udp2CalProtocol.HEADER_SIZE)
+                    val ns = dec.decode(recvBuf, Udp2CalProtocol.HEADER_SIZE, plen, pcmBuf)
+                    if (ns > 0) {
+                        player.write(pcmBuf, 0, ns)
+                        lastAudioTime = System.currentTimeMillis()
+                        byteCount += len
+
+                        if (!hasAudio) {
+                            hasAudio = true
+                            // 从 header 估算带宽
+                            bandwidthLabel = estimateBandwidth(hdr.sampleRate)
+                            _status.value = _status.value.copy(
+                                reverseAudio = true,
+                                reverseBw = bandwidthLabel
+                            )
+                        }
+                    }
+
+                    // 每秒更新反向码率
+                    val now = System.currentTimeMillis()
+                    if (now - lastReport >= 1000 && hasAudio) {
+                        val kbps = (byteCount * 8f) / (now - lastReport)
+                        _status.value = _status.value.copy(reverseBitrateKbps = kbps)
+                        byteCount = 0
+                        lastReport = now
+                    }
+                } catch (_: java.net.SocketTimeoutException) {
+                    // 3 秒无反向音频 → 同步断开状态
+                    if (hasAudio && System.currentTimeMillis() - lastAudioTime > 3000) {
+                        hasAudio = false
+                        _status.value = _status.value.copy(reverseAudio = false)
+                    }
+                    continue
+                } catch (_: Exception) {
+                    if (!isActive) break
+                }
+            }
+
+            Log.i(TAG, "反向音频接收器已停止")
+        }
+    }
+
+    /** 从 Opus 采样率编码推断带宽标签 */
+    private fun estimateBandwidth(sampleRateId: Byte): String {
+        val hz = Udp2CalProtocol.sampleRateToHz(sampleRateId)
+        // PC 端始终发送立体声，固定附加 "立体声" 标识
+        val base = when (hz) {
+            8000 -> "NB 8kHz"
+            12000 -> "MB 12kHz"
+            16000 -> "WB 16kHz"
+            24000 -> "SWB 24kHz"
+            48000 -> "FB 48kHz"
+            else -> "${hz / 1000}kHz"
+        }
+        return "$base 立体声"
+    }
+
     fun stopCapture() {
         pendingRestart = null
         hasNewCapture = false
@@ -478,17 +668,41 @@ class CaptureService : Service() {
         audioChannel = null
         captureJob?.cancel()
         captureJob = null
-        _status.value = _status.value.copy(connected = false)
+        reverseAudioJob?.cancel()
+        reverseAudioJob = null
+        _status.value = _status.value.copy(connected = false, reverseAudio = false)
     }
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel("udp2mic_capture", "采集服务", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }
+                NotificationChannel("udp2cal_capture", "采集服务", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }
             )
         }
     }
-    private fun buildNotification(): Notification = NotificationCompat.Builder(this, "udp2mic_capture").setContentTitle("UDP2Mic 采集运行中").setSmallIcon(android.R.drawable.ic_btn_speak_now).setOngoing(true).build()
-    override fun onDestroy() { stopCapture(); serviceScope.cancel(); super.onDestroy() }
+    private fun buildNotification(): Notification {
+        val status = _status.value
+        // 通知栏摘要（保持简洁，不显示实时码率）
+        val modeLabel = if (status.opusMode.contains("语音")) "语音" else "音乐"
+        val audioLabel = when {
+            status.audioSource.contains("AEC已启用") -> "NS+AGC+AEC"
+            status.audioSource.contains("硬件降噪") -> "NS+AGC"
+            else -> "MIC-Direct"
+        }
+        val connStr = if (status.connected) "已连接" else "等待连接"
+        return NotificationCompat.Builder(this, "udp2cal_capture")
+            .setContentTitle("UDP2CAL")
+            .setContentText("$connStr · $modeLabel $audioLabel")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .build()
+    }
+    override fun onDestroy() {
+        stopCapture()
+        reverseDecoder?.stop()
+        audioPlayer?.stop()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
 
     /**
      * 固定容量 ShortArray 对象复用池

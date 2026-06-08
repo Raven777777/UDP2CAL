@@ -1,4 +1,4 @@
-package com.udp2mic.app
+package com.udp2cal.app
 
 import android.app.Activity
 import android.Manifest
@@ -30,7 +30,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.udp2mic.app.service.CaptureService
+import com.udp2cal.app.service.CaptureService
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -144,6 +144,10 @@ fun MainScreen(
     var vbrMode by remember { mutableStateOf("") }
     var connected by remember { mutableStateOf(false) }
     var deviceId by remember { mutableStateOf("") }
+    // 反向串流状态
+    var reverseAudio by remember { mutableStateOf(false) }
+    var reverseBitrateKbps by remember { mutableStateOf(0f) }
+    var reverseBw by remember { mutableStateOf("") }
     // 设备发现列表
     var showDeviceDialog by remember { mutableStateOf(false) }
     var discoveredDevices by remember { mutableStateOf<List<DiscoveryManager.DiscoverResult>>(emptyList()) }
@@ -160,6 +164,9 @@ fun MainScreen(
             vbrMode = status.vbrMode
             connected = status.connected
             deviceId = status.deviceId
+            reverseAudio = status.reverseAudio
+            reverseBitrateKbps = status.reverseBitrateKbps
+            reverseBw = status.reverseBw
         }
     }
 
@@ -168,7 +175,7 @@ fun MainScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("UDP2Mic", fontSize = 22.sp, color = Color(0xFF00E676))
+        Text("UDP2CAL", fontSize = 22.sp, color = Color(0xFF00E676))
 
         OutlinedTextField(value = targetIp, onValueChange = { targetIp = it },
             label = { Text("目标 IP") }, singleLine = true,
@@ -301,6 +308,48 @@ fun MainScreen(
                     Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
                         Text("VBR模式", fontSize = 13.sp, color = Color(0xFFAAAAAA))
                         Text(vbrMode.ifEmpty { "—" }, fontSize = 13.sp, color = Color(0xFFB0B0B0))
+                    }
+                }
+            }
+
+            // ── 反向串流状态卡片 ──
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A2E)),
+                shape = MaterialTheme.shapes.medium
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                        Text("反向串流 (PC→Phone)", fontSize = 13.sp, color = Color(0xFF888888))
+                        Text(if (reverseAudio) "● 活跃" else "● 等待中",
+                            fontSize = 11.sp,
+                            color = if (reverseAudio) Color(0xFF00E676) else Color(0xFF666666))
+                    }
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                        Text("码率", fontSize = 13.sp, color = Color(0xFFAAAAAA))
+                        Text(
+                            if (reverseAudio && reverseBitrateKbps > 0f)
+                                "%.1fkbps".format(reverseBitrateKbps)
+                            else if (reverseAudio)
+                                "解码中..."
+                            else
+                                "—",
+                            fontSize = 13.sp,
+                            color = if (reverseBitrateKbps > 0f) Color(0xFF00E676) else Color(0xFF888888)
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                        Text("音频带宽", fontSize = 13.sp, color = Color(0xFFAAAAAA))
+                        Text(
+                            if (reverseAudio && reverseBw.isNotEmpty())
+                                reverseBw
+                            else if (reverseAudio)
+                                "等待数据..."
+                            else
+                                "—",
+                            fontSize = 13.sp,
+                            color = Color.White
+                        )
                     }
                 }
             }

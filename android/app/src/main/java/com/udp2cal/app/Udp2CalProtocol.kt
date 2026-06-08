@@ -1,7 +1,7 @@
-﻿package com.udp2mic.app
+package com.udp2cal.app
 
 /**
- * UDP2Mic UDP私有协议编解码 (Kotlin实现)
+ * UDP2CAL UDP私有协议编解码 (Kotlin实现)
  *
  * ## v2 统一协议 (15字节包头 + 负载)
  * 音频数据包和控制消息共用同一包头格式，所有包携带设备 ID 实现 1对1 P2P 过滤。
@@ -17,7 +17,7 @@
  *
  * 与Rust端 protocol/protocol.rs 100%对齐
  */
-object Udp2MicProtocol {
+object Udp2CalProtocol {
     const val HEADER_SIZE = 15
     const val MAX_PAYLOAD = 1472
     const val MAX_PACKET = HEADER_SIZE + MAX_PAYLOAD

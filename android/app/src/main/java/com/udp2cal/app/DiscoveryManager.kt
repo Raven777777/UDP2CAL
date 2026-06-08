@@ -1,4 +1,4 @@
-package com.udp2mic.app
+package com.udp2cal.app
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -28,9 +28,9 @@ object DiscoveryManager {
             socket.soTimeout = 500
 
             val deviceId = getOrCreateDeviceId()
-            val reqPacket = Udp2MicProtocol.buildPacket(
+            val reqPacket = Udp2CalProtocol.buildPacket(
                 isAudio = false,
-                msgType = Udp2MicProtocol.TYPE_DISCOVER_REQ,
+                msgType = Udp2CalProtocol.TYPE_DISCOVER_REQ,
                 sampleRate = 0,
                 seqNum = 0,
                 deviceId = deviceId,
@@ -48,11 +48,11 @@ object DiscoveryManager {
                         val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
                         socket.receive(recvPacket)
                         val data = recvPacket.data.copyOfRange(0, recvPacket.length)
-                        val hdr = Udp2MicProtocol.decodeHeader(data)
-                        if (hdr != null && hdr.msgType == Udp2MicProtocol.TYPE_DISCOVER_REPLY) {
+                        val hdr = Udp2CalProtocol.decodeHeader(data)
+                        if (hdr != null && hdr.msgType == Udp2CalProtocol.TYPE_DISCOVER_REPLY) {
                             val pcIp = recvPacket.address.hostAddress ?: continue
                             if (results.any { it.ip == pcIp }) continue
-                            val payloadStart = Udp2MicProtocol.HEADER_SIZE
+                            val payloadStart = Udp2CalProtocol.HEADER_SIZE
                             val payloadEnd = payloadStart + hdr.payloadLen
                             if (payloadEnd > data.size) continue
                             val port = if (payloadEnd - payloadStart >= 2) {
@@ -60,9 +60,9 @@ object DiscoveryManager {
                             } else 44044
                             val deviceName = if (payloadEnd - payloadStart > 2) {
                                 String(data, payloadStart + 2, payloadEnd - payloadStart - 2)
-                            } else "UDP2Mic PC"
-                            val resultDeviceId = ByteArray(Udp2MicProtocol.DEVICE_ID_SIZE)
-                            System.arraycopy(hdr.deviceId, 0, resultDeviceId, 0, Udp2MicProtocol.DEVICE_ID_SIZE)
+                            } else "UDP2CAL PC"
+                            val resultDeviceId = ByteArray(Udp2CalProtocol.DEVICE_ID_SIZE)
+                            System.arraycopy(hdr.deviceId, 0, resultDeviceId, 0, Udp2CalProtocol.DEVICE_ID_SIZE)
                             results.add(DiscoverResult(pcIp, port, resultDeviceId, deviceName))
                         }
                     } catch (_: java.net.SocketTimeoutException) {
@@ -80,11 +80,11 @@ object DiscoveryManager {
 
     fun getOrCreateDeviceId(): ByteArray {
         val storedId = Prefs.deviceId
-        if (storedId.isNotEmpty() && storedId.length == Udp2MicProtocol.DEVICE_ID_SIZE * 2) {
+        if (storedId.isNotEmpty() && storedId.length == Udp2CalProtocol.DEVICE_ID_SIZE * 2) {
             try { return hexStringToByteArray(storedId) } catch (_: Exception) {}
         }
-        val newId = Udp2MicProtocol.generateDeviceId()
-        Prefs.deviceId = Udp2MicProtocol.deviceIdToString(newId)
+        val newId = Udp2CalProtocol.generateDeviceId()
+        Prefs.deviceId = Udp2CalProtocol.deviceIdToString(newId)
         return newId
     }
 

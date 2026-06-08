@@ -1,10 +1,10 @@
-package com.udp2mic.app
+package com.udp2cal.app
 
 import android.content.Context
 import android.content.SharedPreferences
 
 object Prefs {
-    private const val NAME = "udp2mic_prefs"
+    private const val NAME = "udp2cal_prefs"
     private lateinit var prefs: SharedPreferences
 
     fun init(ctx: Context) {
