@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>局域网时延测试 · 电脑端</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 0 auto; max-width: 1180px; padding: 20px; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  h2 { font-size: 16px; margin: 24px 0 8px; }
+  .grid { display: grid; grid-template-columns: minmax(280px, 1fr) 340px; gap: 24px; }
+  label { display: block; margin: 8px 0 4px; font-size: 13px; }
+  input, select, button { font: inherit; padding: 6px 8px; }
+  input[type=number] { width: 100%; box-sizing: border-box; }
+  button { cursor: pointer; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  #qr { width: 240px; height: 240px; image-rendering: pixelated; background: #fff; border-radius: 6px; }
+  .card { border: 1px solid #8886; border-radius: 10px; padding: 14px; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #8884; text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { font-weight: 600; }
+  .muted { opacity: 0.75; font-size: 13px; line-height: 1.6; }
+  .pill { display: inline-block; padding: 3px 8px; border-radius: 999px; background: #8883; }
+  .viz-root {
+    color-scheme: light;
+    --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+    --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+    --series-1: #257de0; --series-2: #f47230; --startup: #efefef;
+    border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    background: var(--surface-1); color: var(--text-primary);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .viz-root {
+      color-scheme: dark;
+      --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+      --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+      --series-1: #338ced; --series-2: #e76624; --startup: #383838;
+    }
+  }
+  :root[data-theme="dark"] .viz-root {
+    color-scheme: dark;
+    --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --series-1: #338ced; --series-2: #e76624; --startup: #383838;
+  }
+  .viz-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .legend { display: flex; gap: 16px; font-size: 13px; color: var(--text-secondary); }
+  .legend b { font-weight: 400; }
+  .key { display: inline-block; width: 18px; height: 2px; vertical-align: middle; margin-right: 6px; }
+  .key.max { background: var(--series-1); } .key.p95 { background: var(--series-2); }
+  .mark-controls { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+  .viz-wrap { position: relative; }
+  #chart { width: 100%; height: auto; display: block; }
+  .tooltip { position: absolute; pointer-events: none; z-index: 2; min-width: 150px;
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,0.18); }
+  .tip-row { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+  .tip-row strong { font-variant-numeric: tabular-nums; }
+  .tip-row span { color: var(--text-secondary); }
+  .tip-key { width: 14px; height: 2px; flex: none; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>局域网时延 /  congestion 测试</h1>
+<p><span class="pill" id="phoneState">手机：未连接</span> <span id="runState">未测试</span></p>
+<div class="grid">
+  <div class="card">
+    <h2>测试参数</h2>
+    <label>协议</label>
+    <select id="protocol"><option value="tcp">TCP（WebSocket，可靠）</option><option value="udp">UDP 路径（WebRTC 数据通道，无序不重传）</option></select>
+    <label>DSCP 标记（VoIP EF = 46）</label>
+    <select id="dscp"><option value="0">默认 0</option><option value="46">46 · EF / VoIP 优先</option></select>
+    <label>送达时限（回声 RTT ms，100 = 单程约 50ms）</label><input id="deadline" type="number" min="1" max="1000" value="30">
+    <label>并发流数（1–16）</label><input id="streams" type="number" min="1" max="16" value="4">
+    <label>发包频率（包/秒，100 = 10ms）</label><input id="pps" type="number" min="10" max="2000" value="100">
+    <label>单包载荷字节（16–4096，含 16B 头）</label><input id="size" type="number" min="16" max="4096" value="64">
+    <label>聚包：每个传输帧的逻辑包数（1–16）</label><input id="batch" type="number" min="1" max="16" value="1">
+    <label>时长（秒）</label><input id="duration" type="number" min="1" max="600" value="20">
+    <div class="row">
+      <button id="start">开始测试</button>
+      <button id="stop">停止</button>
+      <button id="export">导出 CSV</button>
+    </div>
+    <div class="row">
+      <button data-preset="audio">音频基线</button>
+      <button data-preset="batch">聚包对比</button>
+      <button data-preset="load">拥塞压测</button>
+    </div>
+    <p class="muted">
+      RTT 用手机端的时间戳做回声测量，不依赖两端时钟同步；丢包按未收到回声的逻辑包计算。
+      “UDP”是浏览器可实现的 WebRTC 数据通道（走 UDP/SCTP），不是裸 UDP socket；
+      “聚包”是应用层把多个逻辑包合成一帧，不等同于 Wi-Fi 驱动层的 A-MPDU。
+      多流聚包按通道独立：每路各自把 N 个逻辑包合成 1 帧，不跨通道合并；下表的“包/帧”是实测值。
+      DSCP 46（EF）标记服务器发往手机的回显包；浏览器无法设置上行 DSCP，所以这只测下行是否被网络优先调度。
+      时序判定按全局序号判断顺序，按回声 RTT 与时限比较；单程时延近似为 RTT/2，网络不对称时会有偏差。
+    </p>
+  </div>
+  <div class="card">
+    <h2>手机扫码</h2>
+    <img id="qr" alt="扫码在手机打开测试页" src="/qr?t=__TOKEN__">
+    <p class="muted">扫不出来可手动打开：<br><span id="url">__PHONE_URL__</span></p>
+    <p class="muted">手机和电脑需在同一局域网；测试时把手机页面保持在前台。</p>
+  </div>
+</div>
+<h2>实时结果</h2>
+<p id="summary" class="muted">等待数据…</p>
+<p id="dedupMax" class="muted">多流去重 RTT max：—</p>
+<h2>时序判定（有序音频视角）</h2>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>指标</th><th>值</th><th>怎么读</th></tr></thead>
+  <tbody id="timingRows"><tr><td colspan="3">无数据</td></tr></tbody>
+</table>
+</div>
+<h2>RTT 实时曲线</h2>
+<div class="viz-root">
+  <div class="viz-head">
+    <div class="legend"><span><i class="key max"></i><b id="legend1">去重 RTT max</b></span><span id="legend2Wrap"><i class="key p95"></i><b id="legend2">去重 RTT p95</b></span></div>
+    <div class="mark-controls"><label for="chartMetric">曲线</label><select id="chartMetric"><option value="rtt">RTT</option><option value="arrival">包到达间隔</option></select></div>
+  </div>
+  <div class="viz-wrap">
+    <svg id="chart" viewBox="0 0 900 260" role="img" aria-label="RTT 实时曲线" tabindex="0">
+      <g id="chartStartup"></g><g id="chartGrid"></g><g id="chartLines"></g><g id="chartHover"></g>
+    </svg>
+    <div id="tooltip" class="tooltip" hidden></div>
+  </div>
+</div>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>流</th><th>发/收</th><th>帧数</th><th>包/帧</th><th>丢包%</th><th>RTT p50</th><th>RTT p95</th><th>RTT p99</th><th>RTT max</th><th>间隔 p95</th><th>实际 pps</th><th>Mbps</th><th>阻塞</th><th>重复</th></tr></thead>
+  <tbody id="rows"><tr><td colspan="14">无数据</td></tr></tbody>
+</table>
+</div>
+<script>
+const TOKEN = "__TOKEN__";
+const $ = id => document.getElementById(id);
+let history = [], stopTimer = null, lastMetrics = null;
+let chartData = [], chartScales = null, chartSeries = [];
+const SVGNS = 'http://www.w3.org/2000/svg', W = 900, H = 260;
+const PAD = { l: 52, r: 16, t: 18, b: 28 };
+
+function num(value, digits = 1) {
+  return value === null || value === undefined ? '—' : Number(value).toFixed(digits);
+}
+function config() {
+  const clamp = (id, lo, hi) => Math.min(hi, Math.max(lo, Number($(id).value) || lo));
+  return {
+    protocol: $('protocol').value, dscp: Number($('dscp').value),
+    deadline: clamp('deadline', 1, 1000),
+    streams: clamp('streams', 1, 16),
+    pps: clamp('pps', 10, 2000), size: clamp('size', 16, 4096),
+    batch: clamp('batch', 1, 16), duration: clamp('duration', 1, 600)
+  };
+}
+function command(name, cfg) {
+  return fetch('/api/command', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: TOKEN, command: name, config: cfg || {} }) });
+}
+function render(m) {
+  lastMetrics = m;
+  history.push({ time: new Date().toISOString(), ...m });
+  const cfgText = `${m.config.streams} 路 · 每路聚包 ${m.config.batch} · 共 ${m.summary.frames} 帧${m.config.dscp ? ` · DSCP ${m.config.dscp} EF` : ''}`;
+  $('summary').textContent = m.running
+    ? `${m.protocol.toUpperCase()} · ${m.elapsed}s · ${cfgText} · 总发 ${m.summary.sent} · 总收 ${m.summary.received} · ${m.summary.pps} pps · ${m.summary.mbps} Mbps`
+    : `测试结束 · ${cfgText} · 总发 ${m.summary.sent} · 总收 ${m.summary.received}`;
+  $('dedupMax').textContent = `多流去重 RTT max：${num(m.summary.dedupRttMax, 2)} ms（所有流合并，重复回声不计）`;
+  const body = $('rows');
+  body.replaceChildren();
+  for (const s of m.streams) {
+    const tr = document.createElement('tr');
+    const cells = [s.stream, `${s.sent}/${s.received}`, s.frames, num(s.packetsPerFrame, 2),
+      num(s.lossPct, 2), num(s.rttP50), num(s.rttP95), num(s.rttP99), num(s.rttMax),
+      num(s.intervalP95), num(s.pps), num(s.mbps, 3), s.blocked, s.duplicate];
+    for (const value of cells) {
+      const td = document.createElement('td');
+      td.textContent = String(value);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+  renderTiming(m);
+  renderChart();
+  if (!m.running) {
+    $('runState').textContent = '已结束';
+    clearTimeout(stopTimer);
+  }
+}
+$('start').onclick = () => {
+  const cfg = config();
+  history = [];
+  $('runState').textContent = '启动中…';
+  command('start', cfg).then(() => {
+    $('runState').textContent = '测试中';
+    clearTimeout(stopTimer);
+    stopTimer = setTimeout(() => command('stop'), cfg.duration * 1000);
+  });
+};
+$('stop').onclick = () => { clearTimeout(stopTimer); command('stop'); };
+$('export').onclick = () => {
+  const cols = ['time', 'protocol', 'dscp', 'deadline', 'elapsed', 'stream', 'sent', 'received', 'frames', 'batch', 'packetsPerFrame',
+    'dedupRttMax', 'onTimePct', 'inOrderPct', 'timelyOrderedPct', 'outOfOrderPct', 'maxReorder', 'gapFilled',
+    'arrivalP50', 'arrivalP95', 'arrivalP99', 'arrivalMax', 'burstPct', 'currentRun', 'longestRun', 'missing', 'pending',
+    'lossPct', 'rttP50', 'rttP95', 'rttP99', 'rttMax', 'intervalP95', 'pps', 'mbps', 'blocked', 'duplicate'];
+  const summaryCols = new Set(['deadline', 'dedupRttMax', 'onTimePct', 'inOrderPct', 'timelyOrderedPct', 'outOfOrderPct', 'maxReorder', 'gapFilled',
+    'arrivalP50', 'arrivalP95', 'arrivalP99', 'arrivalMax', 'burstPct', 'currentRun', 'longestRun', 'missing', 'pending']);
+  const lines = [cols.join(',')];
+  for (const snap of history) for (const s of snap.streams) {
+    lines.push(cols.map(c => {
+      const v = c === 'protocol' ? snap.protocol : c === 'dscp' ? snap.config.dscp : c === 'elapsed' ? snap.elapsed
+        : summaryCols.has(c) ? snap.summary[c] : s[c];
+      return '"' + String(v ?? '').replaceAll('"', '""') + '"';
+    }).join(','));
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'lan-test.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+document.querySelectorAll('[data-preset]').forEach(btn => {
+  btn.onclick = () => {
+    const presets = {
+      audio: { protocol: 'tcp', dscp: 0, deadline: 30, streams: 1, pps: 100, size: 64, batch: 1, duration: 20 },
+      batch: { protocol: 'tcp', dscp: 0, deadline: 30, streams: 1, pps: 100, size: 64, batch: 4, duration: 20 },
+      load: { protocol: 'udp', dscp: 0, deadline: 30, streams: 8, pps: 500, size: 512, batch: 1, duration: 20 }
+    };
+    const p = presets[btn.dataset.preset];
+    for (const key of Object.keys(p)) $(key).value = p[key];
+  };
+});
+function renderTiming(m) {
+  const s = m.summary, deadline = s.deadline;
+  const rows = [
+    ['按时率', `${num(s.onTimePct, 2)}%`, `回声 RTT ≤ ${deadline}ms，单程近似 ≤ ${deadline / 2}ms`],
+    ['按序率', `${num(s.inOrderPct, 2)}%`, '全局序号连续到达，没有等前面的包'],
+    ['按时且按序率', `${num(s.timelyOrderedPct, 2)}%`, '可直接交给播放缓冲的包比例'],
+    ['乱序率 / 最大乱序深度', `${num(s.outOfOrderPct, 2)}% / ${s.maxReorder}`, '后到的包超过当前期待序号的最大距离'],
+    ['到达间隔 p50 / p95 / p99', `${num(s.arrivalP50)} / ${num(s.arrivalP95)} / ${num(s.arrivalP99)} ms`, '回声实际到达间隔；抖动和攒包都在这里暴露'],
+    ['到达间隔 max / 簇到达', `${num(s.arrivalMax)} ms / ${num(s.burstPct, 2)}%`, '簇到达 = 相邻包间隔 ≤1ms；高频发包本就成簇，需结合设定 pps 判断'],
+    ['当前连续 / 最长连续', `${s.currentRun} / ${s.longestRun}`, '连续按序到达的包数，越长越稳'],
+    ['缺口 / 补洞 / 待补', `${s.missing} / ${s.gapFilled} / ${s.pending}`, '未收到回声、等前面包到后补上的、仍在等待的序号数']
+  ];
+  const body = $('timingRows');
+  body.replaceChildren();
+  for (const [name, value, note] of rows) {
+    const tr = document.createElement('tr');
+    for (const text of [name, value, note]) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+}
+function svgEl(tag, attrs, text) {
+  const node = document.createElementNS(SVGNS, tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+  if (text !== undefined) node.textContent = String(text);
+  return node;
+}
+function niceStep(rough) {
+  const mag = 10 ** Math.floor(Math.log10(rough || 1));
+  return mag * ([1, 2, 2.5, 5, 10].find(m => rough <= mag * m) || 10);
+}
+function renderChart() {
+  chartData = history.filter(d => d.summary && Number.isFinite(d.summary.dedupRttMax));
+  const groups = { startup: $('chartStartup'), grid: $('chartGrid'), lines: $('chartLines'), hover: $('chartHover') };
+  for (const group of Object.values(groups)) group.replaceChildren();
+  if (!chartData.length) {
+    chartScales = null;
+    groups.grid.appendChild(svgEl('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', fill: 'var(--text-secondary)', 'font-size': 13 }, '等待数据…'));
+    return;
+  }
+  const last = chartData[chartData.length - 1];
+  const metric = $('chartMetric').value, arrival = metric === 'arrival';
+  const target = arrival ? last.summary.deadline : null;
+  const series = arrival
+    ? [['arrivalP95', 'var(--series-1)', '包到达间隔 p95']]
+    : [['dedupRttMax', 'var(--series-1)', '去重 RTT max'], ['dedupRttP95', 'var(--series-2)', '去重 RTT p95']];
+  chartSeries = series;
+  $('legend1').textContent = series[0][2];
+  $('legend2Wrap').hidden = series.length < 2;
+  if (series[1]) $('legend2').textContent = series[1][2];
+  const xMax = Math.max(2, Math.ceil(last.elapsed / 2) * 2);
+  const values = chartData.flatMap(d => series.map(([key]) => d.summary[key] || 0));
+  if (target) values.push(target);
+  const maxValue = Math.max(1, ...values);
+  const step = niceStep(maxValue / 4);
+  const yMax = Math.ceil(maxValue / step) * step;
+  const x = t => PAD.l + (t / xMax) * (W - PAD.l - PAD.r);
+  const y = v => H - PAD.b - (v / yMax) * (H - PAD.t - PAD.b);
+  chartScales = { x, y, xMax };
+
+  groups.startup.appendChild(svgEl('rect', {
+    x: PAD.l, y: PAD.t, width: x(Math.min(1, xMax)) - PAD.l,
+    height: H - PAD.t - PAD.b, fill: 'var(--startup)'
+  }));
+  groups.startup.appendChild(svgEl('text', { x: PAD.l + 6, y: PAD.t + 12, fill: 'var(--text-secondary)', 'font-size': 11 }, '启动 1s'));
+  for (let v = 0; v <= yMax + 1e-9; v += step) {
+    groups.grid.appendChild(svgEl('line', { x1: PAD.l, x2: W - PAD.r, y1: y(v), y2: y(v), stroke: 'var(--grid)', 'stroke-width': 1 }));
+    groups.grid.appendChild(svgEl('text', { x: PAD.l - 8, y: y(v) + 4, 'text-anchor': 'end', fill: 'var(--text-secondary)', 'font-size': 11 }, v.toFixed(step < 1 ? 1 : 0)));
+  }
+  for (let i = 0; i <= 4; i++) {
+    const t = xMax * i / 4, xx = x(t);
+    groups.grid.appendChild(svgEl('line', { x1: xx, x2: xx, y1: PAD.t, y2: H - PAD.b, stroke: 'var(--grid)', 'stroke-width': 1 }));
+    groups.grid.appendChild(svgEl('text', { x: xx, y: H - 8, 'text-anchor': i === 0 ? 'start' : i === 4 ? 'end' : 'middle', fill: 'var(--text-secondary)', 'font-size': 11 }, `${t.toFixed(xMax < 8 ? 1 : 0)}s`));
+  }
+
+  if (target) {
+    groups.lines.appendChild(svgEl('line', { x1: PAD.l, x2: W - PAD.r, y1: y(target), y2: y(target), stroke: 'var(--axis)', 'stroke-width': 1 }));
+    groups.lines.appendChild(svgEl('text', { x: W - PAD.r - 4, y: y(target) - 6, 'text-anchor': 'end', fill: 'var(--text-secondary)', 'font-size': 11 }, `目标 ${target}ms`));
+  }
+  for (const [key, color] of series) {
+    const points = chartData.map(d => [x(d.elapsed), y(d.summary[key] || 0)]);
+    const path = points.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+    groups.lines.appendChild(svgEl('path', { d: path, fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+    const end = points[points.length - 1];
+    groups.lines.appendChild(svgEl('circle', { cx: end[0], cy: end[1], r: 4, fill: color, stroke: 'var(--surface-1)', 'stroke-width': 2 }));
+  }
+  const peakKey = series[0][0], peakLabel = series[0][2];
+  const peak = chartData.reduce((a, d) => (d.summary[peakKey] || 0) > (a.summary[peakKey] || 0) ? d : a, chartData[0]);
+  const peakX = x(peak.elapsed), peakY = y(peak.summary[peakKey] || 0), anchor = peakX > W - 170 ? 'end' : 'start';
+  groups.lines.appendChild(svgEl('circle', { cx: peakX, cy: peakY, r: 5, fill: 'var(--series-1)', stroke: 'var(--surface-1)', 'stroke-width': 2 }));
+  groups.lines.appendChild(svgEl('text', { x: peakX + (anchor === 'end' ? -8 : 8), y: Math.max(PAD.t + 11, peakY - 8), 'text-anchor': anchor, fill: 'var(--text-primary)', 'font-size': 11 },
+    `${peakLabel} ${num(peak.summary[peakKey], 1)}ms @ ${peak.elapsed.toFixed(1)}s`));
+
+}
+function showHover(index) {
+  if (!chartScales || !chartData.length) return;
+  const i = Math.max(0, Math.min(chartData.length - 1, index));
+  const point = chartData[i], xx = chartScales.x(point.elapsed), group = $('chartHover');
+  $('chart').dataset.index = String(i);
+  group.replaceChildren();
+  group.appendChild(svgEl('line', { x1: xx, x2: xx, y1: PAD.t, y2: H - PAD.b, stroke: 'var(--axis)', 'stroke-width': 1 }));
+  const tip = $('tooltip');
+  tip.replaceChildren();
+  const title = document.createElement('div');
+  title.textContent = `${point.elapsed.toFixed(1)} s`;
+  tip.appendChild(title);
+  for (const [key, color, label] of chartSeries) {
+    group.appendChild(svgEl('circle', { cx: xx, cy: chartScales.y(point.summary[key] || 0), r: 4, fill: color, stroke: 'var(--surface-1)', 'stroke-width': 2 }));
+    const row = document.createElement('div');
+    row.className = 'tip-row';
+    const keyMark = document.createElement('i');
+    keyMark.className = 'tip-key';
+    keyMark.style.background = color;
+    const value = document.createElement('strong');
+    value.textContent = `${num(point.summary[key], 2)} ms`;
+    const name = document.createElement('span');
+    name.textContent = label;
+    row.append(keyMark, value, name);
+    tip.appendChild(row);
+  }
+  tip.hidden = false;
+  const svgRect = $('chart').getBoundingClientRect(), wrap = tip.parentElement.getBoundingClientRect();
+  tip.style.left = `${Math.min(Math.max((xx / W) * svgRect.width + 12, 0), wrap.width - tip.offsetWidth - 4)}px`;
+  tip.style.top = '8px';
+}
+function hideHover() { $('chartHover').replaceChildren(); $('tooltip').hidden = true; }
+$('chart').addEventListener('pointermove', event => {
+  if (!chartScales) return;
+  const rect = $('chart').getBoundingClientRect();
+  const vx = (event.clientX - rect.left) / rect.width * W;
+  const t = (vx - PAD.l) / (W - PAD.l - PAD.r) * chartScales.xMax;
+  let best = 0, distance = Infinity;
+  chartData.forEach((d, i) => { const delta = Math.abs(d.elapsed - t); if (delta < distance) { distance = delta; best = i; } });
+  showHover(best);
+});
+$('chart').addEventListener('pointerleave', hideHover);
+$('chart').addEventListener('focus', () => showHover(chartData.length - 1));
+$('chart').addEventListener('keydown', event => {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+  event.preventDefault();
+  const current = Number($('chart').dataset.index || chartData.length - 1);
+  const next = Math.max(0, Math.min(chartData.length - 1, current + (event.key === 'ArrowRight' ? 1 : -1)));
+  $('chart').dataset.index = String(next);
+  showHover(next);
+});
+$('chartMetric').onchange = renderChart;
+const source = new EventSource(`/api/events?t=${TOKEN}&role=pc`);
+source.onmessage = e => {
+  let msg; try { msg = JSON.parse(e.data); } catch (err) { return; }
+  if (msg.type === 'status') $('phoneState').textContent = msg.phone ? '手机：已连接' : '手机：未连接';
+  if (msg.type === 'metrics') render(msg.metrics);
+};
+</script>
+</body>
+</html>
