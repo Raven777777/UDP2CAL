@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>网络测试 · 手机端</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; padding: 16px; max-width: 640px; }
+  h1 { font-size: 20px; }
+  button { font-size: 16px; padding: 10px 16px; }
+  #status { padding: 10px; border-radius: 8px; background: #eee; }
+  @media (prefers-color-scheme: dark) { #status { background: #333; } }
+  #log { white-space: pre-wrap; font-size: 13px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<h1>网络测试 · 手机端</h1>
+<p id="status">初始化…</p>
+<p>保持此页面在前台。测试由电脑端启动。</p>
+<button id="stop">本地停止</button>
+<pre id="log"></pre>
+<script>
+const TOKEN = "__TOKEN__";
+const STUN_URL = "__STUN_URL__";
+const HEADER = 16;
+const $ = id => document.getElementById(id);
+let running = false, timer = null, metricsTimer = null;
+let transports = [], peer = null, stats = [], config = null, startedAt = 0, nextTick = 0;
+let globalSeq = 0, expectedSeq = 0, pending = new Map(), arrivalIntervals = [], lastArrivalAt = 0;
+let onTime = 0, inOrder = 0, timelyOrdered = 0, gapFilled = 0, outOfOrder = 0, maxReorder = 0, currentRun = 0, longestRun = 0;
+
+function log(text) {
+  $('log').textContent = new Date().toLocaleTimeString() + ' ' + text + '\n' + $('log').textContent;
+  $('status').textContent = text;
+}
+function percentile(values, p) {
+  if (!values.length) return null;
+  const a = [...values].sort((x, y) => x - y);
+  return a[Math.min(a.length - 1, Math.floor((a.length - 1) * p))];
+}
+function pushCapped(arr, value) { arr.push(value); if (arr.length > 3000) arr.shift(); }
+function isOpen(tr) { return tr.readyState === 'open' || tr.readyState === 1; }
+function isClosed(tr) { return tr.readyState === 'closed' || tr.readyState === 3; }
+function newStat(i) {
+  return { i, sent: 0, recv: 0, frames: 0, blocked: 0, dups: 0,
+           bytes: 0, rtts: [], rttMax: 0, intervals: [], sentTimes: new Map(), lastTick: 0 };
+}
+function buildFrame(stream, size, batch) {
+  const st = stats[stream], buf = new ArrayBuffer(size * batch), dv = new DataView(buf);
+  const now = performance.now();
+  for (let j = 0; j < batch; j++) {
+    const off = j * size, seq = globalSeq++;
+    dv.setUint32(off, seq, true);
+    dv.setFloat64(off + 4, now, true);
+    dv.setUint16(off + 12, stream, true);
+    dv.setUint16(off + 14, 0, true);
+    st.sentTimes.set(seq, now);
+  }
+  return buf;
+}
+function onEcho(event) {
+  if (!config || !(event.data instanceof ArrayBuffer)) return;
+  const dv = new DataView(event.data), size = config.size, now = performance.now();
+  for (let off = 0; off + HEADER <= dv.byteLength; off += size) {
+    const stream = dv.getUint16(off + 12, true);
+    const seq = dv.getUint32(off, true);
+    const sentAt = dv.getFloat64(off + 4, true);
+    const st = stats[stream];
+    if (!st || !st.sentTimes.has(seq)) { if (st) st.dups++; continue; }
+    st.sentTimes.delete(seq);
+    st.recv++;
+    const rtt = now - sentAt, timely = rtt <= config.deadline;
+    st.rttMax = Math.max(st.rttMax, rtt);
+    pushCapped(st.rtts, rtt);
+    if (timely) onTime++;
+    if (lastArrivalAt) pushCapped(arrivalIntervals, now - lastArrivalAt);
+    lastArrivalAt = now;
+    pending.set(seq, { at: now });
+    if (seq === expectedSeq) {
+      inOrder++;
+      if (timely) timelyOrdered++;
+      currentRun++;
+      longestRun = Math.max(longestRun, currentRun);
+      expectedSeq++;
+      while (pending.has(expectedSeq)) {
+        pending.delete(expectedSeq);
+        gapFilled++;
+        currentRun++;
+        longestRun = Math.max(longestRun, currentRun);
+        expectedSeq++;
+      }
+    } else if (seq > expectedSeq) {
+      outOfOrder++;
+      maxReorder = Math.max(maxReorder, seq - expectedSeq);
+      currentRun = 0;
+    }
+  }
+}
+function tick() {
+  if (!running) return;
+  const now = performance.now();
+  for (let i = 0; i < transports.length; i++) {
+    const st = stats[i], tr = transports[i];
+    if (st.lastTick) pushCapped(st.intervals, now - st.lastTick);
+    st.lastTick = now;
+    if (!isOpen(tr) || tr.bufferedAmount > 2000000) { st.blocked++; continue; }
+    const frame = buildFrame(i, config.size, config.batch);
+    try { tr.send(frame); st.frames++; st.sent += config.batch; st.bytes += frame.byteLength; }
+    catch (e) { st.blocked++; }
+  }
+  nextTick += 1000 / config.pps;
+  timer = setTimeout(tick, Math.max(0, nextTick - performance.now()));
+}
+function waitOpen(tr) {
+  return new Promise((resolve, reject) => {
+    if (isOpen(tr)) return resolve(tr);
+    const cleanup = () => {
+      clearTimeout(timer);
+      tr.removeEventListener('open', done);
+      tr.removeEventListener('close', done);
+    };
+    const done = () => {
+      if (isOpen(tr)) { cleanup(); resolve(tr); }
+      else if (isClosed(tr)) { cleanup(); reject(new Error('连接未打开')); }
+    };
+    const timer = setTimeout(() => { cleanup(); reject(new Error('连接超时')); }, 12000);
+    tr.addEventListener('open', done);
+    tr.addEventListener('close', done);
+  });
+}
+function waitGather(pc) {
+  return new Promise(resolve => {
+    if (pc.iceGatheringState === 'complete') return resolve();
+    const done = () => { if (pc.iceGatheringState === 'complete') { pc.removeEventListener('icegatheringstatechange', done); resolve(); } };
+    pc.addEventListener('icegatheringstatechange', done);
+    setTimeout(() => { pc.removeEventListener('icegatheringstatechange', done); resolve(); }, 6000);
+  });
+}
+async function openTCP(cfg) {
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const list = [];
+  for (let i = 0; i < cfg.streams; i++) {
+    const ws = new WebSocket(`${scheme}//${location.host}/ws?t=${TOKEN}&s=${i}`);
+    ws.binaryType = 'arraybuffer';
+    ws.onmessage = onEcho;
+    list.push(waitOpen(ws));
+  }
+  transports = await Promise.all(list);
+}
+async function openUDP(cfg) {
+  peer = new RTCPeerConnection({ iceServers: [{ urls: STUN_URL }] });
+  const channels = [];
+  for (let i = 0; i < cfg.streams; i++) {
+    const dc = peer.createDataChannel('s' + i, { ordered: false, maxRetransmits: 0 });
+    dc.binaryType = 'arraybuffer';
+    dc.onmessage = onEcho;
+    channels.push(dc);
+  }
+  await peer.setLocalDescription(await peer.createOffer());
+  await waitGather(peer);
+  const res = await fetch('/api/rtc/offer', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: TOKEN, sdp: peer.localDescription.sdp })
+  });
+  const answer = await res.json();
+  if (!res.ok || answer.error) throw new Error(answer.error || 'UDP 协商失败');
+  await peer.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+  transports = await Promise.all(channels.map(waitOpen));
+}
+async function start(cfg) {
+  stop(false);
+  config = cfg;
+  stats = Array.from({ length: cfg.streams }, (_, i) => newStat(i));
+  globalSeq = expectedSeq = onTime = inOrder = timelyOrdered = gapFilled = outOfOrder = maxReorder = currentRun = longestRun = 0;
+  pending = new Map(); arrivalIntervals = []; lastArrivalAt = 0;
+  startedAt = performance.now();
+  nextTick = startedAt;
+  log(`连接 ${cfg.streams} 路 ${cfg.protocol.toUpperCase()}…`);
+  try {
+    if (cfg.protocol === 'udp') await openUDP(cfg); else await openTCP(cfg);
+  } catch (e) {
+    log('连接失败：' + e.message);
+    closeAll(); config = null; return;
+  }
+  running = true;
+  log(`测试中：${cfg.pps} 包/秒 · ${cfg.size} 字节 · 聚包 ${cfg.batch}`);
+  tick();
+  metricsTimer = setInterval(() => postMetrics(false), 500);
+}
+function collect() {
+  const elapsed = Math.max(0.001, (performance.now() - startedAt) / 1000);
+  const cutoff = performance.now() - 5000;
+  for (const st of stats) for (const [seq, at] of st.sentTimes) if (at < cutoff) st.sentTimes.delete(seq);
+  for (const [seq, info] of pending) if (info.at < cutoff) pending.delete(seq);
+  const lists = stats.map(st => ({
+    stream: st.i, sent: st.sent, received: st.recv, frames: st.frames,
+    batch: config.batch, packetsPerFrame: st.frames ? +(st.sent / st.frames).toFixed(2) : 0,
+    lossPct: st.sent ? +(100 * Math.max(0, st.sent - st.recv) / st.sent).toFixed(2) : 0,
+    rttP50: percentile(st.rtts, 0.5), rttP95: percentile(st.rtts, 0.95),
+    rttP99: percentile(st.rtts, 0.99), rttMax: st.rtts.length ? st.rttMax : null,
+    intervalP95: percentile(st.intervals, 0.95), pps: +(st.sent / elapsed).toFixed(1),
+    mbps: +(st.bytes * 8 / elapsed / 1e6).toFixed(3), blocked: st.blocked, duplicate: st.dups
+  }));
+  const maxes = stats.map(st => st.rttMax).filter(v => v > 0);
+  const allRtts = stats.flatMap(st => st.rtts);
+  const recentArrivals = arrivalIntervals.slice(-200);
+  const totalSent = lists.reduce((a, s) => a + s.sent, 0);
+  const totalRecv = lists.reduce((a, s) => a + s.received, 0);
+  const pct = n => totalRecv ? +(100 * n / totalRecv).toFixed(2) : 0;
+  return { running, protocol: config.protocol, elapsed: +elapsed.toFixed(1),
+           config, streams: lists,
+           summary: { sent: totalSent, received: totalRecv,
+                      frames: lists.reduce((a, s) => a + s.frames, 0),
+                      dedupRttMax: maxes.length ? +Math.max(...maxes).toFixed(2) : null,
+                      dedupRttP95: percentile(allRtts, 0.95),
+                      onTimePct: pct(onTime), inOrderPct: pct(inOrder), timelyOrderedPct: pct(timelyOrdered),
+                      outOfOrderPct: pct(outOfOrder), maxReorder, gapFilled, currentRun, longestRun,
+                      missing: Math.max(0, totalSent - totalRecv), pending: pending.size,
+                      arrivalP50: percentile(recentArrivals, 0.5), arrivalP95: percentile(recentArrivals, 0.95),
+                      arrivalP99: percentile(recentArrivals, 0.99),
+                      arrivalMax: recentArrivals.length ? +Math.max(...recentArrivals).toFixed(2) : null,
+                      burstPct: recentArrivals.length ? +(100 * recentArrivals.filter(g => g <= 1).length / recentArrivals.length).toFixed(2) : 0,
+                      deadline: config.deadline,
+                      pps: +lists.reduce((a, s) => a + s.pps, 0).toFixed(1),
+                      mbps: +lists.reduce((a, s) => a + s.mbps, 0).toFixed(3) } };
+}
+function postMetrics(final) {
+  if (!config) return;
+  fetch('/api/metrics', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: TOKEN, metrics: collect(), final }) })
+    .catch(() => {});
+}
+function closeAll() {
+  transports.forEach(tr => { try { tr.close(); } catch (e) {} });
+  if (peer) { try { peer.close(); } catch (e) {} }
+  transports = []; peer = null;
+}
+function stop(post = true) {
+  if (!running && !config) return;
+  running = false;
+  clearTimeout(timer); clearInterval(metricsTimer);
+  log('已停止');
+  if (post) setTimeout(() => { postMetrics(true); closeAll(); config = null; }, 800);
+  else closeAll();
+}
+$('stop').onclick = () => stop(true);
+fetch('/api/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ token: TOKEN }) }).then(() => log('已连接电脑端，等待测试')).catch(() => log('注册失败'));
+const source = new EventSource(`/api/events?t=${TOKEN}&role=phone`);
+source.onmessage = e => {
+  let msg; try { msg = JSON.parse(e.data); } catch (err) { return; }
+  if (msg.type === 'command') {
+    if (msg.command === 'start') start(msg.config);
+    if (msg.command === 'stop') stop(true);
+  }
+};
+</script>
+</body>
+</html>
