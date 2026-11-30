@@ -20,29 +20,15 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -201,7 +187,7 @@ class MainActivity : ComponentActivity() {
                     }
             }
 
-            // 息屏画面：纯黑全屏 + 隐藏系统栏，触屏/返回退出。
+            // 息屏画面：黑底原生 SVG 动画全屏 + 隐藏系统栏，触屏/返回退出。
             // 屏幕常亮由 Activity 生命周期统一控制；edge-to-edge 常开，
             // 因此退出息屏时恢复的也是 false（由 Scaffold 再次避让系统栏）。
             DisposableEffect(blackout) {
@@ -261,44 +247,13 @@ class MainActivity : ComponentActivity() {
                         }
 
                         if (blackout) {
-                            // 息屏画面：中央呼吸圆环提示采集仍在进行，触屏任意处退出
-                            val blackoutBreath = rememberInfiniteTransition(label = "blackoutBreath")
-                            val bb by blackoutBreath.animateFloat(
-                                initialValue = 0f,
-                                targetValue = 1f,
-                                animationSpec = infiniteRepeatable(
-                                    tween(2000, easing = FastOutSlowInEasing),
-                                    RepeatMode.Reverse
-                                ),
-                                label = "blackoutBreath"
-                            )
-                            Box(
-                                Modifier.fillMaxSize().background(Color.Black)
+                            // 息屏画面：原生 Canvas 一比一复刻 android-modern-alwayson.svg 动画，触屏任意处退出
+                            StandbySvgAnimation(
+                                Modifier.fillMaxSize()
                                     .pointerInput(Unit) {
                                         detectTapGestures { restartBlackoutTimer() }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                val ringColor = MaterialTheme.colorScheme.primary
-                                Box(
-                                    Modifier.size(150.dp)
-                                        .scale(1f + bb * 0.12f)
-                                        .alpha(0.06f + bb * 0.10f)
-                                        .border(1.dp, ringColor, CircleShape)
-                                )
-                                Box(
-                                    Modifier.size(110.dp)
-                                        .scale(1f + bb * 0.07f)
-                                        .alpha(0.15f + bb * 0.25f)
-                                        .border(2.dp, ringColor, CircleShape)
-                                )
-                                Box(
-                                    Modifier.size(70.dp)
-                                        .scale(1f + bb * 0.05f)
-                                        .alpha(0.25f + bb * 0.45f)
-                                        .border(3.dp, ringColor, CircleShape)
-                                )
-                            }
+                                    }
+                            )
                         }
                     }
                 }
