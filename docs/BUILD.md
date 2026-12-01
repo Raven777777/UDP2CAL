@@ -75,6 +75,11 @@ build.bat android --abi armeabi-v7a --release
   3. `./opus`（上游兜底，本副本中不存在）
 - Windows 端 CMake 构建配置**强制 Release**：dev profile 下 CMake 默认 Debug（/MDd 调试 CRT），Opus 1.6.x 会引入 `__imp__CrtDbgReportW` 等调试 CRT 符号，与 rustc 链接的 /MD 发行版 CRT 不兼容，导致 `LNK2001/LNK1120` 链接失败。
 - `audiopus` 0.3.0-rc.0 的预生成绑定兼容 1.6.1 的 C ABI；1.6 新增 API（Opus HD 等）未暴露，且本项目不使用。
+- **本地补丁（升级 `opus-src/` 时需确认仍在）**：`opus-src/dnn/arm/arm_dnn_map.c` 中
+  `DNN_COMPUTE_LINEAR_IMPL[]` 的定义条件改成 `(OPUS_ARM_MAY_HAVE_DOTPROD || OPUS_ARM_MAY_HAVE_NEON)`，
+  与 `dnn/nnet.h` 的 RTCD 宏选用条件对齐。上游只在 `OPUS_ARM_MAY_HAVE_DOTPROD` 下定义该表，
+  而 armeabi-v7a 只有 NEON、没有 DOTPROD，会让 32 位 Android 链接报
+  `undefined symbol: DNN_COMPUTE_LINEAR_IMPL`。文件内有「本地补丁」注释标记。
 
 ### 协议层共用（Android 用同一份 Rust 实现）
 

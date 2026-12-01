@@ -5,6 +5,14 @@
 
 ---
 
+## 未发布 — 2026-12-01 · armeabi-v7a 链接修复
+
+- 修复 32 位 Android（armeabi-v7a）构建在链接 `libopus_jni.so` 时因
+  `undefined symbol: DNN_COMPUTE_LINEAR_IMPL` 失败：Opus 1.6.1 的
+  `dnn/arm/arm_dnn_map.c` 中该查表定义条件与 `dnn/nnet.h` 的 RTCD 选用条件不一致，
+  v7a（有 NEON、无 DOTPROD）正好命中。已在 `opus-src` 内打本地补丁，
+  详见 [BUILD.md](BUILD.md)「Opus 源码共用」；arm64-v8a 不受影响。
+
 ## v1.5.4 — 2026-11-27 · Material 3、多语言与全链路可靠性
 
 ### Android Material 3 界面
