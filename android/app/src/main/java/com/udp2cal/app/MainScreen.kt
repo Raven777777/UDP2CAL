@@ -84,6 +84,7 @@ fun MainScreen(
     onStop: () -> Unit,
     service: CaptureService?,
     onOpenSettings: () -> Unit,
+    onEnterStandby: () -> Unit,
     batteryWhitelisted: Boolean
 ) {
     var targetIp by remember { mutableStateOf(Prefs.targetIp) }
@@ -166,7 +167,7 @@ fun MainScreen(
                     )
                 },
                 actions = {
-                    TextButton(onClick = onOpenSettings) {
+                    TextButton(onClick = hapticClick(onOpenSettings)) {
                         Text(stringResource(R.string.action_advanced))
                     }
                 },
@@ -189,7 +190,6 @@ fun MainScreen(
                     statusText = statusText,
                     statusColor = statusColor,
                     isRunning = isRunning,
-                    targetLabel = targetLabel,
                     onToggle = {
                         if (isRunning) {
                             onStop()
@@ -226,7 +226,7 @@ fun MainScreen(
                             )
                         }
                         TextButton(
-                            onClick = { showManualConfig = !showManualConfig },
+                            onClick = hapticClick { showManualConfig = !showManualConfig },
                             enabled = !isRunning
                         ) {
                             Text(
@@ -239,20 +239,24 @@ fun MainScreen(
                     }
 
                     FilledTonalButton(
-                        onClick = discover,
-                        enabled = !isSearching && !isRunning,
+                        onClick = hapticClick(if (connected) onEnterStandby else discover),
+                        enabled = if (connected) true else !isSearching && !isRunning,
                         modifier = Modifier.fillMaxWidth().height(48.dp)
                     ) {
-                        Icon(
-                            imageVector = AutorenewIcon,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            stringResource(
-                                if (isSearching) R.string.action_searching else R.string.action_auto_discover
+                        if (!connected) {
+                            Icon(
+                                imageVector = AutorenewIcon,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
                             )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            when {
+                                connected -> stringResource(R.string.action_standby)
+                                isSearching -> stringResource(R.string.action_searching)
+                                else -> stringResource(R.string.action_auto_discover)
+                            }
                         )
                     }
 
@@ -386,7 +390,7 @@ fun MainScreen(
                                 )
                             }
                             TextButton(
-                                onClick = {
+                                onClick = hapticClick {
                                     // 优先直跳"请求忽略电池优化"确认页；个别 ROM 拦截该意图时
                                     // 退回电池优化设置列表页
                                     try {
@@ -426,7 +430,7 @@ fun MainScreen(
                             modifier = Modifier.fillMaxWidth()
                                 .clip(MaterialTheme.shapes.medium)
                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .clickable {
+                                .clickable(onClick = hapticClick {
                                     targetIp = device.ip
                                     targetPort = device.port.toString()
                                     Prefs.targetIp = device.ip
@@ -441,7 +445,7 @@ fun MainScreen(
                                     messageIsError = false
                                     showDeviceDialog = false
                                     showManualConfig = false
-                                }
+                                })
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -467,7 +471,7 @@ fun MainScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showDeviceDialog = false }) {
+                TextButton(onClick = hapticClick { showDeviceDialog = false }) {
                     Text(stringResource(R.string.action_cancel))
                 }
             }
@@ -476,7 +480,7 @@ fun MainScreen(
 }
 
 /**
- * 主页顶部的主操作卡片：状态胶囊 + 呼吸光环大按钮 + 目标地址。
+ * 主页顶部的主操作卡片：状态胶囊 + 呼吸光环大按钮。
  * 呼吸环是"正在采集"的持续可见信号；运行态整卡转为 error 色系以区分停止动作。
  */
 @Composable
@@ -484,7 +488,6 @@ private fun ConnectionCard(
     statusText: String,
     statusColor: Color,
     isRunning: Boolean,
-    targetLabel: String,
     onToggle: () -> Unit
 ) {
     val breathTransition = rememberInfiniteTransition(label = "heroBreath")
@@ -552,7 +555,7 @@ private fun ConnectionCard(
                         .border(2.dp, ringColor, CircleShape)
                 )
                 Button(
-                    onClick = onToggle,
+                    onClick = hapticClick(onToggle),
                     modifier = Modifier.size(112.dp).scale(1f + breath * 0.02f),
                     shape = CircleShape,
                     contentPadding = PaddingValues(0.dp),
@@ -571,12 +574,6 @@ private fun ConnectionCard(
                     )
                 }
             }
-
-            Text(
-                text = targetLabel,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
