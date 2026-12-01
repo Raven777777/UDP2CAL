@@ -116,7 +116,7 @@ fun OpusSettingsScreen(
             TopAppBar(
                 title = { Text(stringResource(R.string.action_advanced)) },
                 navigationIcon = {
-                    TextButton(onClick = onBack) {
+                    TextButton(onClick = hapticClick(onBack)) {
                         Text(stringResource(R.string.action_back))
                     }
                 },
