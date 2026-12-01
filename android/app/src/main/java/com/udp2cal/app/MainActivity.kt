@@ -20,6 +20,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -36,17 +41,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.udp2cal.app.service.CaptureService
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
-    companion object {
-        private const val TAG = "MainActivity"
-        private const val BLACKOUT_DELAY_MS = 30_000L
-    }
-
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrapActivity(newBase))
     }
@@ -147,45 +143,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             val activity = LocalContext.current as Activity
             var showOpusSettings by rememberSaveable { mutableStateOf(false) }
+            // 息屏挂机只由用户手动开启/退出，不再倒计时自动进入。
             var blackout by rememberSaveable { mutableStateOf(false) }
-            var blackoutCancelled by rememberSaveable { mutableStateOf(false) }
-            var blackoutRestart by rememberSaveable { mutableIntStateOf(0) }
-            var blackoutDeadline by rememberSaveable { mutableStateOf(0L) }
             val window = activity.window
-
-            fun restartBlackoutTimer(cancelled: Boolean = false) {
-                blackoutCancelled = cancelled
-                blackoutDeadline = 0L
-                blackout = false
-                blackoutRestart++
-            }
-
-            // 采集开始 30 s 后自动进入息屏省电；停止采集会立即取消，手动退出后重新计时。
-            // deadline 可保存：切换语言触发 recreate 后不会重新等满 30 s。
-            LaunchedEffect(serviceState.value, blackoutRestart, blackoutCancelled) {
-                val service = serviceState.value
-                if (service == null) {
-                    blackout = false
-                    blackoutDeadline = 0L
-                    return@LaunchedEffect
-                }
-                service.status
-                    .map { it.isRunning }
-                    .distinctUntilChanged()
-                    .collectLatest { running ->
-                        if (!running) {
-                            blackoutCancelled = false
-                            blackoutDeadline = 0L
-                            blackout = false
-                        } else if (!blackoutCancelled) {
-                            if (blackoutDeadline == 0L) {
-                                blackoutDeadline = System.currentTimeMillis() + BLACKOUT_DELAY_MS
-                            }
-                            delay((blackoutDeadline - System.currentTimeMillis()).coerceAtLeast(0L))
-                            blackout = true
-                        }
-                    }
-            }
 
             // 息屏画面：黑底原生 SVG 动画全屏 + 隐藏系统栏，触屏/返回退出。
             // 屏幕常亮由 Activity 生命周期统一控制；edge-to-edge 常开，
@@ -212,7 +172,7 @@ class MainActivity : ComponentActivity() {
             }
 
             BackHandler(enabled = true) {
-                if (blackout) restartBlackoutTimer()
+                if (blackout) blackout = false
                 else if (showOpusSettings) showOpusSettings = false
                 else activity.moveTaskToBack(false)
             }
@@ -220,30 +180,41 @@ class MainActivity : ComponentActivity() {
             Udp2CalTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Box(Modifier.fillMaxSize()) {
-                        if (showOpusSettings) {
-                            OpusSettingsScreen(
-                                onBack = { showOpusSettings = false },
-                                service = serviceState.value,
-                                onLanguageChanged = { tag ->
-                                    Prefs.language = tag
-                                    captureService?.refreshNotification()
-                                    recreate()
+                        AnimatedContent(
+                            targetState = showOpusSettings,
+                            modifier = Modifier.fillMaxSize(),
+                            // 设置页从右侧跟进，主页向左让位（反向退出）
+                            transitionSpec = {
+                                if (targetState) {
+                                    slideInHorizontally(tween(280)) { it } togetherWith
+                                        slideOutHorizontally(tween(280)) { -it / 4 }
+                                } else {
+                                    slideInHorizontally(tween(280)) { -it / 4 } togetherWith
+                                        slideOutHorizontally(tween(280)) { it }
                                 }
-                            )
-                        } else {
-                            MainScreen(
-                                onStart = { ip, port ->
-                                    restartBlackoutTimer()
-                                    doStart(ip, port)
-                                },
-                                onStop = {
-                                    restartBlackoutTimer(cancelled = true)
-                                    doStop()
-                                },
-                                service = serviceState.value,
-                                onOpenSettings = { showOpusSettings = true },
-                                batteryWhitelisted = batteryWhitelisted.value
-                            )
+                            },
+                            label = "settingsNav"
+                        ) { settingsOpen ->
+                            if (settingsOpen) {
+                                OpusSettingsScreen(
+                                    onBack = { showOpusSettings = false },
+                                    service = serviceState.value,
+                                    onLanguageChanged = { tag ->
+                                        Prefs.language = tag
+                                        captureService?.refreshNotification()
+                                        recreate()
+                                    }
+                                )
+                            } else {
+                                MainScreen(
+                                    onStart = { ip, port -> doStart(ip, port) },
+                                    onStop = { doStop() },
+                                    service = serviceState.value,
+                                    onOpenSettings = { showOpusSettings = true },
+                                    onEnterStandby = { blackout = true },
+                                    batteryWhitelisted = batteryWhitelisted.value
+                                )
+                            }
                         }
 
                         if (blackout) {
@@ -251,7 +222,7 @@ class MainActivity : ComponentActivity() {
                             StandbySvgAnimation(
                                 Modifier.fillMaxSize()
                                     .pointerInput(Unit) {
-                                        detectTapGestures { restartBlackoutTimer() }
+                                        detectTapGestures { blackout = false }
                                     }
                             )
                         }

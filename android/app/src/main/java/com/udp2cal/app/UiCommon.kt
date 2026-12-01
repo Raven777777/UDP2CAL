@@ -14,9 +14,15 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -114,6 +120,7 @@ internal fun SettingSwitchRow(
     titleColor: Color = MaterialTheme.colorScheme.onSurface,
     subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant
 ) {
+    val haptic = LocalHapticFeedback.current
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -136,7 +143,15 @@ internal fun SettingSwitchRow(
                 )
             }
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+        Switch(
+            checked = checked,
+            onCheckedChange = {
+                // 切换开关也给一次触感反馈（与滑块档位一致）
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCheckedChange(it)
+            },
+            enabled = enabled
+        )
     }
 }
 
@@ -157,7 +172,7 @@ internal fun ValueSlider(
 ) {
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         SliderLabelRow(label, valueText)
-        Slider(
+        HapticSlider(
             value = value,
             onValueChange = onValueChange,
             valueRange = valueRange,
@@ -189,7 +204,7 @@ internal fun StepSlider(
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         SliderLabelRow(label, valueText)
-        Slider(
+        HapticSlider(
             value = idx.toFloat(),
             onValueChange = { v ->
                 val i = v.roundToInt().coerceIn(0, lastIdx)
@@ -213,6 +228,46 @@ internal fun StepSlider(
             }
         }
         supportingText?.let { SupportingText(it) }
+    }
+}
+
+/**
+ * 滑块 tick 反馈：按档位（整数）变化震动一次，滑动过程中每跨一档只震一次。
+ * 连续滑块与离散滑块共用。
+ */
+@Composable
+internal fun HapticSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float>,
+    modifier: Modifier = Modifier,
+    steps: Int = 0
+) {
+    val haptic = LocalHapticFeedback.current
+    var lastTick by remember { mutableIntStateOf(value.roundToInt()) }
+    Slider(
+        value = value,
+        onValueChange = { v ->
+            val tick = v.roundToInt()
+            if (tick != lastTick) {
+                lastTick = tick
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+            onValueChange(v)
+        },
+        valueRange = valueRange,
+        steps = steps,
+        modifier = modifier
+    )
+}
+
+/** 按钮/可点击行：点击时先给一次系统触感反馈，再执行原动作。 */
+@Composable
+internal fun hapticClick(onClick: () -> Unit): () -> Unit {
+    val haptic = LocalHapticFeedback.current
+    return {
+        haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+        onClick()
     }
 }
 
