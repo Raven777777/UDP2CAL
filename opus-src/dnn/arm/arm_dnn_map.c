@@ -34,7 +34,10 @@
 
 #if defined(OPUS_HAVE_RTCD)
 
-#if (defined(OPUS_ARM_MAY_HAVE_DOTPROD) && !defined(OPUS_ARM_PRESUME_DOTPROD))
+/* 本地补丁：armv7 只有 NEON 没有 DOTPROD，nnet.h 的 RTCD 宏同样按
+   (MAY_HAVE_DOTPROD || MAY_HAVE_NEON) 选用 DNN_COMPUTE_LINEAR_IMPL，
+   此处的条件必须一致，否则 32 位 Android 链接报 undefined symbol。 */
+#if ((defined(OPUS_ARM_MAY_HAVE_DOTPROD) || defined(OPUS_ARM_MAY_HAVE_NEON)) && !defined(OPUS_ARM_PRESUME_DOTPROD))
 
 void (*const DNN_COMPUTE_LINEAR_IMPL[OPUS_ARCHMASK + 1])(
          const LinearLayer *linear,
