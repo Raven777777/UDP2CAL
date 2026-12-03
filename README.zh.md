@@ -2,6 +2,8 @@
 
 # UDP2CAL
 
+**超轻量（PC 端约 7 MB内存）低延迟双向音频串流：Android ↔ Windows，基于 UDP/Opus。**
+
 把 Android 手机当作电脑的麦克风与扬声器：手机麦克风音频经 Opus 编码通过局域网送达 PC 的虚拟声卡，PC 扬声器音频反向回传到手机听筒。
 
 ```
@@ -68,6 +70,11 @@ build.bat doctor --fix                               :: 环境体检与自动修
 | Android 主界面                                          | Android 高级设置面板                                          | Android LEGAL                                          |
 |:---------------------------------------------:|:---------------------------------------------:|:---------------------------------------------:|
 |<img src="docs/assets/android-modern-main.png" width="300" /> | <img src="docs/assets/android-modern-settings.png" width="300" /> | <img src="docs/assets/android-modern-legal.png" width="300" /> |
+
+| PC 资源占用                                          |
+|:---------------------------------------------:|
+|<img src="docs/assets/windows-usage.png" width="600" /> |
+
 
 | PC 主界面                                          |
 |:---------------------------------------------:|
