@@ -1,6 +1,8 @@
 # UDP2CAL
 ***Bidirectional Audio Streaming over LAN***
 
+**Ultra-lightweight (~7 MB RAM on PC) low-latency bidirectional audio streaming between Android and Windows over UDP/Opus.**
+
 **[中文](README.zh.md) | English**
 
 Use an Android phone as your PC's microphone and speaker: the phone's mic audio is Opus-encoded and sent over the LAN to the PC's virtual sound card, while the PC's speaker audio is streamed back to the phone's earpiece.
@@ -69,6 +71,10 @@ All technical documentation lives in [`docs/`](docs/README.md). (Documents are i
 | android-modern-main                                          | android-modern-settings                                          | android-modern-legal                                          |
 |:---------------------------------------------:|:---------------------------------------------:|:---------------------------------------------:|
 |<img src="docs/assets/android-modern-main.png" width="300" /> | <img src="docs/assets/android-modern-settings.png" width="300" /> | <img src="docs/assets/android-modern-legal.png" width="300" /> |
+
+| windows-usage                                          |
+|:---------------------------------------------:|
+|<img src="docs/assets/windows-usage.png" width="600" /> |
 
 | windows-main                                          |
 |:---------------------------------------------:|
