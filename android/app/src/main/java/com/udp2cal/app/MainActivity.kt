@@ -25,12 +25,15 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -102,7 +105,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // 用户从系统设置返回后重新判定（电池优化白名单 + 麦克风权限）
         refreshBatteryWhitelist()
         if (permissionDenied.value &&
@@ -147,27 +149,32 @@ class MainActivity : ComponentActivity() {
             var blackout by rememberSaveable { mutableStateOf(false) }
             val window = activity.window
 
-            // 息屏画面：黑底原生 SVG 动画全屏 + 隐藏系统栏，触屏/返回退出。
-            // 屏幕常亮由 Activity 生命周期统一控制；edge-to-edge 常开，
-            // 因此退出息屏时恢复的也是 false（由 Scaffold 再次避让系统栏）。
+            // 息屏画面：静态黑底 + 隐藏系统栏，触屏/返回退出。
+            // 常亮只属于息屏挂机；普通界面跟随系统超时灭屏（采集由前台服务继续）。
             DisposableEffect(blackout) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 if (blackout) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     controller.systemBarsBehavior =
                         WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                     controller.hide(WindowInsetsCompat.Type.systemBars())
                 } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     controller.show(WindowInsetsCompat.Type.systemBars())
                 }
                 onDispose {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     if (blackout) controller.show(WindowInsetsCompat.Type.systemBars())
                 }
             }
 
             LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                 if (blackout) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     WindowCompat.getInsetsController(window, window.decorView)
                         .hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
 
@@ -218,13 +225,21 @@ class MainActivity : ComponentActivity() {
                         }
 
                         if (blackout) {
-                            // 息屏画面：原生 Canvas 一比一复刻 android-modern-alwayson.svg 动画，触屏任意处退出
-                            StandbySvgAnimation(
+                            // 静态黑屏：不重绘、不常驻动画，触屏任意处退出
+                            Box(
                                 Modifier.fillMaxSize()
+                                    .background(Color.Black)
                                     .pointerInput(Unit) {
                                         detectTapGestures { blackout = false }
-                                    }
-                            )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.standby_exit_hint),
+                                    color = Color.White.copy(alpha = 0.16f),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
                         }
                     }
                 }

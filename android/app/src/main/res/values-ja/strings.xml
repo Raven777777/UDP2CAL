@@ -15,6 +15,7 @@
     <string name="action_collapse">閉じる</string>
     <string name="action_auto_discover">自動検出</string>
     <string name="action_standby">画面オフ待機</string>
+    <string name="standby_exit_hint">タップで待機を終了</string>
     <string name="action_searching">検索中…</string>
     <string name="action_select">選択 →</string>
 

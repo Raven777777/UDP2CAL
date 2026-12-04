@@ -15,6 +15,7 @@
     <string name="action_collapse">收起</string>
     <string name="action_auto_discover">自动发现</string>
     <string name="action_standby">息屏挂机</string>
+    <string name="standby_exit_hint">轻触退出息屏挂机</string>
     <string name="action_searching">搜索中…</string>
     <string name="action_select">选择 →</string>
 
