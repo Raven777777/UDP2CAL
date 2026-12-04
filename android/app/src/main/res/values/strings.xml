@@ -15,6 +15,7 @@
     <string name="action_collapse">Collapse</string>
     <string name="action_auto_discover">Auto discover</string>
     <string name="action_standby">Standby mode</string>
+    <string name="standby_exit_hint">Tap to exit standby</string>
     <string name="action_searching">Searching…</string>
     <string name="action_select">Select →</string>
 

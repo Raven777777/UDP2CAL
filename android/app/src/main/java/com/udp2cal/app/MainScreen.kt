@@ -5,11 +5,6 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -56,7 +51,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -490,27 +484,11 @@ private fun ConnectionCard(
     isRunning: Boolean,
     onToggle: () -> Unit
 ) {
-    val breathTransition = rememberInfiniteTransition(label = "heroBreath")
-    val breath by breathTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            tween(if (isRunning) 1700 else 2400, easing = FastOutSlowInEasing),
-            RepeatMode.Reverse
-        ),
-        label = "heroBreathValue"
-    )
     val ringColor by animateColorAsState(
         targetValue = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
         animationSpec = tween(220),
         label = "heroRingColor"
     )
-    // 连接中（已启动、尚未握手）时状态点做缓慢闪烁，已连接则常亮
-    val dotAlpha = if (statusText == stringResource(R.string.status_connecting)) {
-        1f - breath * 0.6f
-    } else {
-        1f
-    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -531,7 +509,6 @@ private fun ConnectionCard(
                 ) {
                     Box(
                         Modifier.size(8.dp)
-                            .alpha(dotAlpha)
                             .background(statusColor, CircleShape)
                     )
                     Spacer(Modifier.width(8.dp))
@@ -550,13 +527,12 @@ private fun ConnectionCard(
                 // 呼吸光环（非交互，仅状态提示）
                 Box(
                     Modifier.size(132.dp)
-                        .scale(1f + breath * 0.10f)
-                        .alpha(0.10f + breath * 0.22f)
+                        .alpha(0.24f)
                         .border(2.dp, ringColor, CircleShape)
                 )
                 Button(
                     onClick = hapticClick(onToggle),
-                    modifier = Modifier.size(112.dp).scale(1f + breath * 0.02f),
+                    modifier = Modifier.size(112.dp),
                     shape = CircleShape,
                     contentPadding = PaddingValues(0.dp),
                     colors = ButtonDefaults.buttonColors(
