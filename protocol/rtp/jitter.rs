@@ -691,6 +691,24 @@ impl JitterBuffer {
         self.last_rebase_reason.clear();
     }
 
+    /// 空闲恢复用：只在包时间戳落后于本地播放头时复位。
+    ///
+    /// DTX 静音期发送端仍按实时推进媒体时间戳，解码线程的尾部 hold/静音也
+    /// 推进 `next_ts`；恢复包通常正好接上时间线，无条件 reset 会白白丢掉
+    /// 健康时间线并在每次停顿后重新预缓冲（可闻空洞）。未起播时返回
+    /// `false`——[`Self::insert`] 会建立基准。
+    pub fn reset_if_behind(&mut self, pkt: &RtpPacket<'_>) -> bool {
+        if !self.started {
+            return false;
+        }
+        if extend_ts(self.highest_ts, pkt.timestamp) < self.next_ts {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+
     // ── 内部工具 ──
 
     /// 以给定 seq/ts 作为新基准，清空缓冲并回到预缓冲
@@ -1646,6 +1664,38 @@ mod tests {
         assert_eq!(jb.epoch, epoch);
         assert_eq!(jb.next_ts(), resume_ts);
         assert_eq!(pull_tags(&mut jb, 0, 1), vec![9]);
+    }
+
+    #[test]
+    fn reset_if_behind_keeps_continuous_timeline_after_dtx() {
+        // DTX 静音期发送端仍推进媒体时间戳；接收端尾部 hold/静音也按实时推进
+        // next_ts。恢复包准时接上时不得复位，否则每次停顿后都要重新预缓冲。
+        let mut jb = JitterBuffer::new();
+        for i in 0..8u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        pull_tags(&mut jb, 0, 8);
+        let hold = plc_hold_frames() as u64;
+        for _ in 0..150u64 {
+            let _ = jb.pull(0, 0, &mut [0u8; 1275]);
+        }
+        let resume_ts = 480 * (8 + 150 - hold);
+        assert_eq!(jb.next_ts(), resume_ts);
+        assert!(resume_ts > 480 * 100, "必须已越过 1 s 静音");
+
+        // 时间戳连续：接纳，且不得推进 epoch（不重建解码器）
+        let buf = pkt(9, resume_ts as u32, false, &[9]);
+        let p = parse(&buf).unwrap();
+        let epoch = jb.epoch;
+        assert!(!jb.reset_if_behind(&p));
+        assert_eq!(jb.epoch, epoch);
+        assert_eq!(jb.insert(&p), InsertResult::Inserted);
+
+        // 真正落在播放头之前的迟到包才需要复位
+        let buf = pkt(10, (resume_ts - 2 * 480) as u32, false, &[10]);
+        let p = parse(&buf).unwrap();
+        assert!(jb.reset_if_behind(&p));
+        assert!(!jb.is_started());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 package com.udp2cal.app.service
 
 import android.content.Context
+import android.media.AudioTimestamp
 import android.os.SystemClock
 import android.util.Log
 import com.udp2cal.app.AppLocale
@@ -513,6 +514,8 @@ internal class ReverseLink(
         // 多相 FIR，所以比率怎么扫都不会在 12 kHz 处起伏。
         val resampler = StreamResampler(2)
         resampler.setSourceRate(Udp2CalProtocol.OPUS_SAMPLE_RATE, Udp2CalProtocol.OPUS_SAMPLE_RATE)
+        // 设备时钟采样复用同一个对象：每 ~10 ms 调一次，不能每次分配
+        val clockTs = AudioTimestamp()
         var lastEpoch = -1L
         var lastLatencyLog = 0L
         var latencyMs = 0
@@ -531,7 +534,6 @@ internal class ReverseLink(
         var lastL = 0
         var lastR = 0
         var hasLast = false
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
 
         try {
         while (coroutineContext.isActive) {
@@ -696,9 +698,9 @@ internal class ReverseLink(
             // 网络到达抖动只进 jitter，绝不进重采样比率。
             // 设备钟差观测：优先 AudioTrack 时间戳（位置+单调时刻），
             // 避免把协程调度抖动误当成设备速率差；不可用时退回播放头。
-            val clock = player.deviceClockSample()
-            if (clock != null) {
-                deviceRate.observe(clock.first, clock.second)
+            val clock = player.deviceClockSample(clockTs)
+            if (clock) {
+                deviceRate.observe(clockTs.framePosition, clockTs.nanoTime)
             } else {
                 deviceRate.observe(head, System.nanoTime())
             }
