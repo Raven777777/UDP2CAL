@@ -2,7 +2,7 @@
 
 # UDP2CAL
 
-**超轻量（PC 端约 7 MB内存）低延迟双向音频串流：Android ↔ Windows，基于 UDP/Opus。**
+**超轻量低延迟双向音频串流：Android ↔ Windows，基于 UDP/Opus。**
 
 把 Android 手机当作电脑的麦克风与扬声器：手机麦克风音频经 Opus 编码通过局域网送达 PC 的虚拟声卡，PC 扬声器音频反向回传到手机听筒。
 
@@ -43,6 +43,8 @@ build.bat doctor --fix                               :: 环境体检与自动修
 ```
 
 不带参数运行 `build.bat` 可进入交互式菜单。
+
+Android Release 构建需要已配置发布密钥；未配置会直接失败（避免公共调试签名产物）。仅本机自测时加 `-PallowDebugSigning=true`（见 [docs/BUILD.md](docs/BUILD.md#发布签名)）。
 
 **开发**：Windows Rust 1.96+、VS Build Tools 2022、CMake 3.22+；Android JDK 17~22、Android SDK 35、NDK 27.0.12077973，外加 Rust `aarch64-linux-android` target（协议层交叉编译成 `libudp2cal_protocol.so`，见 [docs/BUILD.md](docs/BUILD.md)）
 

@@ -523,12 +523,12 @@ impl DecodeCtx {
         // `audible_ts` 已经扣掉了“PCM 环 + 声卡排队”对应的媒体量，
         // 因此 now − arrival(audible_ts) **本身**就是听感延迟，不能再加
         // device_latency（旧公式把声卡等待算了两遍）。
-        if let Some(at) = arrival {
-            let dev_ms = self.aw.device_latency_ms();
-            DEVICE_LATENCY_MS.store(dev_ms, Ordering::Relaxed);
-            let age_ms = at.elapsed().as_millis().min(u32::MAX as u128) as u32;
-            LATENCY_MS.store(age_ms, Ordering::Relaxed);
-        }
+        // 两个量都必须每次都写：否则停止/重启后 UI 会一直显示上一次会话的旧值。
+        DEVICE_LATENCY_MS.store(self.aw.device_latency_ms(), Ordering::Relaxed);
+        let age_ms = arrival.map_or(0, |at| {
+            at.elapsed().as_millis().min(u32::MAX as u128) as u32
+        });
+        LATENCY_MS.store(age_ms, Ordering::Relaxed);
     }
 
     /// 按 pull 结果解码/PLC/静音并写入 PCM 环；统计顺序与接缝电平由

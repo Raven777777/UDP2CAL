@@ -347,6 +347,25 @@ fn apply_config(encoder: &mut audiopus::coder::Encoder, cfg: &OpusReverseConfig)
 // 反向音频发送器
 // ═══════════════════════════════════════════════════════════════════
 
+/// 当前默认播放端点的稳定 id。
+///
+/// `LoopbackCapture` 只在创建时解析一次默认端点；用户切换默认输出后旧客户端
+/// 仍然“有效”但永远静音，只能靠比较 id 发现。解析失败返回 `None`，调用方
+/// 不得据此重建（避免音频服务抖动时反复拆建）。
+fn default_render_device_id() -> Option<String> {
+    // SAFETY: 反向线程已 `CoInitializeEx`；`GetId` 返回的 PWSTR 由
+    // `CoTaskMemFree` 恰好释放一次，`to_string` 只读取该字符串。
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let id = device.GetId().ok()?;
+        let text = id.to_string().ok();
+        CoTaskMemFree(Some(id.as_ptr() as _));
+        text
+    }
+}
+
 /// 环回采集客户端的可重建状态：设备失效、音频服务重启、端点切换后，
 /// 旧客户端可能永远返回错误，必须按 500 ms 退避重建而不是一直发静音。
 struct CaptureState {
@@ -355,6 +374,10 @@ struct CaptureState {
     /// 重采样器与播放侧、Android 共用 `protocol/resampler.rs`。
     resampler: Option<Resampler>,
     last_capture_attempt: Option<Instant>,
+    /// 创建当前客户端时解析到的默认播放端点 id（用于发现设备切换）。
+    device_id: Option<String>,
+    /// 上一次检查默认端点的时刻（最多每秒一次，避免每 10 ms 走一次 COM）。
+    last_device_check: Instant,
     last_capture_fail_log: Instant,
     read_errors: u32,
     loopback: Vec<f32>,
@@ -364,6 +387,18 @@ struct CaptureState {
 impl CaptureState {
     /// 没有可用采集客户端时，按 500 ms 退避重建；初始化失败不能直接退出线程。
     fn ensure_capture(&mut self) {
+        // 默认播放端点切换后旧环回客户端仍然有效但永远静音：每秒最多查一次，
+        // 发现变化就丢弃，交给下面的 500 ms 退避重建。解析失败时不动。
+        if self.capture.is_some() && self.last_device_check.elapsed() >= Duration::from_secs(1) {
+            self.last_device_check = Instant::now();
+            if let Some(id) = default_render_device_id()
+                && self.device_id.as_deref().is_some_and(|old| old != id.as_str())
+            {
+                logf!("[Reverse] 默认播放端点已切换，重建环回捕获");
+                self.capture = None;
+                self.resampler = None;
+            }
+        }
         if self.capture.is_none()
             && self
                 .last_capture_attempt
@@ -371,6 +406,8 @@ impl CaptureState {
                 .unwrap_or(true)
         {
             self.last_capture_attempt = Some(Instant::now());
+            // 与本次 `new` 的解析同源；若恰好切换，下一次检查会再建一次。
+            let device_id = default_render_device_id();
             match LoopbackCapture::new() {
                 Some(c) => {
                     let rate = c.sample_rate();
@@ -378,6 +415,7 @@ impl CaptureState {
                     rs.set_source_rate(rate, rtp::OPUS_SAMPLE_RATE);
                     self.resampler = Some(rs);
                     self.capture = Some(c);
+                    self.device_id = device_id;
                     self.read_errors = 0;
                     logf!("[Reverse] 环回捕获已就绪（{} Hz）", rate);
                 }
@@ -841,6 +879,8 @@ impl ReverseSender {
             // 重采样器与播放侧、Android 共用 `protocol/resampler.rs`。
             resampler: None,
             last_capture_attempt: None,
+            device_id: None,
+            last_device_check: Instant::now(),
             last_capture_fail_log: Instant::now() - Duration::from_secs(10),
             read_errors: 0,
             loopback: Vec::with_capacity(2_048),

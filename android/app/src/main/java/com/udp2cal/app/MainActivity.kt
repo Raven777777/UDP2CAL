@@ -269,13 +269,10 @@ class MainActivity : ComponentActivity() {
 
     private fun doStart(ip: String, port: Int) {
         Prefs.targetIp = ip; Prefs.targetPort = port
-        val sampleRateHz = Udp2CalProtocol.OPUS_SAMPLE_RATE
-        // 码率已是具体档位（Prefs 读出即吸附），不存在自动档
-        val bitrateKbps = Prefs.opusBitrateKbps
 
         val action = {
             startService(Intent(this, CaptureService::class.java))
-            captureService?.startCapture(sampleRateHz, bitrateKbps, ip, port, Prefs.testToneMode)
+            captureService?.startCapture(ip, port, Prefs.testToneMode)
             Unit
         }
         if (captureService != null) action() else pendingStart = action

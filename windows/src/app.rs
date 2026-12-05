@@ -36,9 +36,6 @@ pub(crate) enum Message {
     Disconnected,
     /// 引擎级失败（监听失败 / 音频初始化失败）：必须回到停止态并把原因显示出来
     EngineError(String),
-    /// P2P 绑定/重连状态变化：只触发一次重绘，不携带也不修改任何遥测数据。
-    /// （历史实现用 bitrate=0 的 StatusUpdate 充当重绘信号，导致码率显示每秒闪一次 0）
-    PeerStateChanged,
     /// 未配对设备请求连接：必须由本机用户显式允许后才建立绑定。
     PairingRequest(PairingRequest),
     AllowPairing,
@@ -277,7 +274,7 @@ impl AppState {
     /// 回到停止态：复位会话与所有随运行态变化的界面字段。
     ///
     /// `disable_reverse` 保留 ToggleRunning 的额外副作用；提示行由调用方
-    /// 按各自语义处理（停止时清空、引擎错误时写入错误文本）。
+    /// 按各自语义处理（停止时只清 Info 提示、引擎错误时写入错误文本）。
     fn reset_to_stopped(&mut self, disable_reverse: bool) {
         self.session.set_running(false);
         if disable_reverse {
@@ -370,7 +367,7 @@ impl AppState {
 
                 if self.is_running {
                     self.reset_to_stopped(true);
-                    self.notice.clear();
+                    self.clear_info_notice();
                 } else {
                     let port: u16 = match self.port_input.parse() {
                         Ok(p) => p,
@@ -537,7 +534,6 @@ impl AppState {
                 self.notice_level = NoticeLevel::Error;
                 Task::none()
             }
-            Message::PeerStateChanged => Task::none(),
             Message::PairingRequest(req) => {
                 // 停止后迟到的配对请求：不弹窗、不写配对。同时释放控制面的
                 // 提示槽，避免下次启动时该设备因 prompted != 0 永远被 Ignore。

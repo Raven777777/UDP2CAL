@@ -30,7 +30,7 @@ val scriptLogger = logger
 // 两个产物：
 //   * Android: libudp2cal_protocol.so（按 -PtargetAbi 交叉编译，NDK clang 做链接器）
 //   * 桌面 JVM: udp2cal_protocol.dll（`cargo build --release --features jni`），
-//     让现有 59 个 Kotlin 单测能在 JVM 上原样跑——等于给 JNI 层做一致性回归。
+//     让现有 Kotlin 单测能在 JVM 上原样跑——等于给 JNI 层做一致性回归。
 // 仓库布局：`android/` 是 Gradle 根，Rust crate 在它的同级 `protocol/`
 val protocolDir = rootProject.file("../protocol").canonicalFile
 val ndkVersionStr = "27.0.12077973"
@@ -134,6 +134,8 @@ val cargoBuildAndroidProtocol = tasks.register<Exec>("cargoBuildAndroidProtocol"
     }
     encodedFlags += "-Clink-arg=--target=$clangTriple$androidApi"
     encodedFlags += "-Clink-arg=--sysroot=${sysroot.absolutePath}"
+    // Android 15+ 的 16 KB 页设备要求 .so 的 LOAD 段按 16 KB 对齐
+    encodedFlags += "-Clink-arg=-Wl,-z,max-page-size=16384"
     environment("CARGO_ENCODED_RUSTFLAGS", encodedFlags.joinToString("\u001f"))
     commandLine(cargoBuildArgs("--target", rustTriple))
 }
@@ -181,7 +183,9 @@ android {
             cmake {
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",
-                    "-DCMAKE_BUILD_TYPE=MinSizeRel"
+                    "-DCMAKE_BUILD_TYPE=MinSizeRel",
+                    // 16 KB 页对齐（NDK r27 需显式开启）
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
                 )
             }
         }
@@ -206,15 +210,31 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 发布密钥来自 local.properties / 环境变量；
-            // 未配置时回落到**本机**调试密钥（~/.android/debug.keystore，不入库），
-            // 保证 `build.bat android --release` 产出的 APK 可直接安装自测。
+            // 发布密钥来自 local.properties / 环境变量；未配置时**故意让 Release 失败**：
+            // 否则产物会用公共调试签名，任何人都能伪造升级包。仅自测时用
+            // -PallowDebugSigning=true 显式放行到本机调试密钥。
             val releaseSigning = signingConfigs.findByName("release")
             if (releaseSigning == null) {
-                scriptLogger.warn(
-                    "UDP2CAL: 未配置发布密钥（RELEASE_STORE_FILE / UDP2CAL_STORE_FILE），" +
-                    "本次 Release 使用本机调试签名，仅供自测；正式分发前请先配置密钥库。"
-                )
+                // 用任务图而不是 packaging 任务的 doFirst：后者 UP-TO-DATE 时不执行，
+                // 未配置密钥也能“成功”。
+                project.gradle.taskGraph.addTaskExecutionGraphListener { graph ->
+                    val packaging = graph.allTasks.any {
+                        it.name.endsWith("Release") &&
+                            (it.name.startsWith("package") || it.name.startsWith("bundle"))
+                    }
+                    if (packaging) {
+                        if (!project.hasProperty("allowDebugSigning")) {
+                            throw GradleException(
+                                "未配置发布密钥（RELEASE_STORE_FILE / UDP2CAL_STORE_FILE）。" +
+                                "Release 不再回落到公共调试签名，否则任何人都能伪造升级包；" +
+                                "正式分发请配置密钥库，本机自测请加 -PallowDebugSigning=true。"
+                            )
+                        }
+                        scriptLogger.warn(
+                            "UDP2CAL: 未配置发布密钥，本次 Release 使用本机调试签名（-PallowDebugSigning=true），仅供自测。"
+                        )
+                    }
+                }
             }
             signingConfig = releaseSigning ?: signingConfigs.getByName("debug")
         }

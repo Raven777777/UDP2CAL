@@ -102,17 +102,18 @@ internal class ControlLoop(
             packetLoss = cfg.packetLoss,
         ).encode()
     }
+}
 
-    private fun mapSignal(sig: Int): Int = when (sig) {
-        3001 -> 1 // OPUS_SIGNAL_VOICE
-        else -> 2 // OPUS_SIGNAL_MUSIC（3002/3003/3004 均按音乐信号提示编码器）
-    }
+// CONNECT 参数 → Opus 枚举：内部协议码固定，未知值保守地按音乐/全带宽处理。
+internal fun mapSignal(sig: Int): Int = when (sig) {
+    3001 -> 1 // OPUS_SIGNAL_VOICE
+    else -> 2 // OPUS_SIGNAL_MUSIC（3002/3003/3004 均按音乐信号提示编码器）
+}
 
-    private fun mapBandwidth(bw: Int): Int = when (bw) {
-        1101 -> 0
-        1102 -> 1
-        1103 -> 2
-        1104 -> 3
-        else -> 4
-    }
+internal fun mapBandwidth(bw: Int): Int = when (bw) {
+    1101 -> 0
+    1102 -> 1
+    1103 -> 2
+    1104 -> 3
+    else -> 4
 }

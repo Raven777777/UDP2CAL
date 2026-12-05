@@ -146,6 +146,8 @@ fun MainScreen(
     }
     val shownPort = targetPort.ifBlank { Udp2CalProtocol.DEFAULT_LISTEN_PORT.toString() }
     val targetLabel = if (targetIp.isBlank()) stringResource(R.string.target_none) else "$targetIp:$shownPort"
+    // 目标非法时禁用「开始」，避免存下空 IP / 越界端口后永远连不上
+    val target = parseTarget(targetIp, targetPort)
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -184,12 +186,12 @@ fun MainScreen(
                     statusText = statusText,
                     statusColor = statusColor,
                     isRunning = isRunning,
+                    startEnabled = target != null,
                     onToggle = {
                         if (isRunning) {
                             onStop()
                         } else {
-                            val p = targetPort.toIntOrNull() ?: Udp2CalProtocol.DEFAULT_LISTEN_PORT
-                            onStart(targetIp, p)
+                            target?.let { onStart(it.first, it.second) }
                         }
                     }
                 )
@@ -266,7 +268,7 @@ fun MainScreen(
                                 singleLine = true,
                                 enabled = !isRunning,
                                 modifier = Modifier.fillMaxWidth().onFocusChanged { fs ->
-                                    if (!fs.isFocused) { Prefs.targetIp = targetIp }
+                                    if (!fs.isFocused) { Prefs.targetIp = targetIp.trim() }
                                 }
                             )
                             OutlinedTextField(
@@ -280,7 +282,8 @@ fun MainScreen(
                                 enabled = !isRunning,
                                 modifier = Modifier.fillMaxWidth().onFocusChanged { fs ->
                                     if (!fs.isFocused) {
-                                        Prefs.targetPort = targetPort.toIntOrNull()
+                                        Prefs.targetPort = targetPort.trim().toIntOrNull()
+                                            ?.takeIf { it in 1..65535 }
                                             ?: Udp2CalProtocol.DEFAULT_LISTEN_PORT
                                     }
                                 }
@@ -482,6 +485,7 @@ private fun ConnectionCard(
     statusText: String,
     statusColor: Color,
     isRunning: Boolean,
+    startEnabled: Boolean,
     onToggle: () -> Unit
 ) {
     val ringColor by animateColorAsState(
@@ -532,6 +536,7 @@ private fun ConnectionCard(
                 )
                 Button(
                     onClick = hapticClick(onToggle),
+                    enabled = isRunning || startEnabled,
                     modifier = Modifier.size(112.dp),
                     shape = CircleShape,
                     contentPadding = PaddingValues(0.dp),

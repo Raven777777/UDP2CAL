@@ -314,19 +314,21 @@ pub(crate) fn udp_receiver_stream(
                             continue;
                         }
                         // 网络线程只插入，不解码、不阻塞等待播放
-                        // 空闲恢复：长时间无包后，本地已把播放头推到远超前于发送端，
-                        // 必须先 reset 再按首包重新起播（否则恢复包全被当 late 丢弃）。
+                        // 空闲恢复：长时间无包后，本地播放头可能已越过发送端时间线，
+                        // 只有恢复包确实落后时才 reset（否则恢复包会被当 late 丢弃）。
+                        // DTX 静音期发送端仍推进媒体时间戳，准时恢复包必须正常插入。
                         let idle_too_long = last_rtp_at
                             .map(|at| at.elapsed().as_millis() > RTP_IDLE_RESET_MS as u128)
                             .unwrap_or(false);
+                        let mut reset = false;
                         let accepted = {
                             let mut jb = session.jitter();
                             if idle_too_long {
-                                jb.reset();
+                                reset = jb.reset_if_behind(&pkt);
                             }
                             jb.insert(&pkt) != protocol::rtp::InsertResult::Dropped
                         };
-                        if idle_too_long {
+                        if reset {
                             logf!(
                                 "[RTP] 空闲超过 {}ms，已重置抖动缓冲并按首包重新起播",
                                 RTP_IDLE_RESET_MS
