@@ -51,7 +51,7 @@ class AudioPlayer(private val context: Context) {
     private val trackLock = Any()
 
     /** 是否成功启用 VOICE_COMMUNICATION 模式（含 AEC 能力） */
-    @Volatile var isVoiceCommActive: Boolean = false
+    @Volatile private var isVoiceCommActive: Boolean = false
 
     /** 播放头换算：raw 为 32 位回绕计数，frames 为累计帧数 */
     private var headRaw: Int = 0
@@ -127,6 +127,7 @@ class AudioPlayer(private val context: Context) {
                     )
                 ) {
                     Log.e(TAG, "AudioTrack 创建彻底失败")
+                    restoreAudioRoute()
                     return false
                 }
             }
@@ -140,6 +141,7 @@ class AudioPlayer(private val context: Context) {
                 )
             ) {
                 Log.e(TAG, "AudioTrack 创建彻底失败")
+                restoreAudioRoute()
                 return false
             }
         }
@@ -150,7 +152,7 @@ class AudioPlayer(private val context: Context) {
             Log.e(TAG, "AudioTrack.play() 失败", e)
             audioTrack?.release()
             audioTrack = null
-            if (voiceMode) routeToEarpiece(false)
+            restoreAudioRoute()
             return false
         }
 
@@ -232,18 +234,19 @@ class AudioPlayer(private val context: Context) {
     /**
      * 设备时钟采样：优先用 [AudioTrack.getTimestamp] 给出的
      * “播放位置 + CLOCK_MONOTONIC 时刻”，它不包含协程被调度回来的抖动；
-     * 不可用时返回 null，由调用方退回 `(playbackHeadFrames, System.nanoTime())`。
+     * 成功返回 true 并填充 [out]，失败返回 false，由调用方退回
+     * `(playbackHeadFrames, System.nanoTime())`。
+     * 传入复用的 [AudioTimestamp]：本方法每 ~10 ms 调一次，不能每次分配。
      */
-    fun deviceClockSample(): Pair<Long, Long>? = synchronized(trackLock) {
-        val track = audioTrack ?: return@synchronized null
-        val ts = AudioTimestamp()
+    fun deviceClockSample(out: AudioTimestamp): Boolean = synchronized(trackLock) {
+        val track = audioTrack ?: return@synchronized false
         try {
-            if (track.getTimestamp(ts) && ts.nanoTime > 0L) {
-                return@synchronized ts.framePosition to ts.nanoTime
+            if (track.getTimestamp(out) && out.nanoTime > 0L) {
+                return@synchronized true
             }
         } catch (_: Exception) {
         }
-        null
+        false
     }
 
     /**

@@ -55,7 +55,7 @@ udp2cal/
 │  ├─ Cargo.toml
 │  ├─ lang/         # 内嵌语言文件（en-US / zh-CN / ja-JP .lang），build.rs 自动扫描
 │  └─ build.rs      # 构建脚本：icon.png → ICO，嵌入 PE 资源；扫描 lang/ 生成内嵌语言表
-├─ protocol/       # 协议真源（Rust crate）：protocol.rs 控制面 + rtp/ 媒体面 + resampler.rs 重采样 + jni.rs JNI 表面
+├─ protocol/       # 协议真源（Rust crate）：protocol.rs 控制面 + rtp/ 媒体面 + resampler.rs 重采样 + jni/ JNI 表面
 ├─ vendor/         # audiopus / audiopus_sys 本地补丁副本（Cargo [patch.crates-io]）
 ├─ docs/           # 项目文档（本目录）
 ├─ build.bat       # 统一构建入口（Windows / Android / ADB / 体检）
@@ -79,9 +79,9 @@ v1.4.0 及之前的 `Udp2CalProtocol.kt` 是 `protocol/rtp.rs` + `protocol/proto
 | --- | --- |
 | `protocol/protocol.rs`、`protocol/rtp/`（`header` / `jitter` / `step` / `drift` / `device_rate`） | **唯一实现**（控制面 / RTP / 抖动缓冲 / 水位与比率控制） |
 | `protocol/resampler.rs` | **唯一实现**：32 相 × 48 抽头多相 FIR 重采样。Windows 播放（`audio.rs`）、Windows 采集（`capture.rs`）直接调用；Android 经 JNI 调用同一段机器码 |
-| `protocol/jni.rs` | `#[cfg(feature = "jni")]` 的 JNI 表面，全部 `Java_com_udp2cal_app_native_ProtocolNative_*` 符号 |
+| `protocol/jni/mod.rs` | `#[cfg(feature = "jni")]` 的 JNI 表面，全部 `Java_com_udp2cal_app_native_ProtocolNative_*` 符号 |
 | `android/.../native/ProtocolNative.kt` | `external fun` 声明 + `System.loadLibrary("udp2cal_protocol")` |
-| `android/.../Udp2CalProtocol.kt` | 只剩常量、DTO 打包/解包与 `get()` 转发（559 行） |
+| `android/.../Udp2CalProtocol.kt` | 只剩常量、DTO 打包/解包与 `get()` 转发（565 行） |
 | `android/.../StreamResampler.kt` | 重采样的 JNI 胶水：句柄 + 输出缓冲，不含 DSP 逻辑 |
 
 三个接线点：
@@ -178,8 +178,9 @@ tokio = { version = "1.54", features = ["net", "sync", "rt", "macros", "time"] }
 windows = { version = "0.62", features = [
     "Win32_Security", "Win32_System_Com", "Win32_System_LibraryLoader",
     "Win32_System_Threading", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation",
+    "Win32_NetworkManagement_WindowsFirewall", "Win32_System_Ole", "Win32_System_Variant",
     "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
-    "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Globalization",
     "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming",
 ] }
 ```
@@ -201,7 +202,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 反向编码（PC 环回） | 48 kHz / 立体声 / 10 ms | CONNECT 携带 Opus 参数，PC **仅在变化时**应用 |
 | 采样率 | 48 kHz 固定 | 不协商；PC 输出设备非 48 kHz 由 `AudioWriter` 按固定比率重采样 |
 | 帧长 | 10 ms 固定（480 采样） | `frame_ms != 10` 直接拒绝连接 |
-| 码率 | 五档 64/128/256/384/512 kbps（默认 256，上限 512）；`0` 仅作协议兼容 | `clamp_bitrate_kbps()` / `snap_bitrate_kbps()` 两端一致 |
+| 码率 | 五档 64/128/256/384/512 kbps（默认 128，上限 512）；`0` 仅作协议兼容 | `clamp_bitrate_kbps()` / `snap_bitrate_kbps()` 两端一致 |
 | 传输 | 服务端口 UDP，控制包 + 正向 RTP 同 socket | 首字节解复用 |
 | 接收端 | 单方向一个 `JitterBuffer` + 一个解码实例 | 不需要"5 个采样率解码器" |
 | 发现 | Windows 监听 44043，DISCOVER_REPLY 带 `listen_port` | Android 用该端口连接，不再假定 44044；IPv4 广播仅覆盖本地广播域 |

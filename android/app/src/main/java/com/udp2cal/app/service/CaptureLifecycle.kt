@@ -55,8 +55,6 @@ internal class CaptureLifecycle(
     }
 
     private data class CaptureParams(
-        val sampleRateHz: Int,
-        val bitrateKbps: Int,
         val targetIp: String,
         val targetPort: Int,
         val testTone: Boolean,
@@ -120,14 +118,12 @@ internal class CaptureLifecycle(
     // ══════════════════════════════════════════════════════════
 
     fun startCapture(
-        sampleRateHz: Int,
-        bitrateKbps: Int,
         targetIp: String,
         targetPort: Int,
         testTone: Boolean = false,
     ) {
         synchronized(lifecycleLock) {
-            val params = CaptureParams(sampleRateHz, bitrateKbps, targetIp, targetPort, testTone)
+            val params = CaptureParams(targetIp, targetPort, testTone)
             val old = captureJob
             if (old != null) {
                 // 旧任务可能仍在拆除对象（已 cancel 但 finally 没跑完）：先登记
@@ -350,7 +346,7 @@ internal class CaptureLifecycle(
         }
     }
 
-    /** 服务停机：热循环专用线程都已空闲后才可关闭，不留孤儿线程 */
+    /** 服务停机：关闭热循环专用执行器（shutdown 不打断进行中的任务） */
     fun closeThreads() {
         runCatching { micDispatcher.close() }
         runCatching { reverseRxDispatcher.close() }
@@ -444,7 +440,6 @@ internal class CaptureLifecycle(
             val p = activeParams
             if (p != null) {
                 pendingRestart = p.copy(
-                    bitrateKbps = Prefs.opusBitrateKbps,
                     testTone = Prefs.testToneMode,
                 )
                 pendingRestartIsExplicit = false

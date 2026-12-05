@@ -101,12 +101,10 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
     }
 
     fun startCapture(
-        sampleRateHz: Int,
-        bitrateKbps: Int,
         targetIp: String,
         targetPort: Int,
         testTone: Boolean = false,
-    ) = lifecycle.startCapture(sampleRateHz, bitrateKbps, targetIp, targetPort, testTone)
+    ) = lifecycle.startCapture(targetIp, targetPort, testTone)
 
     fun stopCapture() {
         // 先停通知收集器：否则 IO 侧收到 connected=false 后会在
@@ -238,15 +236,17 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
             val after = lifecycle.sessionJobs()
             joined && after.all { it.isCompleted }
         }
+        // 执行器必须关闭：close() 只是 shutdown()，不阻塞也不打断当前任务，
+        // 卡在 JNI 的线程跑完即退出；不关则非守护的空闲线程会一直存活。
+        lifecycle.closeThreads()
         if (!allExited) {
             // 仍有协程没退出（如 receive() 卡死）：句柄宁可不归还——泄漏一小块
-            // Rust 堆，远好于与还在执行的原生调用竞争。
+            // Rust 堆，远好于与还在执行的原生调用竞争。卡住的线程会随着这次
+            // JNI 返回自行退出（执行器已 shutdown，不再接新任务）。
             Log.w(TAG, "协程未在 1s 内退出，保留原生句柄以避免 use-after-free")
             super.onDestroy()
             return
         }
-        // 热循环专用线程此时都已空闲：随服务一起停掉，不留孤儿线程。
-        lifecycle.closeThreads()
         // 原生句柄用完之后必须归还：JitterBuffer/DriftController/DeviceRateEstimator
         // 的状态在 Rust 堆上（protocol/jni.rs），Kotlin 只是持有 jlong 句柄。
         lifecycle.closeNative()

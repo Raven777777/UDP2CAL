@@ -838,7 +838,6 @@ impl Session {
                     cfg.reverse_port
                 );
             }
-            let _ = output.try_send(Message::PeerStateChanged);
             self.send_connect_ack(socket, src_addr, reverse_ssrc, cfg.forward_ssrc)
                 .await;
             return;

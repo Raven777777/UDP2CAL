@@ -51,31 +51,36 @@ impl HiResTimer {
 
     /// 睡到 `deadline`（`Instant` 语义，已是过去则立即返回）。
     ///
+    /// 单次等待受 [`WAIT_CAP_MS`] 限制，超过它的截止时间按剩余时长分段等待，
+    /// 每段重新武装计时器，直到真正到达截止时间。
+    ///
     /// 返回实际醒来时刻，便于上层统计迟到量（Sunshine 的 "Sleep overshoot"）。
     pub fn wait_until(&self, deadline: Instant) -> Instant {
-        let now = Instant::now();
-        let Some(remaining) = deadline.checked_duration_since(now) else {
-            return now;
-        };
-        // `SetWaitableTimerEx` 的 due time 是 100 ns 单位，负数表示相对时间。
-        // 向上取整到 100 ns：早醒会让 10 ms 网格重新积累漂移。
-        let units = (remaining.as_nanos().saturating_add(99) / 100).min(i64::MAX as u128) as i64;
-        let due = -units.max(1);
-        // SAFETY: 句柄由 `new` 创建且在 `self` 生命周期内有效；`ptimerstate`
-        // 指向栈上一个局部 `i64`，调用期间不会被移动；其余参数为 NULL/0。
-        unsafe {
-            if SetWaitableTimerEx(self.handle, &due, 0, None, None, None, 0).is_err() {
-                // 武装失败：退回可被 tick 量化的粗睡，绝不空转
-                std::thread::sleep(remaining.min(Duration::from_millis(WAIT_CAP_MS as u64)));
-                return Instant::now();
+        loop {
+            let now = Instant::now();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                return now;
+            };
+            // `SetWaitableTimerEx` 的 due time 是 100 ns 单位，负数表示相对时间。
+            // 向上取整到 100 ns：早醒会让 10 ms 网格重新积累漂移。
+            let units =
+                (remaining.as_nanos().saturating_add(99) / 100).min(i64::MAX as u128) as i64;
+            let due = -units.max(1);
+            // SAFETY: 句柄由 `new` 创建且在 `self` 生命周期内有效；`ptimerstate`
+            // 指向栈上一个局部 `i64`，调用期间不会被移动；其余参数为 NULL/0。
+            unsafe {
+                if SetWaitableTimerEx(self.handle, &due, 0, None, None, None, 0).is_err() {
+                    // 武装失败：退回可被 tick 量化的粗睡，绝不空转
+                    std::thread::sleep(remaining.min(Duration::from_millis(WAIT_CAP_MS as u64)));
+                    continue;
+                }
+                let ms = remaining
+                    .as_millis()
+                    .saturating_add(2)
+                    .clamp(1, WAIT_CAP_MS as u128) as u32;
+                WaitForSingleObject(self.handle, ms);
             }
-            let ms = remaining
-                .as_millis()
-                .saturating_add(2)
-                .clamp(1, WAIT_CAP_MS as u128) as u32;
-            WaitForSingleObject(self.handle, ms);
         }
-        Instant::now()
     }
 }
 
@@ -122,6 +127,21 @@ mod tests {
                 woke.duration_since(start)
             );
         }
+    }
+
+    #[test]
+    fn wait_until_deadline_beyond_wait_cap_is_not_early() {
+        let Some(timer) = HiResTimer::new() else {
+            return;
+        };
+        // 超过单次等待上限（50 ms）的截止时间也必须等满，不得分段早退。
+        let start = Instant::now();
+        let woke = timer.wait_until(start + Duration::from_millis(80));
+        assert!(
+            woke.duration_since(start) >= Duration::from_millis(79),
+            "80 ms 截止时间提前返回，实际 {:?}",
+            woke.duration_since(start)
+        );
     }
 
     #[test]
