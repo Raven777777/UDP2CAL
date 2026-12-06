@@ -210,28 +210,22 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 发布密钥来自 local.properties / 环境变量；未配置时**故意让 Release 失败**：
-            // 否则产物会用公共调试签名，任何人都能伪造升级包。仅自测时用
-            // -PallowDebugSigning=true 显式放行到本机调试密钥。
+            // 发布密钥来自 local.properties / 环境变量；未配置时回落到本机调试密钥，
+            // 只告警不阻断（开发者未上架前需要用 GitHub 出包）。
             val releaseSigning = signingConfigs.findByName("release")
             if (releaseSigning == null) {
                 // 用任务图而不是 packaging 任务的 doFirst：后者 UP-TO-DATE 时不执行，
-                // 未配置密钥也能“成功”。
+                // 未配置密钥时就不会告警。
                 project.gradle.taskGraph.addTaskExecutionGraphListener { graph ->
                     val packaging = graph.allTasks.any {
                         it.name.endsWith("Release") &&
                             (it.name.startsWith("package") || it.name.startsWith("bundle"))
                     }
                     if (packaging) {
-                        if (!project.hasProperty("allowDebugSigning")) {
-                            throw GradleException(
-                                "未配置发布密钥（RELEASE_STORE_FILE / UDP2CAL_STORE_FILE）。" +
-                                "Release 不再回落到公共调试签名，否则任何人都能伪造升级包；" +
-                                "正式分发请配置密钥库，本机自测请加 -PallowDebugSigning=true。"
-                            )
-                        }
                         scriptLogger.warn(
-                            "UDP2CAL: 未配置发布密钥，本次 Release 使用本机调试签名（-PallowDebugSigning=true），仅供自测。"
+                            "UDP2CAL: 未配置发布密钥（RELEASE_STORE_FILE / UDP2CAL_STORE_FILE），" +
+                            "本次 Release 使用本机调试密钥签名（~/.android/debug.keystore）；" +
+                            "只有同一台机器签出的新版能覆盖升级，正式分发前请配置正式密钥库。"
                         )
                     }
                 }

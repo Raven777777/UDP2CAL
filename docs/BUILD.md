@@ -172,7 +172,16 @@ RELEASE_KEY_PASSWORD=******
 对应环境变量为 `UDP2CAL_STORE_FILE / UDP2CAL_STORE_PASSWORD / UDP2CAL_KEY_ALIAS / UDP2CAL_KEY_PASSWORD`。
 
 - **已配置** → Release 使用该密钥签名，可覆盖升级旧版本（需与旧 APK 同一密钥）。
-- **未配置** → Release **构建失败**（避免产出用公共调试签名、可被伪造更新的 APK）。仅本机自测时可显式放行：`./gradlew :app:assembleRelease -PallowDebugSigning=true`（Windows：`gradlew.bat`），此时回落到本机调试密钥 `~/.android/debug.keystore`（每台机器不同、不入库），APK 仅供自测，构建日志会打印警告。
+- **未配置** → Release **照常构建**，回落到本机调试密钥 `~/.android/debug.keystore`（每台机器不同、不入库），构建日志打印警告。产物仅供自测/内部试用：只有同一台机器签出的新版能覆盖升级，且换正式密钥后需卸载旧版。
+- 想把这枚调试密钥当作发布密钥长期用（未上架时的常见做法）：不要直接指向 `~/.android/debug.keystore`（被 Studio 重建时签名会变），而是复制一份并改口令——私钥不变，签名不变，已装机可覆盖升级：
+
+```bat
+keytool -importkeystore -srckeystore "%USERPROFILE%\.android\debug.keystore" -srcstorepass android ^
+  -srcalias androiddebugkey -destalias udp2cal ^
+  -destkeystore C:\keys\udp2cal-release.jks -deststoretype PKCS12 -deststorepass 新口令
+```
+
+  然后把上面四项指向副本（`RELEASE_KEY_ALIAS=udp2cal`，两个口令都用新口令）。用 `apksigner verify --print-certs` 核对 SHA-256 不变。
 - 若设备上已装过用其他密钥签名的旧版，安装会报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。安装脚本不会自动卸载，以免清除 `device_id`、连接目标和用户设置；确需切换签名时，请先确认可丢失这些应用私有数据，再在设备设置中手动卸载旧版后安装。
 - 若遇到 `INSTALL_FAILED_VERSION_DOWNGRADE`，安装脚本会先用 `adb install -r -d` 尝试保留数据降级；若设备拒绝，脚本停止，不会自动卸载。
 

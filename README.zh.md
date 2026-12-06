@@ -44,7 +44,7 @@ build.bat doctor --fix                               :: 环境体检与自动修
 
 不带参数运行 `build.bat` 可进入交互式菜单。
 
-Android Release 构建需要已配置发布密钥；未配置会直接失败（避免公共调试签名产物）。仅本机自测时加 `-PallowDebugSigning=true`（见 [docs/BUILD.md](docs/BUILD.md#发布签名)）。
+Android Release 构建未配置发布密钥时只告警并回落到本机调试密钥，产物适合自测/内部试用（见 [docs/BUILD.md](docs/BUILD.md#发布签名)）。
 
 **开发**：Windows Rust 1.96+、VS Build Tools 2022、CMake 3.22+；Android JDK 17~22、Android SDK 35、NDK 27.0.12077973，外加 Rust `aarch64-linux-android` target（协议层交叉编译成 `libudp2cal_protocol.so`，见 [docs/BUILD.md](docs/BUILD.md)）
 
