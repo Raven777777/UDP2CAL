@@ -15,6 +15,10 @@ ROOT = SCRIPTS_DIR.parent
 LOG_DIR = SCRIPTS_DIR / "logs"
 CACHE_DIR = SCRIPTS_DIR / ".cache"
 
+# 共享 libopus 源码树：不入库，由 scripts/udp2cal/opus.py 自动拉取并校验
+OPUS_DIR = ROOT / "opus-src"
+OPUS_ARCHIVE_DIR = CACHE_DIR / "opus"
+
 # ---------------------------------------------------------------- Android 构建目标
 
 ANDROID_TARGETS = {

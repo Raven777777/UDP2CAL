@@ -13,7 +13,7 @@ import shutil
 from pathlib import Path
 from typing import List, Optional
 
-from . import build_common, config, deps, env as envmod, proxy as proxymod, runner
+from . import build_common, config, deps, env as envmod, opus, proxy as proxymod, runner
 
 
 def find_upx() -> Optional[Path]:
@@ -90,6 +90,10 @@ def build(ctx, logger) -> int:
 
     proxy = proxymod.resolve(getattr(ctx, "proxy_mode", "direct"), logger)
     mirror_mode = getattr(ctx, "mirror_mode", "auto")
+
+    if not opus.ensure(logger, proxy):
+        logger.hint("也可手动执行: build.bat opus")
+        return 1
 
     if getattr(ctx, "install_deps", True):
         dep_env = _cargo_env(None, proxy)

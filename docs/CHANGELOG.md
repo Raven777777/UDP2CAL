@@ -5,6 +5,14 @@
 
 ---
 
+## 未发布 — 2026-12-06 · Opus 源码移出版本库并自动拉取校验
+
+- `opus-src/` 不再入库（`.gitignore` 排除），仓库体积减少约 30 MB；
+  首次构建由脚本从 xiph.org 下载 Opus 1.6.1，按固定 SHA256 校验后解包、自动应用 v7a 本地补丁。
+- 缓存位于 `scripts/.cache/opus/`；新增 `build.bat opus`，`doctor` 显示状态、`doctor --fix` 自动补齐。
+- Python 测试 76 项全过；真实下载/解包结果与旧 `opus-src/` 逐文件一致（忽略 CRLF），缓存复用不重复下载。
+  细节见 [BUILD.md](BUILD.md)「Opus 源码共用」。
+
 ## 未发布 — 2026-12-01 · armeabi-v7a 链接修复
 
 - 修复 32 位 Android（armeabi-v7a）构建在链接 `libopus_jni.so` 时因

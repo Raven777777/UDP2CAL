@@ -21,3 +21,6 @@ __pycache__/
 local.properties
 *.keystore
 *.jks
+
+# 共享 libopus 源码树：构建脚本自动拉取并校验，不入库
+/opus-src/

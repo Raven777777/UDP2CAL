@@ -29,7 +29,7 @@ Android phone ↔ bidirectional audio ↔ Windows PC
 | ------------------ | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | `windows/`         | Windows receiver (Rust + iced), WASAPI playback / loopback capture, lives in the system tray                  | Windows 10+, VB-Cable virtual audio device     |
 | `android/`         | Android client (Kotlin + Jetpack Compose), full Opus parameter panel                                           | Android 10 (API 29)+                           |
-| `opus-src/`        | libopus 1.6.1 source tree (single copy shared by Android JNI and Windows — do not keep another copy inside it)  | —                                              |
+| `opus-src/`        | libopus 1.6.1 source tree (not committed; `build.bat` downloads and SHA256-verifies it — single copy shared by Android JNI and Windows) | First build needs network |
 | `vendor/`          | Local copies of `audiopus` / `audiopus_sys` (with local patches, referenced via `[patch.crates-io]` — do not overwrite with upstream) | —                                              |
 | `protocol/`        | Protocol v3 crate: control plane + RTP media plane (single source of truth; Android reuses the same implementation via JNI) | —                                              |
 

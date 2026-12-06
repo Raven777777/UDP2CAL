@@ -8,7 +8,7 @@
 仅改 `build.rs`，两点：
 
 1. **Opus 源码解析**（`opus_source_path()`）：优先 `OPUS_SOURCE_DIR` 环境变量，
-   默认回落到仓库根的共享源码树 `../../opus-src`（Opus 1.6.1），
+   默认回落到仓库根的共享源码树 `../../opus-src`（Opus 1.6.1，不入库，由 `build.bat` 自动拉取并校验），
    最后才是上游兜底 `./opus`（本副本不含内置源码，该路径不存在）。
 2. **CMake 构建配置**：
    - 强制 `CMAKE_BUILD_TYPE=Release`——dev profile 下默认 Debug（/MDd）会引入
