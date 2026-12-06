@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import List, Optional
 
-from . import build_common, config, deps, env as envmod, proxy as proxymod, runner
+from . import build_common, config, deps, env as envmod, opus, proxy as proxymod, runner
 
 _INIT_SCRIPT = """// 由 scripts/build.py 自动生成：直连官方仓库失败时切换到国内镜像
 // 该文件为临时产物，每次构建覆盖，不参与版本管理。
@@ -157,6 +157,10 @@ def build(ctx, logger) -> int:
 
     proxy = proxymod.resolve(getattr(ctx, "proxy_mode", "direct"), logger)
     mirror_mode = getattr(ctx, "mirror_mode", "auto")
+
+    if not opus.ensure(logger, proxy):
+        logger.hint("也可手动执行: build.bat opus")
+        return 1
 
     if not deps.ensure_gradle_wrapper(project_dir, logger):
         return 1

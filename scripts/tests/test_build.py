@@ -63,7 +63,8 @@ class DoctorExitCodeTest(unittest.TestCase):
                     "installed_rust_targets",
                     return_value=self.targets if installed_targets is None else installed_targets,
                 ), \
-                patch.object(build, "_check_projects", return_value=0):
+                patch.object(build, "_check_projects", return_value=0), \
+                patch.object(build.opusmod, "check", return_value=True):
             code = build.doctor(SimpleNamespace(
                 verbose=False, java_home=None, sdk_dir=None, adb=None, fix=False
             ))
@@ -105,6 +106,7 @@ class DoctorExitCodeTest(unittest.TestCase):
                     patch.object(build.envmod, "missing_components", side_effect=lambda *_: list(missing)), \
                     patch.object(build.envmod, "installed_rust_targets", return_value=self.targets), \
                     patch.object(build, "_check_projects", return_value=0), \
+                    patch.object(build.opusmod, "check", return_value=True), \
                     patch.object(build.deps, "ensure_gradle_wrapper", return_value=True), \
                     patch.object(build.deps, "resolve_sdk", return_value=self.sdk), \
                     patch.object(build.deps, "ensure_local_properties"), \
@@ -136,6 +138,7 @@ class DoctorExitCodeTest(unittest.TestCase):
                 patch.object(build.envmod, "missing_components", side_effect=missing_for), \
                 patch.object(build.envmod, "installed_rust_targets", return_value=self.targets), \
                 patch.object(build, "_check_projects", return_value=0), \
+                    patch.object(build.opusmod, "check", return_value=True), \
                 patch.object(build.deps, "resolve_sdk", return_value=sdk_b):
             code = build.doctor(SimpleNamespace(
                 verbose=False, java_home=None, sdk_dir=None, adb=None, fix=False
@@ -173,6 +176,7 @@ class DoctorExitCodeTest(unittest.TestCase):
                     patch.object(build.envmod, "missing_components", side_effect=missing_for), \
                     patch.object(build.envmod, "installed_rust_targets", return_value=self.targets), \
                     patch.object(build, "_check_projects", return_value=0), \
+                    patch.object(build.opusmod, "check", return_value=True), \
                     patch.object(build.deps, "resolve_sdk", return_value=sdk_b), \
                     patch.object(build.deps, "ensure_gradle_wrapper", return_value=True), \
                     patch.object(build.deps, "ensure_local_properties"), \

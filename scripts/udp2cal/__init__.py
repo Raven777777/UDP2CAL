@@ -8,6 +8,7 @@
     proxy    系统代理探测
     env      JDK / Android SDK / Rust / CMake / MSVC / adb 探测
     deps     依赖补装与项目文件自修复
+    opus     共享 libopus 源码自动拉取、SHA256 校验与本地补丁
     android  Android APK 构建
     windows_build  Windows 可执行文件构建
     adb      ADB 调试流程

@@ -26,6 +26,7 @@ from udp2cal import adb as adbmod  # noqa: E402
 from udp2cal import android as androidmod  # noqa: E402
 from udp2cal import config, deps  # noqa: E402
 from udp2cal import env as envmod  # noqa: E402
+from udp2cal import opus as opusmod  # noqa: E402
 from udp2cal import proxy as proxymod  # noqa: E402
 from udp2cal import runner  # noqa: E402
 from udp2cal import windows_build as winmod  # noqa: E402
@@ -193,12 +194,20 @@ def doctor(args) -> int:
     else:
         logger.warn("未找到 adb（platform-tools 未安装？）")
 
+    logger.section("共享 Opus 源码")
+    opus_state = opusmod.check(logger)
+    opus_problems = 1 if opus_state is False else 0
+    if opus_state is None:
+        logger.info("构建时会自动准备并校验（也可执行 doctor --fix）")
+
     logger.section("项目自检")
     project_problems = _check_projects(logger)
-    problems = tool_problems + sdk_component_problems + rust_target_problems + project_problems
+    problems = tool_problems + sdk_component_problems + rust_target_problems + project_problems + opus_problems
 
     if getattr(args, "fix", False):
         logger.section("自动修复")
+        if opus_state is not True:
+            opus_problems = 0 if opusmod.ensure(logger, proxymod.resolve("auto", logger)) else 1
         if not sdks:
             logger.error("缺少 SDK，无法修复 local.properties")
         else:
@@ -233,7 +242,7 @@ def doctor(args) -> int:
                 triple not in installed
                 for triple in (*config.WINDOWS_TARGETS.values(), *config.ANDROID_RUST_TARGETS.values())
             )
-        problems = tool_problems + sdk_component_problems + rust_target_problems + project_problems
+        problems = tool_problems + sdk_component_problems + rust_target_problems + project_problems + opus_problems
 
     logger.blank()
     if problems == 0:
@@ -271,6 +280,16 @@ def cmd_android(args) -> int:
     ctx.build_type = "Debug" if getattr(args, "debug", False) else "Release"
     try:
         return androidmod.build(ctx, logger)
+    finally:
+        _finish(logger)
+
+
+def cmd_opus(args) -> int:
+    logger = make_logger("opus", getattr(args, "verbose", False))
+    logger.banner("UDP2CAL Opus 源码准备")
+    try:
+        proxy = proxymod.resolve(getattr(args, "proxy", "direct"), logger)
+        return 0 if opusmod.ensure(logger, proxy) else 1
     finally:
         _finish(logger)
 
@@ -457,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  build.bat android --abi arm64-v8a --release\n"
             "  build.bat win --x64 --release --upx\n"
             "  build.bat adb --all\n"
+            "  build.bat opus\n"
             "  build.bat doctor --fix\n"
         ),
     )
@@ -519,6 +539,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_adb.add_argument("--adb", help="指定 adb.exe 路径")
     add_common(p_adb)
     p_adb.set_defaults(func=cmd_adb)
+
+    p_opus = sub.add_parser("opus", help="拉取并校验共享 libopus 源码")
+    p_opus.add_argument(
+        "--proxy",
+        default="direct",
+        metavar="MODE",
+        help="代理策略: direct(默认) | auto | host:port",
+    )
+    p_opus.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS)
+    p_opus.set_defaults(func=cmd_opus)
 
     p_doctor = sub.add_parser("doctor", aliases=["check"], help="环境体检")
     p_doctor.add_argument("--fix", action="store_true", help="自动修复可修复项（修改前备份）")

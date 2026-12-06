@@ -66,7 +66,18 @@ build.bat android --abi armeabi-v7a --release
 
 ### Opus 源码共用（Windows / Android 同源）
 
-两端均从仓库根目录的 `opus-src/`（Opus 1.6.1）构建 libopus，不再使用 `audiopus_sys` crate 内置的 Opus 1.3.1：
+两端均从仓库根目录的 `opus-src/`（Opus 1.6.1）构建 libopus，不再使用 `audiopus_sys` crate 内置的 Opus 1.3.1。
+该源码树**不入库**（`.gitignore` 已排除），由构建脚本按需准备：
+
+- 首次 `build.bat win` / `build.bat android` 从
+  `https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz` 下载，校验 SHA256
+  `6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1` 后解包到仓库根，
+  并自动应用下述本地补丁。
+- 安装包缓存在 `scripts/.cache/opus/`，后续构建直接复用；缓存校验失败会重新下载。
+- 可单独执行 `build.bat opus` 预先准备；`build.bat doctor` 检查状态，`doctor --fix` 自动补齐。
+- 离线环境可手动把 tarball 放到 `scripts/.cache/opus/`（文件名不变），或自行解包为 `opus-src/`；
+  下次构建会校验并补丁。代理策略沿用 `--proxy`。
+- 升级 Opus 时同步修改 `scripts/udp2cal/opus.py` 中的版本、URL、SHA256 与补丁锚点。
 
 - **Android**：`android/app/src/main/cpp/CMakeLists.txt` 通过 `add_subdirectory(../../../../../opus-src)` 直接构建；只启用 Deep PLC，OSCE / DRED / QEXT 保持关闭。
 - **Windows**：`windows/Cargo.toml` 的 `[patch.crates-io]` 将 `audiopus_sys` 重定向到 `vendor/audiopus_sys` 副本（**该目录必须入库**，patch 依赖本地路径）。其 build.rs 解析 Opus 源码的优先级：
@@ -75,11 +86,12 @@ build.bat android --abi armeabi-v7a --release
   3. `./opus`（上游兜底，本副本中不存在）
 - Windows 端 CMake 构建配置**强制 Release**：dev profile 下 CMake 默认 Debug（/MDd 调试 CRT），Opus 1.6.x 会引入 `__imp__CrtDbgReportW` 等调试 CRT 符号，与 rustc 链接的 /MD 发行版 CRT 不兼容，导致 `LNK2001/LNK1120` 链接失败。
 - `audiopus` 0.3.0-rc.0 的预生成绑定兼容 1.6.1 的 C ABI；1.6 新增 API（Opus HD 等）未暴露，且本项目不使用。
-- **本地补丁（升级 `opus-src/` 时需确认仍在）**：`opus-src/dnn/arm/arm_dnn_map.c` 中
+- **本地补丁（升级或手工替换 `opus-src/` 时需确认仍在，构建脚本会自动应用）**：`opus-src/dnn/arm/arm_dnn_map.c` 中
   `DNN_COMPUTE_LINEAR_IMPL[]` 的定义条件改成 `(OPUS_ARM_MAY_HAVE_DOTPROD || OPUS_ARM_MAY_HAVE_NEON)`，
   与 `dnn/nnet.h` 的 RTCD 宏选用条件对齐。上游只在 `OPUS_ARM_MAY_HAVE_DOTPROD` 下定义该表，
   而 armeabi-v7a 只有 NEON、没有 DOTPROD，会让 32 位 Android 链接报
-  `undefined symbol: DNN_COMPUTE_LINEAR_IMPL`。文件内有「本地补丁」注释标记。
+  `undefined symbol: DNN_COMPUTE_LINEAR_IMPL`。文件内有「本地补丁」注释标记；
+  补丁文本在 `scripts/udp2cal/opus.py`，找不到锚点时会报错并提示更新。
 
 ### 协议层共用（Android 用同一份 Rust 实现）
 

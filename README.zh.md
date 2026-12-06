@@ -28,7 +28,7 @@ Android 手机 ↔ 双向音频 ↔ Windows PC
 | ------------------ | --------------------------------------------------------------------------------- | --------------------------- |
 | `windows/`         | Windows 接收端（Rust + iced），WASAPI 播放 / Loopback 回传，系统托盘常驻                           | Windows 10+，需 VB-Cable 虚拟声卡 |
 | `android/`         | Android 客户端（Kotlin + Jetpack Compose），全参数 Opus 面板                                 | Android 10 (API 29)+        |
-| `opus-src/`        | libopus 1.6.1 源码树（Android JNI 与 Windows 共用的唯一副本，勿在其内部另存副本）                            | —                           |
+| `opus-src/`        | libopus 1.6.1 源码树（不入库；`build.bat` 自动下载并校验 SHA256，Android JNI 与 Windows 共用的唯一副本） | 首次构建需联网 |
 | `vendor/`          | `audiopus` / `audiopus_sys` 本地副本（含本地扩展，经 `[patch.crates-io]` 引用，勿用上游覆盖）                | —                           |
 | `protocol/`        | 协议 v3 crate：控制面 + RTP 媒体面（协议唯一真源；Android 端经 JNI 复用同一份实现）                          | —                           |
 

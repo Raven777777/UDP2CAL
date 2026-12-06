@@ -29,7 +29,7 @@ udp2cal/
 │     │  └─ native/Opus*.kt          # Opus 编码器/解码器 JNI 封装
 │     │     native/ProtocolNative.kt # 协议层的 external fun 声明（加载 libudp2cal_protocol.so）
 │     └─ cpp/                        # opus_jni.c / opus_jni_decoder.c（JNI 封装）
-├─ opus-src/       # libopus 1.6.1 源码树（Android 与 Windows 共用的唯一副本）
+├─ opus-src/       # libopus 1.6.1 源码树（不入库；构建脚本自动下载/校验，Android 与 Windows 共用的唯一副本）
 ├─ windows/        # Windows 接收端（Rust + iced + cpal）
 │  ├─ src/
 │  │  ├─ main.rs       # 入口：模块声明与 app::run()

@@ -7,6 +7,7 @@ rem    build.bat                                  交互式菜单
 rem    build.bat android --abi arm64-v8a --release
 rem    build.bat win --x64 --release --upx
 rem    build.bat adb --all
+rem    build.bat opus
 rem    build.bat doctor --fix
 rem
 rem  本文件只做一件事：定位可用的 Python 3.8+ 并转发到 scripts\build.py。

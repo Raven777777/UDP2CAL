@@ -17,6 +17,6 @@
 
 ## 配套
 
-- 共享 Opus 源码树：仓库根 `opus-src/`
+- 共享 Opus 源码树：仓库根 `opus-src/`（不入库，`build.bat` 自动下载并校验）
 - 构建脚本扩展（`OPUS_DEEP_PLC` / `OPUS_DRED` / 强制 Release）：见 `../audiopus_sys/build.rs`
 - 使用方式与参数语义：见 `docs/BUILD.md`「Opus ML 特性」一节

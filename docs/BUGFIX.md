@@ -16,7 +16,7 @@
 | **模块** | `opus-src/dnn`（Android 32 位 CMake 构建） |
 | **现象** | `:app:buildCMakeMinSizeRel[armeabi-v7a]` 链接 `libopus_jni.so` 时 `ld.lld: error: undefined symbol: DNN_COMPUTE_LINEAR_IMPL`（由 `nnet.c.o` 的 `compute_generic_dense`/`compute_generic_gru`/`compute_glu` 引用），arm64-v8a 正常 |
 | **根因** | Opus 1.6.1 两处条件不一致：`dnn/nnet.h` 在 `OPUS_HAVE_RTCD && (OPUS_ARM_MAY_HAVE_DOTPROD \|\| OPUS_ARM_MAY_HAVE_NEON)` 时把 `compute_linear` 重定向到查表；`dnn/arm/arm_dnn_map.c` 却只在 `OPUS_ARM_MAY_HAVE_DOTPROD` 下定义该表。armeabi-v7a 的编译宏只有 `OPUS_ARM_MAY_HAVE_NEON(_INTR)`，于是引用存在、定义被条件编译掉（同文件的 activation/conv2d 表已经是 `(DOTPROD \|\| NEON)` 条件） |
-| **修复** | `arm_dnn_map.c` 数组定义条件改为 `((OPUS_ARM_MAY_HAVE_DOTPROD \|\| OPUS_ARM_MAY_HAVE_NEON) && !OPUS_ARM_PRESUME_DOTPROD)`；无 DOTPROD 时 `MAY_HAVE_DOTPROD(compute_linear)` 本就回落到 `compute_linear_neon`，表内容无需改动。属于 vendored 源码的本地补丁，已记入 [BUILD.md](BUILD.md)「Opus 源码共用」 |
+| **修复** | `arm_dnn_map.c` 数组定义条件改为 `((OPUS_ARM_MAY_HAVE_DOTPROD \|\| OPUS_ARM_MAY_HAVE_NEON) && !OPUS_ARM_PRESUME_DOTPROD)`；无 DOTPROD 时 `MAY_HAVE_DOTPROD(compute_linear)` 本就回落到 `compute_linear_neon`，表内容无需改动。属于 vendored 源码的本地补丁，已记入 [BUILD.md](BUILD.md)「Opus 源码共用」；2026-12-06 起源码树不再入库，补丁由 `scripts/udp2cal/opus.py` 在拉取后自动应用 |
 | **验证** | `build.bat android --abi armeabi-v7a --release` 与 `--abi arm64-v8a --release` 均 BUILD SUCCESS（4526 KB / 4707 KB）。未执行 v7a 真机听感验证 |
 
 ---
