@@ -45,7 +45,7 @@ build.bat doctor --fix                               :: environment check with a
 
 Run `build.bat` without arguments for the interactive menu.
 
-Android release builds require a signing key; without one the build fails by design. For local self-test only, add `-PallowDebugSigning=true` (see [docs/BUILD.md](docs/BUILD.md#发布签名)).
+Android release builds run without a signing key: the build only warns and falls back to the local debug keystore, so the APK is for testing/internal distribution only (see [docs/BUILD.md](docs/BUILD.md#发布签名)).
 
 **Development**: Windows Rust 1.96+, VS Build Tools 2022, CMake 3.22+; Android JDK 17–22, Android SDK 35, NDK 27.0.12077973, plus the Rust `aarch64-linux-android` target (the protocol layer is cross-compiled into `libudp2cal_protocol.so`, see [docs/BUILD.md](docs/BUILD.md))
 
