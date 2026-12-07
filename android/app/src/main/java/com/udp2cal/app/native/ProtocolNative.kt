@@ -109,6 +109,9 @@ internal object ProtocolNative {
 
     external fun jbReset(h: Long)
 
+    /** 仅当该时间戳落后于播放头时重置；返回是否重置。 */
+    external fun jbResetIfBehind(h: Long, ts: Long): Boolean
+
     external fun jbInsert(
         h: Long,
         seq: Int,
