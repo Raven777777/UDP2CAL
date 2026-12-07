@@ -364,6 +364,9 @@ object Udp2CalProtocol {
             ProtocolNative.jbReset(handle)
         }
 
+        /** 空闲恢复：仅当该时间戳落后于播放头时重置，避免 DTX 恢复误清时间线。 */
+        fun resetIfBehind(ts: Long): Boolean = ProtocolNative.jbResetIfBehind(handle, ts)
+
         /** 起播所需的连续媒体水位；默认 30 ms，可提到目标水位避免起播后追。 */
         fun setStartPrebufferMs(ms: Int) {
             ProtocolNative.jbSetStartPrebufferMs(handle, ms)

@@ -583,7 +583,36 @@ impl JitterBuffer {
         // 按消费节拍用 PLC 填满整段洞，时间线照常推进——恢复时接缝两侧都是
         // 连续媒体，不需要靠“提前切静音”表达断流。
         if self.highest_ts > self.next_ts {
+            // 尾部 hold 已经输出的 PLC 帧占用了真实播放时间。迟到包落在
+            // 更远处时，先把播放头推进这段已消费的时间，再对剩余洞做 PLC；
+            // 否则同一段缺口会被 hold 与 mid-hole 各补一次，PLC 时长翻倍、
+            // 播放延迟增加（hold 的“无损”只应保留内容，不应复制时间）。
+            let held = match self.hold {
+                HoldState::Active(left) => plc_hold_frames().saturating_sub(left),
+                _ => 0,
+            };
+            let mut skipped = false;
+            if held > 0 {
+                let gap_frames = (self.highest_ts - self.next_ts) / FRAME_SAMPLES as u64;
+                let skip = (held as u64).min(gap_frames);
+                self.next_ts += skip * FRAME_SAMPLES as u64;
+                skipped = skip > 0;
+            }
             self.hold = HoldState::Idle;
+
+            // hold 已覆盖掉整段缺口：跳过后播放头正好落在迟到包上，
+            // 直接取包，不能把这一帧再当成洞补一次 PLC。
+            if skipped
+                && self.highest_ts == self.next_ts
+                && let Some(idx) = self.find_ts(self.next_ts)
+            {
+                return match self.consume_at(idx, out) {
+                    Some((len, ts)) => Pull::Packet { len, ts },
+                    None => Pull::Wait,
+                };
+            }
+
+            let ts = self.next_ts;
             let max_run = PLC_HOLE_MAX_MS / FRAME_MS;
             self.advance();
             if self.plc_run < max_run {
@@ -698,10 +727,16 @@ impl JitterBuffer {
     /// 健康时间线并在每次停顿后重新预缓冲（可闻空洞）。未起播时返回
     /// `false`——[`Self::insert`] 会建立基准。
     pub fn reset_if_behind(&mut self, pkt: &RtpPacket<'_>) -> bool {
+        self.reset_if_behind_ts(pkt.timestamp)
+    }
+
+    /// [`reset_if_behind`](Self::reset_if_behind) 的时间戳版本：供只持有
+    /// RTP 头的调用方（Android JNI）在入队前判断是否需要重建时间线。
+    pub fn reset_if_behind_ts(&mut self, timestamp: u32) -> bool {
         if !self.started {
             return false;
         }
-        if extend_ts(self.highest_ts, pkt.timestamp) < self.next_ts {
+        if extend_ts(self.highest_ts, timestamp) < self.next_ts {
             self.reset();
             true
         } else {
@@ -1222,6 +1257,38 @@ mod tests {
     }
 
     #[test]
+    fn jb_tail_hold_skips_held_time_and_plays_late_packet_without_extra_plc() {
+        let mut jb = JitterBuffer::new();
+        for i in 0..4u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        assert_eq!(pull_tags(&mut jb, 0, 4), vec![1, 2, 3, 4]);
+        let held_ts = jb.next_ts();
+        let mut out = [0u8; OPUS_MAX_PAYLOAD];
+
+        // 已经为同一个播放头输出了 3 帧 hold PLC（30 ms 真实时间）。
+        for _ in 0..3 {
+            assert_eq!(jb.pull(0, 0, &mut out), Pull::Plc { ts: held_ts });
+            assert_eq!(jb.next_ts(), held_ts, "hold 中播放头不动");
+        }
+
+        // 迟到包只晚 2 帧：这 2 帧已经被上面的 hold PLC 占用，
+        // 不能再补中段洞 PLC，应直接取出（内容保留、时间不重复复制）。
+        insert(&mut jb, 6, 480 * 6, false, 42);
+        assert_eq!(
+            jb.pull(0, 0, &mut out),
+            Pull::Packet {
+                len: 1,
+                ts: held_ts + 2 * FRAME_SAMPLES as u64
+            }
+        );
+        assert_eq!(out[0], 42);
+        assert_eq!(jb.next_ts(), held_ts + 3 * FRAME_SAMPLES as u64);
+        assert_eq!(jb.stats.hold_frames, 3);
+        assert_eq!(jb.plc_run(), 0);
+    }
+
+    #[test]
     fn jb_packet_ahead_ends_tail_hold_and_switches_to_mid_hole() {
         let mut jb = JitterBuffer::new();
         for i in 0..4u16 {
@@ -1233,17 +1300,17 @@ mod tests {
         assert_eq!(jb.pull(0, 0, &mut out), Pull::Plc { ts: held_ts });
         assert_eq!(jb.next_ts(), held_ts, "hold 中播放头不动");
 
-        // 缺包没到，但更远的包到了：洞的终点已知，必须改走中段洞推进
+        // 缺包没到，但更远的包到了：洞的终点已知，必须改走中段洞推进。
+        // 已输出的 1 帧 hold PLC 占用了真实时间，故先推进 1 帧，
+        // 只为剩余的 held_ts+480 缺口补 1 帧 PLC，不能在同一个缺口上重复补。
         insert(&mut jb, 6, 480 * 6, false, 7);
-        assert_eq!(jb.pull(0, 0, &mut out), Pull::Plc { ts: held_ts });
-        assert_eq!(jb.next_ts(), held_ts + FRAME_SAMPLES as u64);
-        // 下一帧缺口（held_ts+480）同样终点已知
         assert_eq!(
             jb.pull(0, 0, &mut out),
             Pull::Plc {
                 ts: held_ts + FRAME_SAMPLES as u64
             }
         );
+        assert_eq!(jb.next_ts(), held_ts + 2 * FRAME_SAMPLES as u64);
         assert_eq!(
             jb.pull(0, 0, &mut out),
             Pull::Packet {

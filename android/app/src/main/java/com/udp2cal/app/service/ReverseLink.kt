@@ -372,8 +372,12 @@ internal class ReverseLink(
                 // 否则会被当作 late 丢掉，听起来就是“恢复后一直没声音”。
                 // 计时只在包被实际接纳时刷新：发送端重启后旧时间线的新包可能持续被丢弃。
                 if (reverseIdleExpired(lastReversePacketAt, nowMono)) {
-                    Log.i(TAG, "反向 RTP 空闲 ${nowMono - lastReversePacketAt}ms，重置抖动缓冲")
-                    jitter.reset()
+                    // 与 Windows 端一致：只有恢复包的时间戳真的落后于播放头
+                    // 才重置。DTX 停顿后时间线连续时不应清缓冲，否则会白丢
+                    // 200 ms 起播预缓冲并 flush 掉已排队 PCM。
+                    if (jitter.resetIfBehind(timestamp)) {
+                        Log.i(TAG, "反向 RTP 空闲 ${nowMono - lastReversePacketAt}ms，重置抖动缓冲")
+                    }
                 }
                 accepted = jitter.insert(
                     seq, timestamp, marker,
@@ -576,6 +580,10 @@ internal class ReverseLink(
                 val pipeFrames = player.pendingFrames(head)
                 pipeMs = (pipeFrames * 1000L / Udp2CalProtocol.OPUS_SAMPLE_RATE).toInt()
 
+                // 可听点必须用**裁剪前**的播放头快照：trim 会推进 nextTs，
+                // 用裁剪后的值会把可听时间戳高估 trim 帧数，延迟显示偏小。
+                val playTs = jitter.nextTs
+
                 // ── 阶跃吸收（方案 C）：持续超额才裁，先按水位拉取 ──
                 // 判据：occupancy + pipe 连续 STEP_TRIM_HOLD_MS 超过
                 // target + STEP_TRIM_EXCESS_MS。单次 90 ms 攒批不触发。
@@ -627,12 +635,12 @@ internal class ReverseLink(
                 // 全部余量，用它做 PLC 截止判据（设备缓冲不是固定延迟）。
                 // 尾部洞 hold 期间返回 PLC 但不推进 nextTs；播放节拍仍由 AudioTrack
                 // 的阻塞写决定，不靠时间戳推进。
-                val pullTs = jitter.nextTs
+                val pullTs = playTs
                 code = jitter.pull(pipeMs, pipeMs, payload)
                 fecAllowed = code == Udp2CalProtocol.Pull.PLC && plcAllowsFec(pullTs, jitter.nextTs)
                 // 可听点之前还压着的媒体量（设备帧 → 媒体样本要用当前比率换算）
                 val queuedMedia = (pipeFrames.toDouble() * resampler.ratio).toLong()
-                val audibleTs = (jitter.nextTs - queuedMedia).coerceAtLeast(0L)
+                val audibleTs = (playTs - queuedMedia).coerceAtLeast(0L)
                 // 延迟估算：可听点那一帧是多久以前到达的
                 arrivalNanos = jitter.arrivalNanosAt(audibleTs)
                 // 单一口径水位：抖动缓冲 + 解码/播放缓冲（声卡已接手的那段）

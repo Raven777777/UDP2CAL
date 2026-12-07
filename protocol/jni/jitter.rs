@@ -77,6 +77,25 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbReset
     }
 }
 
+/// 空闲恢复用：仅当新包时间戳落后于播放头时重置时间线。
+/// 返回是否真的重置；返回 false 时调用方应继续正常 `jbInsert`。
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbResetIfBehind(
+    _env: Env,
+    _this: jobject,
+    h: Handle,
+    ts: jlong,
+) -> jboolean {
+    if let Some(handle) = jb_ref(h) {
+        let mut g = lock(&handle.inner);
+        if g.jb.reset_if_behind_ts(ts as u32) {
+            g.pulled_len = 0;
+            return true;
+        }
+    }
+    false
+}
+
 /// 显式启动预缓冲：攒到本方向目标水位才起播（不再 30 ms 起播后慢慢爬）。
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbSetStartPrebufferMs(
