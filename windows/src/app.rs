@@ -475,12 +475,14 @@ impl AppState {
                     // 落盘失败不影响本次生效，错误提示已在 persist_config 里写好
                     logf!("[USB] 链路开关状态未能写入注册表");
                 }
-                // 勾选态由托盘持有，语言/勾选刷新要一起传
+                // 勾选态由托盘持有，语言/勾选刷新要一起传；再显式同步一次，
+                // 防止 refresh_menu 因 thread_local 不可用而静默跳过
                 tray::refresh_menu(
                     self.config.resolved_water_target_ms(),
                     &self.config.language,
                     self.usb_link,
                 );
+                tray::set_usb_link_checked(self.usb_link);
                 if !enabled {
                     self.usb_state = usb::aoa::LinkState::Disabled;
                     tray::set_usb_status(&i18n::t("usb.idle"));

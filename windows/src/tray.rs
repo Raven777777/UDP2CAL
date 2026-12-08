@@ -263,6 +263,20 @@ pub(crate) fn refresh_menu(water_target_ms: u32, language: &str, usb_link: bool)
     });
 }
 
+/// 显式同步「启用 USB 链路」勾选态。
+///
+/// `refresh_menu` 重建菜单时若 thread_local 不可用会静默跳过，菜单就停在旧状态
+/// （表现为"开关不生效、永远显示勾选"）。这里直接改已有的 CheckMenuItem。
+pub(crate) fn set_usb_link_checked(checked: bool) {
+    USB_LINK_ITEM.with(|slot| {
+        if let Ok(slot) = slot.try_borrow()
+            && let Some(item) = slot.as_ref()
+        {
+            item.set_checked(checked);
+        }
+    });
+}
+
 /// 更新托盘里的 USB 状态文案（禁用项，仅展示）。
 /// 只在创建托盘的线程上有效；其它线程调用会被静默跳过（不影响日志）。
 pub(crate) fn set_usb_status(text: &str) {
