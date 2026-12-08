@@ -40,6 +40,12 @@ fn log(msg: &str) {
 pub const PORT_APP: u16 = 47555;
 /// 手机反向套接字端口（也是 Windows 侧接住反向 RTP 的端口）
 pub const PORT_REV: u16 = 47556;
+/// 隧道身份端口：即 `session` 眼里的"手机地址"。
+///
+/// **必须是固定端口**：拔插会重建隧道，若每次都用临时端口，`session` 里记着的
+/// `peer.addr` 就指向旧端口，新隧道的 RTP 会被 `peer.addr != src` 全部丢弃，
+/// 表现为"配件模式恢复了但连不上"。
+pub const PORT_PEER: u16 = 47557;
 
 const SELECT_FORWARD: u8 = 0;
 const SELECT_REVERSE: u8 = 1;
@@ -94,8 +100,12 @@ impl Drop for TunnelHandle {
 /// 来自手机的包会被投递到 `127.0.0.1:{app_listen_port}`，并保持同一个源端口，
 /// 这样 `session` 看到的 peer 始终是稳定地址。
 pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, String> {
-    // 身份套接字：既是"手机"的源地址（应用据此记录 peer），也是应用发往对端时的落点
-    let peer_sock = Arc::new(UdpSocket::bind(loopback(0)).map_err(|e| format!("绑定身份端口失败: {e}"))?);
+    // 身份套接字：既是"手机"的源地址（应用据此记录 peer），也是应用发往对端时的落点。
+    // 固定端口，拔插重建后 session 里的 peer.addr 依然有效。
+    let peer_sock = Arc::new(
+        UdpSocket::bind(loopback(PORT_PEER))
+            .map_err(|e| format!("绑定身份端口 {PORT_PEER} 失败（被占用？）: {e}"))?,
+    );
     let peer_addr = peer_sock
         .local_addr()
         .map_err(|e| format!("读取身份端口失败: {e}"))?;
