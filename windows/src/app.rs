@@ -107,6 +107,8 @@ pub(crate) struct AppState {
     pub(crate) usb_link: bool,
     /// 最近一次 USB 链路状态（托盘副项展示 + 日志）
     pub(crate) usb_state: usb::aoa::LinkState,
+    /// USB 隧道（链路就绪时存在；Drop 会停线程）
+    pub(crate) usb_tunnel: Option<usb::tunnel::TunnelHandle>,
 }
 
 pub(crate) fn run() -> Result<(), iced::Error> {
@@ -229,6 +231,7 @@ pub(crate) fn run() -> Result<(), iced::Error> {
                 pending_pair: None,
                 usb_link: usb_link_enabled,
                 usb_state: usb::aoa::LinkState::Disabled,
+                usb_tunnel: None,
             };
             // 无人值守启动：UDP2CAL_AUTOSTART=1 时直接进入运行态（自动化测试 /
             // 托盘常驻场景），等价于用户点一次"开始"。核心态与 UI 消息路径一致。
@@ -455,6 +458,34 @@ impl AppState {
                 let text = usb_status_text(&state);
                 logf!("[USB] {text}");
                 tray::set_usb_status(&text);
+                // 链路就绪则起虚拟 UDP 隧道；链路失效则拆掉隧道（Drop 里 join 线程）
+                match &state {
+                    usb::aoa::LinkState::Linked { .. } => {
+                        self.usb_tunnel = None;
+                        match usb::aoa::open_linked() {
+                            Ok(link) => {
+                                let listen = self.config.listen_port as u16;
+                                match usb::tunnel::spawn(Arc::new(link), listen) {
+                                    Ok(handle) => {
+                                        logf!("[USB] 隧道已启动（应用端口 {listen}）");
+                                        self.usb_tunnel = Some(handle);
+                                    }
+                                    Err(e) => {
+                                        logf!("[USB] 隧道启动失败: {e}");
+                                        self.notice = i18n::tf("usb.failed", &[("err", &e)]);
+                                        self.notice_level = NoticeLevel::Error;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                logf!("[USB] 重新打开链路失败: {e}");
+                                self.notice = i18n::tf("usb.failed", &[("err", &e)]);
+                                self.notice_level = NoticeLevel::Error;
+                            }
+                        }
+                    }
+                    _ => self.usb_tunnel = None,
+                }
                 if matches!(state, usb::aoa::LinkState::Failed(_)) {
                     // 失败要让用户在窗口里也看到，而不是只在托盘副项里
                     self.notice = text.clone();

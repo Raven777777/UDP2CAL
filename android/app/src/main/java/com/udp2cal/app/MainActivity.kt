@@ -44,7 +44,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.udp2cal.app.service.CaptureService
-import com.udp2cal.app.usb.AoaEchoProbe
+import com.udp2cal.app.usb.AoaTunnel
 
 class MainActivity : ComponentActivity() {
     override fun attachBaseContext(newBase: Context) {
@@ -108,7 +108,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         // 配件插入/重新插入时系统会带 USB_ACCESSORY_ATTACHED 再次进来
-        if (Prefs.usbLink) AoaEchoProbe.ensureStarted(applicationContext)
+        if (Prefs.usbLink) AoaTunnel.ensureStarted(applicationContext)
     }
 
     override fun onResume() {
@@ -140,8 +140,8 @@ class MainActivity : ComponentActivity() {
 
         Prefs.init(applicationContext)
         // AOA 配件意图只能由 Activity 接住（Service 无法声明该 intent-filter），
-        // 这里把配件链路的生命周期挂到 AoaEchoProbe（第 4 步换成业务传送层）。
-        if (Prefs.usbLink) AoaEchoProbe.ensureStarted(applicationContext)
+        // 配件链路的生命周期挂到 AoaTunnel（虚拟 UDP 隧道，业务代码无需感知 USB）。
+        if (Prefs.usbLink) AoaTunnel.ensureStarted(applicationContext)
         // 发现广播/连接前就要能选 Wi-Fi 网络；监听本身由 CaptureService 起停
         WifiNetworkBinder.init(applicationContext)
         refreshBatteryWhitelist()
