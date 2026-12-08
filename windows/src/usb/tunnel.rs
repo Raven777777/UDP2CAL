@@ -90,8 +90,13 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
         UdpSocket::bind(loopback(PORT_REV))
             .map_err(|e| format!("绑定反向端口 {PORT_REV} 失败（被占用？）: {e}"))?,
     );
+    // 非阻塞 + 公平轮转：反向串流时 rev_sock 每 10ms 就有数据，若按"排空一个再接
+    // 下一个"的写法，peer_sock（ACK/控制回包）会被饿死 → 手机 3s 收不到 ACK 就重连，
+    // 表现为"反复中断"。这里每轮每个套接字最多取 FAIR_BATCH 个，保证互相不饿死。
+    const FAIR_BATCH: usize = 16;
     for s in [&peer_sock, &rev_sock] {
-        let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+        s.set_nonblocking(true)
+            .map_err(|e| format!("设置非阻塞失败: {e}"))?;
     }
     logf!(
         "[USB] 隧道已建立：身份 {peer_addr} → 应用 127.0.0.1:{app_listen_port}，反向口 {PORT_REV}"
@@ -115,11 +120,15 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
                     let mut buf = [0u8; 2048];
                     let mut wire = Vec::with_capacity(2048);
                     while !stop.load(Ordering::Relaxed) {
-                        for (sock, label) in [(&peer_sock, SELECT_FORWARD), (&rev_sock, SELECT_REVERSE)] {
-                            loop {
+                        let mut moved = 0usize;
+                        for (sock, label) in
+                            [(&peer_sock, SELECT_FORWARD), (&rev_sock, SELECT_REVERSE)]
+                        {
+                            for _ in 0..FAIR_BATCH {
                                 let (len, _src) = match sock.recv_from(&mut buf) {
                                     Ok(v) => v,
-                                    Err(_) => break, // 超时或错误：换下一个套接字
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                    Err(_) => break,
                                 };
                                 wire.clear();
                                 wire.push(label);
@@ -131,12 +140,17 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
                                 if link.write(&framed, Duration::from_millis(100)).is_ok() {
                                     stats.to_usb_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.to_usb_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                                    moved += 1;
                                 } else {
                                     // 手机端尚未打开配件 FD：丢弃并让出 CPU
                                     std::thread::sleep(Duration::from_millis(5));
                                     break;
                                 }
                             }
+                        }
+                        if moved == 0 {
+                            // 空闲：1ms 让出，保证 ACK 的额外延迟不超过一个 RTP 帧
+                            std::thread::sleep(Duration::from_millis(1));
                         }
                     }
                     logf!("[USB] 隧道上行线程退出");

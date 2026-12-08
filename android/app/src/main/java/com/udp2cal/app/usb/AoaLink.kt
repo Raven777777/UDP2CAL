@@ -170,32 +170,51 @@ class AoaLink(
     }
 
     private fun readLoop() {
-        val buf = ByteArray(16384)
-        val pending = java.io.ByteArrayOutputStream(16384)
+        val buf = ByteArray(65536)
+        // 环形累积 + 游标：避免每帧 toByteArray() 的 O(n²) 拷贝
+        var pending = ByteArray(65536)
+        var pendingLen = 0
         try {
             val input = pfd ?: return
             FileInputStream(input.fileDescriptor).use { ins ->
                 while (running && pfd === input) {
                     val n = ins.read(buf)
-                    if (n <= 0) continue
+                    if (n < 0) {
+                        // EOF：端点已被主机/系统关闭。绝不能 continue —— 那会变成
+                        // 100% CPU 的忙等自旋（反向串流时踩过：设备 1 秒后就被拖死）
+                        AoaDebugLog.log("read EOF, closing accessory")
+                        break
+                    }
+                    if (n == 0) {
+                        Thread.sleep(1)
+                        continue
+                    }
                     rxBytes.addAndGet(n.toLong())
-                    pending.write(buf, 0, n)
+                    if (pendingLen + n > pending.size) {
+                        pending = pending.copyOf(maxOf(pending.size * 2, pendingLen + n))
+                    }
+                    System.arraycopy(buf, 0, pending, pendingLen, n)
+                    pendingLen += n
                     // 按 u16 LE 长度前缀切帧
-                    while (true) {
-                        val bytes = pending.toByteArray()
-                        if (bytes.size < 2) break
-                        val len = (bytes[0].toInt() and 0xFF) or ((bytes[1].toInt() and 0xFF) shl 8)
+                    var offset = 0
+                    while (pendingLen - offset >= 2) {
+                        val len = (pending[offset].toInt() and 0xFF) or
+                            ((pending[offset + 1].toInt() and 0xFF) shl 8)
                         if (len <= 0 || len > MAX_FRAME) {
-                            Log.e(TAG, "帧长度非法 $len，丢弃缓冲 ${bytes.size}B")
-                            pending.reset()
+                            Log.e(TAG, "帧长度非法 $len，丢弃缓冲 $pendingLen B")
+                            AoaDebugLog.log("bad frame len=$len, drop $pendingLen B")
+                            offset = pendingLen
                             break
                         }
-                        if (bytes.size < 2 + len) break
-                        val frame = bytes.copyOfRange(2, 2 + len)
-                        pending.reset()
-                        if (bytes.size > 2 + len) pending.write(bytes, 2 + len, bytes.size - 2 - len)
+                        if (pendingLen - offset < 2 + len) break
+                        val frame = pending.copyOfRange(offset + 2, offset + 2 + len)
+                        offset += 2 + len
                         rxFrames.incrementAndGet()
                         listener.onFrame(frame)
+                    }
+                    if (offset > 0) {
+                        System.arraycopy(pending, offset, pending, 0, pendingLen - offset)
+                        pendingLen -= offset
                     }
                 }
             }
@@ -237,7 +256,13 @@ class AoaLink(
         }
     }
 
-    /** 关掉配件句柄并把状态归零，让轮询线程可以重新接管（拔插/ROM 踢回 MTP）。 */
+    /**
+     * 关掉配件句柄并把状态归零，让轮询线程可以重新接管（拔插/ROM 踢回 MTP）。
+     *
+     * **必须 @Synchronized**：读、写两个线程都会调用它，且"读 pfd → 置 null"之间
+     * 不是原子的。并发下会双关闭，另一个线程的流当场失效（反向串流时踩过）。
+     */
+    @Synchronized
     private fun closeAccessory(reason: String) {
         val old = pfd ?: return
         pfd = null
