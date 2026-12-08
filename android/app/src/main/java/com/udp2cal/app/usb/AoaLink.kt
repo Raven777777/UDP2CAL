@@ -38,8 +38,15 @@ class AoaLink(
 ) {
     interface Listener {
         fun onState(state: State)
-        /** 收到一帧（已去掉长度前缀）。回调在读取线程上，禁止阻塞。 */
-        fun onFrame(payload: ByteArray)
+
+        /**
+         * 收到一帧（已去掉长度前缀）。
+         *
+         * 回调在读取线程上，禁止阻塞；`payload` 是读取线程的复用缓冲，**只在
+         * 回调期间有效**，禁止保存引用或扔给其他线程。消费方需要跨线程数据时
+         * 自行复制。
+         */
+        fun onFrame(payload: ByteArray, offset: Int, length: Int)
     }
 
     enum class State { IDLE, WAITING_ACCESSORY, NEED_PERMISSION, OPEN, CLOSED, ERROR }
@@ -280,10 +287,11 @@ class AoaLink(
                             break
                         }
                         if (pendingLen - offset < 2 + len) break
-                        val frame = pending.copyOfRange(offset + 2, offset + 2 + len)
+                        val frameOffset = offset + 2
                         offset += 2 + len
                         rxFrames.incrementAndGet()
-                        listener.onFrame(frame)
+                        // 零拷贝：直接借出 pending 的窗口，不再每帧 copyOfRange
+                        listener.onFrame(pending, frameOffset, len)
                     }
                     if (offset > 0) {
                         System.arraycopy(pending, offset, pending, 0, pendingLen - offset)
@@ -302,18 +310,25 @@ class AoaLink(
     }
 
     private fun writeLoop(mine: ParcelFileDescriptor) {
-        val frame = java.io.ByteArrayOutputStream(16384)
+        // 一次 Bulk 写尽量合并队列里已就绪的帧：反向串流/突发时把 N 次
+        // write+flush 摊成 1 次，稳态仍是一条即写（不额外等待）。
+        // 旧实现每帧一次 ByteArrayOutputStream.reset + toByteArray，等于
+        // 每帧 2 次拷贝 + 2 次分配；现在复用 batch，只有 1 次拷贝、0 分配。
+        val batch = ByteArray(64 * 1024 + 2)
         try {
             FileOutputStream(mine.fileDescriptor).use { outs ->
                 while (running && pfd === mine) {
-                    val payload = outQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                    frame.reset()
-                    frame.write(payload.size and 0xFF)
-                    frame.write((payload.size shr 8) and 0xFF)
-                    frame.write(payload)
-                    outs.write(frame.toByteArray())
+                    val first = outQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                    var n = appendFrame(batch, 0, first)
+                    while (n < batch.size) {
+                        val next = outQueue.peek() ?: break
+                        if (n + next.size + 2 > batch.size) break
+                        outQueue.poll()
+                        n = appendFrame(batch, n, next)
+                    }
+                    outs.write(batch, 0, n)
                     outs.flush()
-                    txBytes.addAndGet((payload.size + 2).toLong())
+                    txBytes.addAndGet(n.toLong())
                 }
             }
         } catch (e: InterruptedException) {
@@ -326,6 +341,15 @@ class AoaLink(
         } finally {
             releaseSession(mine, "write loop exit")
         }
+    }
+
+    /** 把 `u16 LE 长度 + payload` 追加进 batch，返回新的写入位置。 */
+    private fun appendFrame(dst: ByteArray, off: Int, payload: ByteArray): Int {
+        val n = payload.size
+        dst[off] = (n and 0xFF).toByte()
+        dst[off + 1] = ((n ushr 8) and 0xFF).toByte()
+        System.arraycopy(payload, 0, dst, off + 2, n)
+        return off + 2 + n
     }
 
     /**
