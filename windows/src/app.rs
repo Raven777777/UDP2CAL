@@ -482,13 +482,14 @@ impl AppState {
                     // 落盘失败不影响本次生效，错误提示已在 persist_config 里写好
                     logf!("[USB] 链路开关状态未能写入注册表");
                 }
-                // 只同步勾选态，不重建整份菜单：重建会让托盘对象换新，
-                // 反而容易出现"显示不同步"。语言切换才需要 refresh_menu。
-                tray::set_usb_link_checked(self.usb_link);
+                // 只同步开关项文字，不重建整份菜单（重建会让托盘对象换新）
+                tray::set_usb_link_state(self.usb_link);
                 if !enabled {
+                    // 必须真的拆掉隧道：只改状态会留下"显示未启用但音频还在走 USB"
+                    self.usb_tunnel = None;
                     self.usb_state = usb::aoa::LinkState::Disabled;
                     tray::set_usb_status(&i18n::t("usb.idle"));
-                    logf!("[USB] 链路已关闭");
+                    logf!("[USB] 链路已关闭（隧道线程已停止）");
                     return Task::none();
                 }
                 self.usb_state = usb::aoa::LinkState::Probing;
