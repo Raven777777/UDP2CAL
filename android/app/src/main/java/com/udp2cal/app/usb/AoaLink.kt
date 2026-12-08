@@ -22,13 +22,15 @@ import java.util.concurrent.atomic.AtomicLong
  * 主机侧（Windows）与这里必须使用同一套分帧：`u16 LE 长度 + 负载`，
  * 因为 Bulk 是字节流、RTP 头不带长度、Opus 负载长度可变。
  *
- * 生命周期与坑（都是实测踩出来的）：
- * - 配件事件的时间点不可靠：attach 意图可能先于设备可用，所以这里**轮询**
- *   `getAccessoryList()`，不依赖一次性回调。
- * - 没有 App 打开配件 FD 时，部分 ROM（vivo）几秒内就把设备踢回 MTP：
- *   所以必须常驻（前台服务持有）而不是"用完就关"。
- * - 断开（read 抛 ENODEV）后必须把 ParcelFileDescriptor 置空并重新进入轮询，
- *   否则重连逻辑会一直以为还连着。
+ * 生命周期与坑（都是实测踩出来的，改动前请先读）：
+ * - 配件事件时间点不可靠：attach 意图可能先于设备可用，因此**轮询** getAccessoryList。
+ * - 没有 App 打开配件 FD 时，部分 ROM（vivo）几秒内把设备踢回 MTP：必须常驻。
+ * - 断开（read 抛 ENODEV）后必须把 pfd 置空并回到轮询，否则重连逻辑一直以为还连着。
+ * - **每个会话必须能识别"这个 pfd 是不是我的"**：`ParcelFileDescriptor` 关闭后
+ *   fd 号会被系统立即回收复用；上一轮的读/写线程若在超时后仍然活着，它退出时
+ *   关闭字段里"当前那个" pfd，就会把**新会话**掐死，表现为
+ *   `OPEN → write failed: EBADF → 释放 → 再 OPEN` 每 1 秒一轮的死循环。
+ *   因此：① 打开新会话前必须确认旧线程已退出；② 线程只能释放自己持有的那个 pfd。
  */
 class AoaLink(
     context: Context,
@@ -46,13 +48,14 @@ class AoaLink(
         private const val TAG = "UDP2CAL/Aoa"
         private const val ACTION_PERMISSION = "com.udp2cal.app.USB_ACCESSORY_PERMISSION"
         private const val POLL_MS = 400L
-        /** 等待读/写线程退出的上限；超过就放弃等待（宁可偶发一次 EBADF 也不能卡住） */
+        /** 等待读/写线程退出的上限 */
         private const val JOIN_TIMEOUT_MS = 600L
         /** 与主机侧 windows/src/usb/frame.rs 的 MAX_FRAME 一致 */
         const val MAX_FRAME = 8192
     }
 
-    private val usbManager = context.applicationContext.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val usbManager =
+        context.applicationContext.getSystemService(Context.USB_SERVICE) as UsbManager
     private val appContext = context.applicationContext
 
     @Volatile private var pfd: ParcelFileDescriptor? = null
@@ -69,12 +72,18 @@ class AoaLink(
     val txBytes = AtomicLong()
     val rxFrames = AtomicLong()
 
+    /** 链路未打开时的丢帧数（诊断"App 在发但链路关了"） */
+    @Volatile var droppedNoLink = 0L
+        private set
+    @Volatile private var queueFull = 0L
+
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != ACTION_PERMISSION) return
             val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
             Log.i(TAG, if (granted) "配件权限已授予" else "配件权限被拒绝")
-            permissionAsked = !granted
+            AoaDebugLog.log("permission ${if (granted) "granted" else "denied"}")
+            permissionAsked = granted
             if (!granted) setState(State.NEED_PERMISSION)
         }
     }
@@ -102,27 +111,40 @@ class AoaLink(
         } catch (e: Exception) {
             Log.w(TAG, "注册权限接收器失败: $e")
         }
-        pollThread = Thread({ pollLoop() }, "aoa-poll").apply { isDaemon = true; start() }
+        pollThread = Thread({ pollLoop() }, "aoa-poll").apply {
+            isDaemon = true
+            start()
+        }
         setState(State.WAITING_ACCESSORY)
     }
 
     fun stop() {
         running = false
         closeAccessory("stop()")
-        try { appContext.unregisterReceiver(permissionReceiver) } catch (_: Exception) { }
-        pollThread?.interrupt()
-        readThread?.interrupt()
-        writeThread?.interrupt()
-        pollThread = null
         joinLoops(JOIN_TIMEOUT_MS)
+        try {
+            appContext.unregisterReceiver(permissionReceiver)
+        } catch (_: Exception) {
+        }
+        pollThread?.interrupt()
+        pollThread = null
         setState(State.CLOSED)
     }
 
     /** 入队发送（异步）。队列满返回 false —— 上层应当丢帧而不是阻塞音频线程。 */
     fun send(payload: ByteArray): Boolean {
         if (payload.isEmpty() || payload.size > MAX_FRAME) return false
-        if (pfd == null) return false
-        return outQueue.offer(payload)
+        if (pfd == null) {
+            if (droppedNoLink++ % 50L == 0L) {
+                AoaDebugLog.log("send dropped: link closed (total=$droppedNoLink)")
+            }
+            return false
+        }
+        val ok = outQueue.offer(payload)
+        if (!ok && queueFull++ % 50L == 0L) {
+            AoaDebugLog.log("send dropped: queue full (total=$queueFull)")
+        }
+        return ok
     }
 
     fun isOpen(): Boolean = pfd != null
@@ -155,58 +177,80 @@ class AoaLink(
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "轮询异常: $e")
+                AoaDebugLog.log("poll exception: ${e.javaClass.simpleName}: ${e.message}")
             }
-            try { Thread.sleep(POLL_MS) } catch (_: InterruptedException) { break }
+            try {
+                Thread.sleep(POLL_MS)
+            } catch (_: InterruptedException) {
+                break
+            }
         }
     }
 
     /**
      * 打开配件。
      *
-     * **必须先等上一轮的读/写线程退出再 open**：`ParcelFileDescriptor` 关闭后
-     * fd 号会被系统立即回收复用；旧线程 `finally` 里关闭自己的流时会关掉
-     * **新链路的 fd**，表现为新链路刚 OPEN 就 `write failed: EBADF`，
-     * 然后无线循环（实测：每 ~1 秒 OPEN → EBADF → 释放 → 再 OPEN）。
+     * 顺序不可省：先拆旧会话 → **确认旧线程已退出** → 才 openAccessory。
+     * 只要旧线程还活着，它退出时可能关掉新会话的 fd（fd 号会复用），
+     * 于是新链路立刻 EBADF，形成每秒一轮的死循环。旧线程没退出就放弃本轮，
+     * 下一轮轮询再试，绝不带病打开。
      */
     private fun open(acc: UsbAccessory) {
         closeAccessory("reopen")
-        joinLoops(JOIN_TIMEOUT_MS)
+        if (!joinLoops(JOIN_TIMEOUT_MS)) {
+            Log.w(TAG, "上一轮读/写线程仍未退出，本轮跳过打开")
+            AoaDebugLog.log("defer open: previous loops still alive")
+            return
+        }
         val p = usbManager.openAccessory(acc) ?: run {
             setState(State.ERROR)
             Log.w(TAG, "openAccessory() 返回 null")
+            AoaDebugLog.log("openAccessory returned null")
             return
         }
         pfd = p
         permissionAsked = false
         Log.i(TAG, "配件已打开 fd=${p.fd} (${acc.manufacturer}/${acc.model})")
+        AoaDebugLog.log("accessory opened fd=${p.fd}")
         setState(State.OPEN)
-        readThread = Thread({ readLoop() }, "aoa-read").apply { isDaemon = true; start() }
-        writeThread = Thread({ writeLoop() }, "aoa-write").apply { isDaemon = true; start() }
+        readThread = Thread({ readLoop(p) }, "aoa-read").apply {
+            isDaemon = true
+            start()
+        }
+        writeThread = Thread({ writeLoop(p) }, "aoa-write").apply {
+            isDaemon = true
+            start()
+        }
     }
 
-    /** 等读/写线程真正退出（有上限，绝不无限等待 UI/轮询线程）。 */
-    private fun joinLoops(timeoutMs: Long) {
+    /** 等读/写线程真正退出。返回是否全部已退出（有上限，绝不无限等待）。 */
+    private fun joinLoops(timeoutMs: Long): Boolean {
         val self = Thread.currentThread()
+        var allDead = true
         for (t in listOfNotNull(readThread, writeThread)) {
-            if (t === self || !t.isAlive) continue
+            if (t === self) continue
+            if (!t.isAlive) continue
             try {
                 t.join(timeoutMs)
             } catch (_: InterruptedException) {
             }
+            if (t.isAlive) allDead = false
         }
-        readThread = null
-        writeThread = null
+        if (allDead) {
+            readThread = null
+            writeThread = null
+        }
+        return allDead
     }
 
-    private fun readLoop() {
+    private fun readLoop(mine: ParcelFileDescriptor) {
         val buf = ByteArray(65536)
         // 环形累积 + 游标：避免每帧 toByteArray() 的 O(n²) 拷贝
         var pending = ByteArray(65536)
         var pendingLen = 0
         try {
-            val input = pfd ?: return
-            FileInputStream(input.fileDescriptor).use { ins ->
-                while (running && pfd === input) {
+            FileInputStream(mine.fileDescriptor).use { ins ->
+                while (running && pfd === mine) {
                     val n = ins.read(buf)
                     if (n < 0) {
                         // EOF：端点已被主机/系统关闭。绝不能 continue —— 那会变成
@@ -253,16 +297,15 @@ class AoaLink(
                 AoaDebugLog.log("read loop exit: ${e.javaClass.simpleName}: ${e.message}")
             }
         } finally {
-            closeAccessory("read loop exit")
+            releaseSession(mine, "read loop exit")
         }
     }
 
-    private fun writeLoop() {
+    private fun writeLoop(mine: ParcelFileDescriptor) {
         val frame = java.io.ByteArrayOutputStream(16384)
         try {
-            val pf = pfd ?: return
-            FileOutputStream(pf.fileDescriptor).use { outs ->
-                while (running) {
+            FileOutputStream(mine.fileDescriptor).use { outs ->
+                while (running && pfd === mine) {
                     val payload = outQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
                     frame.reset()
                     frame.write(payload.size and 0xFF)
@@ -281,22 +324,43 @@ class AoaLink(
                 AoaDebugLog.log("write loop exit: ${e.javaClass.simpleName}: ${e.message}")
             }
         } finally {
-            closeAccessory("write loop exit")
+            releaseSession(mine, "write loop exit")
         }
     }
 
     /**
-     * 关掉配件句柄并把状态归零，让轮询线程可以重新接管（拔插/ROM 踢回 MTP）。
+     * 只释放**自己那一轮**的会话。
      *
-     * **必须 @Synchronized**：读、写两个线程都会调用它，且"读 pfd → 置 null"之间
-     * 不是原子的。并发下会双关闭，另一个线程的流当场失效（反向串流时踩过）。
+     * `pfd !== mine` 说明已经被更新的会话接管：此时绝不能动全局状态，
+     * 更不能 close（那会关掉新会话用的 fd 号，导致新链路立即 EBADF）。
      */
+    @Synchronized
+    private fun releaseSession(mine: ParcelFileDescriptor, reason: String) {
+        if (pfd !== mine) {
+            AoaDebugLog.log("stale session cleanup ignored: $reason")
+            return
+        }
+        pfd = null
+        outQueue.clear()
+        try {
+            mine.close()
+        } catch (_: Exception) {
+        }
+        Log.i(TAG, "配件已释放（$reason）")
+        AoaDebugLog.log("accessory released: $reason")
+        if (running) setState(State.WAITING_ACCESSORY)
+    }
+
+    /** 主动关闭当前会话（stop / 打开新会话前），语义是"关闭当下这一个"。 */
     @Synchronized
     private fun closeAccessory(reason: String) {
         val old = pfd ?: return
         pfd = null
         outQueue.clear()
-        try { old.close() } catch (_: Exception) { }
+        try {
+            old.close()
+        } catch (_: Exception) {
+        }
         Log.i(TAG, "配件已释放（$reason）")
         AoaDebugLog.log("accessory released: $reason")
         if (running) setState(State.WAITING_ACCESSORY)

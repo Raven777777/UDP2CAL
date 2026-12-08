@@ -93,9 +93,18 @@ object AoaTunnel {
         statsThread = Thread({
             var lastUp = 0L
             var lastDown = 0L
+            var tick = 0
             while (link === created) {
                 try {
                     Thread.sleep(1000)
+                    tick++
+                    // 每 5 秒无条件写一行：区分"链路关了/队列满/App 停发"
+                    if (tick % 5 == 0) {
+                        AoaDebugLog.log(
+                            "hb open=${created.isOpen()} upPackets=$upPackets downPackets=$downPackets " +
+                                "noLink=${created.droppedNoLink} txQ=${created.txBytes.get()}"
+                        )
+                    }
                 } catch (_: InterruptedException) {
                     break
                 }
