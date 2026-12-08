@@ -215,9 +215,24 @@ fn open_normal_mode(ctx: &Context) -> Result<DeviceHandle<Context>, OpenError> {
 /// 51 → 52×6 → 53。成功后设备会重枚举，调用方必须先 drop 这个 handle。
 fn handshake(handle: &DeviceHandle<Context>) -> Result<u16, OpenError> {
     let mut buf = [0u8; 2];
-    let n = handle
-        .read_control(CTRL_IN, REQ_GET_PROTOCOL, 0, 0, &mut buf, CTRL_TIMEOUT)
-        .map_err(|e| OpenError::Failed(format!("GET_PROTOCOL 失败: {e}")))?;
+    // ⚠ Windows 上"没装 WinUSB"的表现很坑：dev.open() 能成功，但第一条控制传输
+    // 就返回 LIBUSB_ERROR_NOT_FOUND（错误串是 "Entity not found"）。
+    // 必须把它归类成 NoDriver，否则用户看到的是"Entity not found"而不是
+    // "缺少 WinUSB 驱动 → 点托盘安装驱动"。从零装驱动的流程全靠这个分类。
+    let n = match handle.read_control(CTRL_IN, REQ_GET_PROTOCOL, 0, 0, &mut buf, CTRL_TIMEOUT) {
+        Ok(n) => n,
+        Err(
+            e @ (rusb::Error::NotFound
+            | rusb::Error::NotSupported
+            | rusb::Error::Access
+            | rusb::Error::Pipe),
+        ) => {
+            return Err(OpenError::NoDriver(format!(
+                "控制传输不可用（大概率未绑定 WinUSB）: {e}"
+            )));
+        }
+        Err(e) => return Err(OpenError::Failed(format!("GET_PROTOCOL 失败: {e}"))),
+    };
     if n == 0 {
         return Err(OpenError::Failed("GET_PROTOCOL 返回空".into()));
     }
@@ -271,7 +286,15 @@ pub fn bring_up() -> LinkState {
     // 1) 已经是配件模式（上次已切换，手机还没退回）：直接接管
     match open_accessory(&ctx) {
         Ok(link) => return already_linked(&link),
-        Err(OpenError::NoDevice) => {}
+        Err(OpenError::NoDevice) => {
+            // 设备没驱动时 libusb 连描述符都读不到（返回 NoDevice），
+            // 但 PnP 层能看到它——这种"设备在、只是打不开"必须报 NoDriver，
+            // 否则从零装驱动的第二轮会被误导成"没插手机"。
+            if accessory_present() {
+                eprintln!("[USB] 配件设备存在但未绑定 WinUSB");
+                return LinkState::NoDriver;
+            }
+        }
         Err(OpenError::NoDriver(e)) => {
             eprintln!("[USB] {e}");
             return LinkState::NoDriver;
@@ -291,7 +314,12 @@ pub fn bring_up() -> LinkState {
     };
     let proto = match handshake(&handle) {
         Ok(proto) => proto,
-        Err(OpenError::NoDriver(e)) => return LinkState::Failed(format!("握手异常: {e}")),
+        // NoDriver 必须原样上抛成 LinkState::NoDriver：UI 据此显示"缺驱动"，
+        // 用户才知道要点托盘「安装 USB 驱动」
+        Err(OpenError::NoDriver(e)) => {
+            eprintln!("[USB] {e}");
+            return LinkState::NoDriver;
+        }
         Err(OpenError::NoDevice) => return LinkState::Failed("握手异常: 设备已消失".into()),
         Err(OpenError::Failed(e)) => return LinkState::Failed(e),
     };
@@ -300,6 +328,9 @@ pub fn bring_up() -> LinkState {
     drop(handle);
 
     let deadline = Instant::now() + REENUM_WAIT;
+    // 区分两种"打不开"：设备根本不在（可能 App 没装/ROM 拒绝）vs 设备在但没驱动。
+    // 后者对用户是可操作的（点托盘「安装 USB 驱动」），必须报 NoDriver。
+    let mut saw_aoa_without_driver = false;
     while Instant::now() < deadline {
         match open_accessory(&ctx) {
             Ok(link) => {
@@ -307,10 +338,19 @@ pub fn bring_up() -> LinkState {
                 return already_linked(&link);
             }
             Err(OpenError::Failed(e)) => return LinkState::Failed(e),
-            Err(OpenError::NoDriver(_)) | Err(OpenError::NoDevice) => {
-                std::thread::sleep(Duration::from_millis(150));
+            Err(OpenError::NoDriver(e)) => {
+                if !saw_aoa_without_driver {
+                    eprintln!("[USB] 配件设备已出现但不可用: {e}");
+                }
+                saw_aoa_without_driver = true;
             }
+            Err(OpenError::NoDevice) => {}
         }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if saw_aoa_without_driver {
+        // 已切到配件模式，但 18d1:2d0x 还没绑 WinUSB —— 从零安装的第二轮
+        return LinkState::NoDriver;
     }
     LinkState::Failed(format!(
         "START 已发送，但 {}s 内未出现配件设备（检查手机端是否装有匹配 accessory_filter 的 App）",
@@ -318,26 +358,58 @@ pub fn bring_up() -> LinkState {
     ))
 }
 
-/// 只枚举、不打开：判断配件设备当前是否还挂在总线上。
+/// 判断配件设备当前是否还挂在总线上。
 ///
-/// 拔线后手机立刻退回 MTP，`18d1:2d0x` 从设备列表消失——这就是"链路已死"的
-/// 最可靠信号。相比在隧道线程里靠读超时猜，枚举一次只要几十微秒。
+/// ⚠ 不能用 libusb 判断：设备**没有驱动**时 `device_descriptor()` 都读不到，
+/// 于是"设备在但没驱动"和"设备不在"会混为一谈（从零装驱动时踩过）。
+/// 这里走 PnP 层（CfgMgr）的 present 列表，与驱动状态无关。
+///
+/// 拔线后手机立刻退回 MTP，`18d1:2d0x` 从列表消失——这就是"链路已死"的
+/// 最可靠信号；顺带也让"配件已出现但缺驱动"可以被准确识别。
 pub fn accessory_present() -> bool {
-    let Ok(ctx) = Context::new() else {
-        return false;
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW, CM_GETIDLIST_FILTER_PRESENT,
+        CR_SUCCESS,
     };
-    let Ok(devices) = ctx.devices() else {
-        return false;
+    use windows::core::PCWSTR;
+
+    // 用枚举器名做过滤，前缀匹配自己校验：CM_Get_Device_ID_ListW 对
+    // "设备 ID 前缀" 的语义在实测中并不可靠（会把无关设备一起返回）
+    let filter: Vec<u16> = "USB".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut len: u32 = 0;
+    // SAFETY: filter 以 0 结尾且在本作用域内存活；len 由系统写入
+    let ret = unsafe {
+        CM_Get_Device_ID_List_SizeW(&mut len, PCWSTR::from_raw(filter.as_ptr()), CM_GETIDLIST_FILTER_PRESENT)
     };
-    for dev in devices.iter() {
-        let Ok(desc) = dev.device_descriptor() else {
-            continue;
-        };
-        if desc.vendor_id() == AOA_VID && AOA_PIDS.contains(&desc.product_id()) {
-            return true;
+    if ret != CR_SUCCESS || len == 0 {
+        return false;
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: buf 长度来自上一步的 Size 查询；返回值只用于成功判定
+    let ret = unsafe {
+        CM_Get_Device_ID_ListW(
+            PCWSTR::from_raw(filter.as_ptr()),
+            &mut buf,
+            CM_GETIDLIST_FILTER_PRESENT,
+        )
+    };
+    if ret != CR_SUCCESS {
+        return false;
+    }
+    // 返回的是 multi-sz：逐条校验前缀，只认真正的 AOA 配件设备
+    let mut ids = Vec::new();
+    let mut start = 0usize;
+    for (i, ch) in buf.iter().enumerate() {
+        if *ch == 0 {
+            if i == start {
+                break;
+            }
+            ids.push(String::from_utf16_lossy(&buf[start..i]));
+            start = i + 1;
         }
     }
-    false
+    ids.iter()
+        .any(|id| id.starts_with("USB\\VID_18D1&PID_2D0"))
 }
 
 /// 已就绪时重新打开一条链路（数据通道用；失败返回带原因的字符串）。
