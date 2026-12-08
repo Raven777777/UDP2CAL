@@ -156,4 +156,7 @@
     <string name="jitter_overflow">溢出 %1$d</string>
     <string name="jitter_plc">PLC %1$d(hold %2$d，峰 %3$d)</string>
     <string name="jitter_resync">重同步 %1$d</string>
+    <string name="usb_link_title">USB 链路（AOA）</string>
+    <string name="usb_link_on">已启用：音频走 USB 线（不需要 Wi-Fi）</string>
+    <string name="usb_link_off">未启用：音频走局域网 UDP</string>
 </resources>

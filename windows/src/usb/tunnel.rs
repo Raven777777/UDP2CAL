@@ -14,13 +14,27 @@
 //! - selector 1 = 投递给手机的**反向套接字**（`PORT_REV`）
 //! - 手机 → Windows 方向 selector 恒为 0（这里忽略该字节）
 
-use crate::logf;
 use crate::usb::aoa::AoaLink;
 use crate::usb::frame::FrameReader;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// 日志注入点：`app` 启动时把它接到落盘日志；自测 bin 不接，直接走 stderr。
+/// 这样本模块不依赖 `crate::logf`，可以被 `src/bin/*` 直接 include。
+static LOGGER: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>> = std::sync::OnceLock::new();
+
+pub fn set_logger(f: Box<dyn Fn(&str) + Send + Sync>) {
+    let _ = LOGGER.set(f);
+}
+
+fn log(msg: &str) {
+    match LOGGER.get() {
+        Some(f) => f(msg),
+        None => eprintln!("{msg}"),
+    }
+}
 
 /// 手机侧隧道监听端口（App 的正向目标）
 pub const PORT_APP: u16 = 47555;
@@ -98,9 +112,9 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
         s.set_nonblocking(true)
             .map_err(|e| format!("设置非阻塞失败: {e}"))?;
     }
-    logf!(
+    log(&format!(
         "[USB] 隧道已建立：身份 {peer_addr} → 应用 127.0.0.1:{app_listen_port}，反向口 {PORT_REV}"
-    );
+    ));
 
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(TunnelStats::default());
@@ -153,7 +167,7 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
                             std::thread::sleep(Duration::from_millis(1));
                         }
                     }
-                    logf!("[USB] 隧道上行线程退出");
+                    log("[USB] 隧道上行线程退出");
                 })
                 .map_err(|e| format!("启动上行线程失败: {e}"))?,
         );
@@ -180,7 +194,7 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
                             Err(_) => {
                                 if last_report.elapsed() > Duration::from_secs(5) {
                                     last_report = std::time::Instant::now();
-                                    logf!("[USB] 隧道下行无数据（手机端 App 是否在采集？）");
+                                    log("[USB] 隧道下行无数据（手机端 App 是否在采集？）");
                                 }
                                 continue;
                             }
@@ -189,7 +203,7 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
                             let body = match frame {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    logf!("[USB] 隧道分帧错误: {e}");
+                                    log(&format!("[USB] 隧道分帧错误: {e}"));
                                     continue;
                                 }
                             };
@@ -203,11 +217,11 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
                                     stats.from_usb_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.from_usb_bytes.fetch_add(n as u64, Ordering::Relaxed);
                                 }
-                                Err(e) => logf!("[USB] 投递到应用失败: {e}"),
+                                Err(e) => log(&format!("[USB] 投递到应用失败: {e}")),
                             }
                         }
                     }
-                    logf!("[USB] 隧道下行线程退出");
+                    log("[USB] 隧道下行线程退出");
                 })
                 .map_err(|e| format!("启动下行线程失败: {e}"))?,
         );

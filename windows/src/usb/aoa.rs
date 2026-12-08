@@ -318,6 +318,28 @@ pub fn bring_up() -> LinkState {
     ))
 }
 
+/// 只枚举、不打开：判断配件设备当前是否还挂在总线上。
+///
+/// 拔线后手机立刻退回 MTP，`18d1:2d0x` 从设备列表消失——这就是"链路已死"的
+/// 最可靠信号。相比在隧道线程里靠读超时猜，枚举一次只要几十微秒。
+pub fn accessory_present() -> bool {
+    let Ok(ctx) = Context::new() else {
+        return false;
+    };
+    let Ok(devices) = ctx.devices() else {
+        return false;
+    };
+    for dev in devices.iter() {
+        let Ok(desc) = dev.device_descriptor() else {
+            continue;
+        };
+        if desc.vendor_id() == AOA_VID && AOA_PIDS.contains(&desc.product_id()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 已就绪时重新打开一条链路（数据通道用；失败返回带原因的字符串）。
 pub fn open_linked() -> Result<AoaLink, String> {
     let ctx = Context::new().map_err(|e| format!("libusb 初始化失败: {e}"))?;

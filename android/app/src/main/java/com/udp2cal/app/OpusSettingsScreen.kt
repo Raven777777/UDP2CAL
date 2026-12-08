@@ -1,6 +1,8 @@
 package com.udp2cal.app
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.platform.LocalContext
+import com.udp2cal.app.usb.AoaTunnel
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -93,6 +95,11 @@ fun OpusSettingsScreen(
     // 1kHz 测试音
     var testToneMode by remember { mutableStateOf(Prefs.testToneMode) }
 
+    // USB（AOA）链路开关。LocalContext.current 只能在组合作用域取值，
+    // 不能写在 onCheckedChange 这类普通 lambda 里。
+    var usbLink by remember { mutableStateOf(Prefs.usbLink) }
+    val appContext = LocalContext.current.applicationContext
+
     LaunchedEffect(service) {
         service?.status?.collect { status ->
             isRunning = status.isRunning
@@ -133,6 +140,26 @@ fun OpusSettingsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // ═══ USB（AOA）链路 ═══
+            item {
+                SettingsCard {
+                    SettingSwitchRow(
+                        title = stringResource(R.string.usb_link_title),
+                        subtitle = stringResource(
+                            if (usbLink) R.string.usb_link_on else R.string.usb_link_off
+                        ),
+                        checked = usbLink,
+                        onCheckedChange = {
+                            usbLink = it
+                            Prefs.usbLink = it
+                            if (it) AoaTunnel.ensureStarted(appContext) else AoaTunnel.stop()
+                        },
+                        titleColor = if (usbLink) MaterialTheme.colorScheme.tertiary
+                        else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
             // ═══ 1kHz 测试音 ═══
             item {
                 SettingsCard {

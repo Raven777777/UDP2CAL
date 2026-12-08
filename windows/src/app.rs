@@ -14,6 +14,7 @@ use crate::session;
 use crate::tray;
 use crate::ui;
 use crate::usb;
+use iced::futures::SinkExt;
 use iced::{Subscription, Task, Theme};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -114,6 +115,8 @@ pub(crate) struct AppState {
 pub(crate) fn run() -> Result<(), iced::Error> {
     // 尽早初始化落盘日志：后续所有失败路径都要能留下证据
     logger::init();
+    // 隧道模块不依赖 crate::logf（要被自测 bin include），这里把日志接进落盘文件
+    usb::tunnel::set_logger(Box::new(|msg: &str| logf!("{msg}")));
     // 任何线程 panic 都要落盘：GUI 子系统下 stderr 会被丢弃
     logger::install_panic_hook();
     i18n::init();
@@ -308,6 +311,41 @@ fn usb_status_text(state: &usb::aoa::LinkState) -> String {
         S::NoDriver => i18n::t("usb.no_driver"),
         S::Failed(err) => i18n::tf("usb.failed", &[("err", err)]),
     }
+}
+
+/// USB 链路看门狗：启用 USB 时每 2 秒确认配件设备是否还在。
+///
+/// 拔线（或 ROM 把设备踢回 MTP）后 `18d1:2d0x` 会从 USB 列表消失，但隧道线程
+/// 只会持续报"读失败"，不会自己恢复。这里发现设备消失就重新握手——手机一旦
+/// 重新插上，`bring_up` 会把 MTP 设备切回配件模式并重建隧道。
+fn usb_watch_stream(enabled: &bool) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let enabled = *enabled;
+    iced::stream::channel(
+        4,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            if !enabled {
+                return;
+            }
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                // 设备仍在：什么都不做（隧道自己会处理短时静默）
+                if usb::aoa::accessory_present() {
+                    continue;
+                }
+                logf!("[USB] 配件设备已消失（拔线 / ROM 踢回 MTP），尝试重新握手");
+                let state = tokio::task::spawn_blocking(usb::aoa::bring_up)
+                    .await
+                    .unwrap_or_else(|e| {
+                        usb::aoa::LinkState::Failed(format!("USB 看门狗线程异常: {e}"))
+                    });
+                if output.send(Message::UsbState(state)).await.is_err() {
+                    break;
+                }
+                // 握手失败（比如线还没插回来）时退避，避免 2 秒一次刷日志
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        },
+    )
 }
 
 impl AppState {
@@ -858,6 +896,8 @@ impl AppState {
             // id 不能与托盘流相同：run_with 的去重身份只由 id 决定，
             // 两个 `()` 会被 iced 合并成一条流。
             Subscription::run_with("show-request", |_| tray::show_request_stream()),
+            // 键用 usb_link：勾选状态变化时 iced 会重建这条流
+            Subscription::run_with(self.usb_link, usb_watch_stream),
         ];
 
         if self.is_running {
