@@ -43,6 +43,10 @@ object AoaTunnel {
     @Volatile private var lastAppAddr: SocketAddress? = null
 
     private var upThread: Thread? = null
+    /** 投递失败计数（落盘日志限流用） */
+    @Volatile private var deliverFailures = 0L
+    @Volatile private var upPackets = 0L
+    @Volatile private var downPackets = 0L
     private var statsThread: Thread? = null
 
     @Synchronized
@@ -63,6 +67,8 @@ object AoaTunnel {
             return
         }
         udp = socket
+        AoaDebugLog.init(ctx)
+        AoaDebugLog.log("tunnel bind 127.0.0.1:$PORT_APP ok, rev=$PORT_REV")
 
         lateinit var created: AoaLink
         created = AoaLink(
@@ -100,6 +106,10 @@ object AoaTunnel {
                         TAG,
                         "隧道 up=${up - lastUp}B/s down=${down - lastDown}B/s " +
                             "(累计 up=${up}B down=${down}B)"
+                    )
+                    AoaDebugLog.log(
+                        "tunnel up=${up - lastUp}B/s down=${down - lastDown}B/s " +
+                            "pkts(up=$upPackets down=$downPackets) failures=$deliverFailures"
                     )
                     lastUp = up
                     lastDown = down
@@ -139,6 +149,7 @@ object AoaTunnel {
                 continue
             }
             lastAppAddr = pkt.socketAddress
+            upPackets++
             val payload = ByteArray(pkt.length + 1)
             payload[0] = SELECT_FORWARD.toByte()
             System.arraycopy(buf, 0, payload, 1, pkt.length)
@@ -149,6 +160,7 @@ object AoaTunnel {
     /** USB → UDP：按 selector 投递给正向套接字或反向套接字 */
     private fun deliver(frame: ByteArray) {
         if (frame.size < 2) return
+        downPackets++
         val selector = frame[0].toInt()
         val data = frame.copyOfRange(1, frame.size)
         val target: SocketAddress = if (selector == SELECT_REVERSE) {
@@ -163,6 +175,9 @@ object AoaTunnel {
             udp?.send(DatagramPacket(data, data.size, target))
         } catch (e: Exception) {
             Log.w(TAG, "投递到 $target 失败: $e")
+            if (deliverFailures++ % 50L == 0L) {
+                AoaDebugLog.log("deliver failed ($deliverFailures): ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
     }
 }
