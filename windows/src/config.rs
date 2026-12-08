@@ -24,6 +24,8 @@ pub struct Config {
     pub water_target_ms: u32,
     /// 界面语言代码；空串 = 跟随系统
     pub language: String,
+    /// USB（AOA）链路开关：1 = 启动时自动枚举/握手
+    pub usb_link: u32,
 }
 
 /// 进程级设备 ID 缓存。
@@ -68,6 +70,7 @@ impl Default for Config {
             reverse_enabled: 0,
             water_target_ms: 0,
             language: String::new(),
+            usb_link: 0,
         }
     }
 }
@@ -140,6 +143,7 @@ impl Config {
             reverse_enabled: get_dword(&path, "reverse_enabled", 0),
             water_target_ms: sanitize_water_target(get_dword(&path, "water_target_ms", 0)),
             language: get_string(&path, "language", ""),
+            usb_link: get_dword(&path, "usb_link", 0),
         }
     }
 
@@ -162,6 +166,7 @@ impl Config {
         key.set_value("reverse_enabled", &self.reverse_enabled)?;
         key.set_value("water_target_ms", &self.water_target_ms)?;
         key.set_value("language", &self.language)?;
+        key.set_value("usb_link", &self.usb_link)?;
         Ok(())
     }
 

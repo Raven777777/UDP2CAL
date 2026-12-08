@@ -56,6 +56,8 @@ enum TrayCommand {
     Quit,
     SetWaterTarget(u32),
     SetLanguage(String),
+    /// 托盘切换 USB（AOA）链路开关
+    SetUsbLink(bool),
 }
 
 // 勾选态需要菜单项句柄；muda 的 CheckMenuItem 内部是 Rc（非 Send/Sync），
@@ -65,6 +67,11 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// 托盘对象同样只能在创建它的线程上操作；语言切换时用它重建菜单。
     static TRAY_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
+        const { std::cell::RefCell::new(None) };
+    /// USB 链路勾选项与状态文案项：同在创建托盘的线程上更新。
+    static USB_LINK_ITEM: std::cell::RefCell<Option<tray_icon::menu::CheckMenuItem>> =
+        const { std::cell::RefCell::new(None) };
+    static USB_STATUS_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -80,6 +87,7 @@ pub(crate) fn install_tray(
     height: u32,
     water_target_ms: u32,
     language: &str,
+    usb_link: bool,
 ) -> Option<tray_icon::TrayIcon> {
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     let _ = TRAY_COMMANDS.set(tokio::sync::Mutex::new(receiver));
@@ -106,6 +114,18 @@ pub(crate) fn install_tray(
                     }
                 });
                 let _ = sender.try_send(TrayCommand::SetWaterTarget(ms));
+            } else if event.id.0 == "usb-link" {
+                // CheckMenuItem 的勾选态由本程序维护：取反后立刻写回，
+                // 避免菜单显示与实际状态不一致
+                let next = USB_LINK_ITEM.with(|slot| match slot.borrow().as_ref() {
+                    Some(item) => {
+                        let next = !item.is_checked();
+                        item.set_checked(next);
+                        next
+                    }
+                    None => false,
+                });
+                let _ = sender.try_send(TrayCommand::SetUsbLink(next));
             } else if event.id.0 == "lang-system" {
                 let _ = sender.try_send(TrayCommand::SetLanguage(String::new()));
             } else if let Some(code) = event.id.0.strip_prefix("lang-") {
@@ -114,7 +134,7 @@ pub(crate) fn install_tray(
         },
     ));
 
-    let menu = build_menu(water_target_ms, language);
+    let menu = build_menu(water_target_ms, language, usb_link);
 
     let tray_icon_img = match tray_icon::Icon::from_rgba(icon_rgba, width, height) {
         Ok(icon) => icon,
@@ -141,7 +161,7 @@ pub(crate) fn install_tray(
     }
 }
 
-fn build_menu(water_target_ms: u32, language: &str) -> tray_icon::menu::Menu {
+fn build_menu(water_target_ms: u32, language: &str, usb_link: bool) -> tray_icon::menu::Menu {
     let tray_menu = tray_icon::menu::Menu::new();
     let delay_menu = tray_icon::menu::Submenu::with_id(
         "water-target-menu",
@@ -190,6 +210,27 @@ fn build_menu(water_target_ms: u32, language: &str) -> tray_icon::menu::Menu {
     }
     let _ = tray_menu.append(&language_menu);
 
+    // ── USB（AOA）链路 ────────────────────────────────────────────────
+    // 托盘是唯一入口：主窗口尺寸是刻意设计的 322×322 正方形，不加控件。
+    let usb_menu = tray_icon::menu::Submenu::with_id("usb-menu", i18n::t("menu.usb"), true);
+    let usb_link_item = tray_icon::menu::CheckMenuItem::with_id(
+        "usb-link",
+        i18n::t("menu.usb_link"),
+        true,
+        usb_link,
+        None,
+    );
+    let _ = usb_menu.append(&usb_link_item);
+    let usb_status_item = tray_icon::menu::MenuItemBuilder::new()
+        .id("usb-status".into())
+        .text(i18n::t("usb.idle"))
+        .enabled(false)
+        .build();
+    let _ = usb_menu.append(&usb_status_item);
+    USB_LINK_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_link_item));
+    USB_STATUS_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_status_item));
+    let _ = tray_menu.append(&usb_menu);
+
     let quit_item = tray_icon::menu::MenuItemBuilder::new()
         .id("quit".into())
         .text(i18n::t("menu.quit"))
@@ -201,14 +242,26 @@ fn build_menu(water_target_ms: u32, language: &str) -> tray_icon::menu::Menu {
 
 /// 语言切换后重建托盘菜单。托盘对象绑定在创建线程上；若当前线程没有它
 /// （理论上不会发生），主窗口仍会更新，菜单在下一次启动时使用新语言。
-pub(crate) fn refresh_menu(water_target_ms: u32, language: &str) {
-    let menu = build_menu(water_target_ms, language);
+pub(crate) fn refresh_menu(water_target_ms: u32, language: &str, usb_link: bool) {
+    let menu = build_menu(water_target_ms, language, usb_link);
     TRAY_ICON.with(|slot| match slot.try_borrow() {
         Ok(slot) => match slot.as_ref() {
             Some(tray) => tray.set_menu(Some(Box::new(menu))),
             None => logf!("[Tray] 语言菜单刷新跳过：托盘尚未创建"),
         },
         Err(_) => logf!("[Tray] 语言菜单刷新跳过：托盘状态被占用"),
+    });
+}
+
+/// 更新托盘里的 USB 状态文案（禁用项，仅展示）。
+/// 只在创建托盘的线程上有效；其它线程调用会被静默跳过（不影响日志）。
+pub(crate) fn set_usb_status(text: &str) {
+    USB_STATUS_ITEM.with(|slot| {
+        if let Ok(slot) = slot.try_borrow()
+            && let Some(item) = slot.as_ref()
+        {
+            item.set_text(text);
+        }
     });
 }
 
@@ -426,6 +479,7 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
                     TrayCommand::Quit => Message::Quit,
                     TrayCommand::SetWaterTarget(ms) => Message::SetWaterTarget(ms),
                     TrayCommand::SetLanguage(code) => Message::SetLanguage(code),
+                    TrayCommand::SetUsbLink(enabled) => Message::SetUsbLink(enabled),
                 };
                 // 托盘事件是可重复的用户点击：UI 卡住时丢一次点击比阻塞托盘
                 // 线程好；仅接收端已退出才退出转发循环。
