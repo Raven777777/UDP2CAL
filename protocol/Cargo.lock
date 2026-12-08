@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "udp2cal-protocol"
-version = "1.5.4"
+version = "1.5.5"
 dependencies = [
  "jni-sys",
 ]

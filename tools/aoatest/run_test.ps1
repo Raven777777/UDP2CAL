@@ -1,6 +1,6 @@
 # AOA 双向字节流一键测试：握手 -> 配件模式 -> 回显校验
 # 前置：手机已装 com.udp2cal.aoatest（build/aoa-echo.apk），USB 调试关闭，手机解锁
-# 用法: pwsh -NoProfile -File scripts/aoatest/run_test.ps1 [-EchoWait 45]
+# 用法: pwsh -NoProfile -File tools/aoatest/run_test.ps1 [-EchoWait 45]
 param([int]$EchoWait = 45)
 $here = $PSScriptRoot
 $adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'

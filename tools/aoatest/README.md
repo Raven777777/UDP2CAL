@@ -32,8 +32,8 @@
 ## 吞吐/时序测试
 
 ```powershell
-python scripts/aoatest/aoa_probe.py --start                       # 先握手
-python scripts/aoatest/aoa_throughput.py --kbps 512 --frame-ms 10 --seconds 10
+python tools/aoatest/aoa_probe.py --start                       # 先握手
+python tools/aoatest/aoa_throughput.py --kbps 512 --frame-ms 10 --seconds 10
 ```
 
 帧格式 `UDP2C`(5B) + seq(u32) + len(u32) + payload；负载 = kbps*1000/8 * frame_ms/1000。
@@ -42,7 +42,7 @@ python scripts/aoatest/aoa_throughput.py --kbps 512 --frame-ms 10 --seconds 10
 ## 用法
 
 ```powershell
-pwsh -NoProfile -File scripts/aoatest/run_test.ps1        # 期望输出 5/5 回显匹配
+pwsh -NoProfile -File tools/aoatest/run_test.ps1        # 期望输出 5/5 回显匹配
 ```
 ## Windows 侧自测 CLI（`aoa_selftest`）
 

@@ -7,7 +7,8 @@
 #>
 param([string]$WorkDir = "$env:TEMP\libwdi-build")
 $ErrorActionPreference = 'Stop'
-$repo = Split-Path $PSScriptRoot -Parent
+# 本脚本位于 scripts/deps/，仓库根要往上两层
+$repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $out  = Join-Path $repo 'vendor\libwdi\x86_64\libwdi.dll'
 
 # ---- MSBuild / 工具集探测 ----

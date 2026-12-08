@@ -1,4 +1,4 @@
-//! AOA 主机端自测 CLI —— 纯 Rust 路径的等价验证（Python 探针在 `scripts/aoatest`）。
+//! AOA 主机端自测 CLI —— 纯 Rust 路径的等价验证（Python 探针在 `tools/aoatest`）。
 //!
 //! ```text
 //! aoa_selftest                                  # 握手 + 打印链路状态
