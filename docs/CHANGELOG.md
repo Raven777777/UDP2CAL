@@ -5,6 +5,32 @@
 
 ---
 
+## 未发布 — 2026-12-08 · 热路径结构优化（AOA 分帧 / 抖动缓冲）
+
+> 以 profile 与可复现微基准为依据，只改结构、不改协议语义。
+
+- **Windows AOA 分帧（`usb/frame.rs`）**：`FrameReader::next` 从「每帧 `to_vec()` +
+  `buf.drain(..n)`」改为读游标 + 借用切片。旧实现的批内总拷贝是 O(帧数 × 批大小)，
+  64 KiB Bulk 批（约 650 帧）实测 16.88 s → 0.085 s（**≈190×**，同机同数据量）；
+  新实现每帧零分配、零搬移，`push` 仅在已消费前缀 ≥4 KiB 时摊还压缩。
+  隧道下行 Bulk 读缓冲 8 KiB → 64 KiB，固定 syscall 开销再摊薄 8 倍。
+  复现：`cd windows && cargo run --release --example frame_bench`
+- **Android AOA 链路（`usb/AoaLink.kt`、`usb/AoaTunnel.kt`）**：读线程分帧后直接
+  借出 `(array, offset, length)` 窗口，`AoaTunnel` 用 `DatagramPacket(buf, offset,
+  length, addr)` 同步投递，去掉每帧 `copyOfRange`；写线程复用 64 KiB batch，
+  把已入队帧合并成一次 Bulk 写，去掉每帧 `ByteArrayOutputStream.reset()` +
+  `toByteArray()` 的两次拷贝/两次分配；反向目标地址只构造一次。
+- **抖动缓冲（`protocol/rtp/jitter.rs`）**：`contiguous_frames()` 从逐帧
+  `find_ts`（满水位 O(64²)）改为一次扫描建 64 位占用图（O(64)）；空槽查找与
+  占用统计改用 `used` 位图（`trailing_zeros`/`count_ones`），失效路径统一走
+  `invalidate()` 维护位图。微基准 362.3 ns → 49.1 ns/次（≈7.4×）。
+- **验证**：protocol 113 项、Windows 89 单测 + 2 集成、Android 81 项 JVM 单测 +
+  `compileDebugKotlin` 通过；`frame_bench` 与 JB 微基准同机复测。未执行真机 USB
+  音频回归。顺带修复 `Udp2CalProtocolTest.constants_matchRustImplementation`
+  仍断言 `WATER_TARGET_MS=200` 的陈旧用例（Rust/Kotlin 现行值均为 120）。
+
+---
+
 ## v1.5.5 — 2026-12-08 · USB（AOA）链路：免 Wi-Fi 的有线传输
 
 > 本版包含三项此前记在"未发布"下的改动：USB 链路、Opus 源码移出版本库、v7a 链接修复。

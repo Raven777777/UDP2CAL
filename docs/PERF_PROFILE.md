@@ -86,6 +86,7 @@ taskkill /IM udp2cal.exe /F              # 结束应用，samply 随之处理 ET
 | --- | --- | --- |
 | `jb_bench` | `protocol/examples/` | JitterBuffer 策略：插入/查找/PLC 决策/hold 状态机的纯 CPU 开销 |
 | `opus_bench` | `windows/examples/` | Opus 编/解码/经典 PLC/Deep PLC/FEC 单帧成本 |
+| `frame_bench` | `windows/examples/` | AOA Bulk 分帧：650 帧 / 64 KiB 批的游标零拷贝吞吐 |
 
 ### 4.1 JB 策略（jb_bench，1 000 000 帧 ≈ 2.8 小时音频/次）
 
@@ -101,6 +102,11 @@ taskkill /IM udp2cal.exe /F              # 结束应用，samply 随之处理 ET
 折合每 10 ms 帧约 0.16 µs，与采样剖析（解码线程 98.8% 空闲）互相印证。
 `UDP2CAL_PLC_HOLD_MS`（10/120/600）对 CPU 无可测影响（纯策略分支）；
 burst 场景在 hold=120 时 300 ms 洞先 hold 后转中段 PLC，恢复无损。
+2026-12-08 结构优化（不影响策略语义）：`contiguous_frames()` 原为
+`while find_ts(ts)`（每帧线性扫 64 槽，满水位 O(64²)），改为一次扫描建 64 位
+占用图；同机微基准 362.3 ns → 49.1 ns/次（≈7.4×）。插入找空槽/占用统计也从
+O(64) 扫描改为 `used` 位图（`trailing_zeros`/`count_ones`）。JB 整体仍在
+每帧几十 ns 量级，优化意义是去掉预缓冲阶段的最坏情况，而不是改变实时 CPU 占比。
 
 ### 4.2 Opus 编解码路径（opus_bench，32 kbps Voip + in-band FEC，4000 帧 = 40 s 音频）
 
@@ -127,3 +133,21 @@ burst 场景在 hold=120 时 300 ms 洞先 hold 后转中段 PLC，恢复无损�
 - `opus_bench --packets <file>` 会把生成的码流缓存到文件（首次生成约 1.4 s，
   hyperfine 的 warmup 会触发生成，后续运行直接加载），避免把 wall time
   淹没在编码准备里。
+
+### 4.3 USB（AOA）Bulk 分帧（frame_bench，650×100B 帧 / 64 KiB 批，20 000 次）
+
+AOA 的 Bulk 是字节流，接收侧按 `u16 LE 长度 + 负载` 分帧。一次 64 KiB Bulk 读
+约 650 帧，旧实现每帧 `to_vec()` 后再 `buf.drain(..n)`：每帧一次堆分配，并把
+剩余缓冲整体前移，批内总拷贝是 O(帧数 × 批大小)。
+
+| 实现 | wall | 吞吐（1.326 GB 输入） |
+| --- | --- | --- |
+| 旧：`Vec` + `drain` | 16.88 s | ≈75 MiB/s |
+| 新：读游标 + 借用切片 | 0.085 s | ≈14.5 GiB/s |
+
+同机同数据量约 **190×**（2026-12-08，Windows 11 / Rust 1.100 release）。
+新实现每帧零分配、零搬移；`push` 仅在已消费前缀 ≥4 KiB 时摊还压缩一次。
+复现：`cd windows && cargo run --release --example frame_bench`。
+生产隧道同时把 Bulk 读缓冲从 8 KiB 提到 64 KiB，固定 syscall 开销摊薄 8 倍；
+Android `AoaLink` 侧同步改为窗口借用（不再 `copyOfRange`），并对已入队帧做
+64 KiB 合批写（不再每帧 `ByteArrayOutputStream` + `toByteArray`）。

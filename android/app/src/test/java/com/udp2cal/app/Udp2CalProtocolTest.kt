@@ -979,8 +979,9 @@ class Udp2CalProtocolTest {
         assertEquals(44043, Udp2CalProtocol.DISCOVER_PORT)
         assertEquals(44044, Udp2CalProtocol.DEFAULT_LISTEN_PORT)
         assertEquals(30, Udp2CalProtocol.JITTER_START_MS)
-        // 目标水位含声卡缓冲（单一口径），按实机批次交付特征定到 200
-        assertEquals(200, Udp2CalProtocol.WATER_TARGET_MS)
+        // 目标水位含声卡缓冲（单一口径）；2.4 GHz 实测 120 ms 是
+        // 「延迟最低 + concealment 稀疏」的拐点（见 LATENCY_CALIBRATION §5.3）
+        assertEquals(120, Udp2CalProtocol.WATER_TARGET_MS)
         assertEquals(40, Udp2CalProtocol.DECODE_LIMIT_MS)
         assertTrue(Udp2CalProtocol.PLC_LEAD_MS < Udp2CalProtocol.DECODE_LIMIT_MS)
         assertTrue(Udp2CalProtocol.DECODE_LIMIT_MS < Udp2CalProtocol.WATER_TARGET_MS)

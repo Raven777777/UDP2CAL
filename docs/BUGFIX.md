@@ -9,6 +9,18 @@
 
 ---
 
+## 2026-12-08 — AOA Bulk 分帧 O(n²) 拷贝与每帧分配
+
+| | |
+|---|---|
+| **模块** | Windows `usb/frame.rs`；Android `usb/AoaLink.kt` / `usb/AoaTunnel.kt` |
+| **现象** | 64 KiB Bulk 读约 650 帧，分帧 CPU 远高于内存带宽应有限；Android 端每帧额外 2~3 次 ByteArray 分配/复制 |
+| **根因** | `FrameReader::next` 每帧 `to_vec()` 后再 `buf.drain(..n)`，把剩余缓冲整体前移，批内总拷贝 O(帧数 × 批大小)；Android 读线程 `pending.copyOfRange`、隧道 `frame.copyOfRange`、写线程 `ByteArrayOutputStream` + `toByteArray` 每帧各复制一次 |
+| **修复** | Windows 改读游标 + 借用切片：每帧零分配、零搬移，`push` 仅在已消费前缀 ≥4 KiB 时摊还压缩；隧道 Bulk 读缓冲 8→64 KiB。Android 改借出 `(array, offset, length)` 窗口，`DatagramPacket` 直接引用；写线程复用 64 KiB batch 合并已入队帧，一次 `write`，反向地址缓存 |
+| **验证** | 同机 650×100B 帧 × 20 000 次：16.88 s → 0.085 s（≈190×，`cargo run --release --example frame_bench`）；protocol 113、Windows 89+2、Android `compileDebugKotlin` 通过；未执行真机 USB 音频回归 |
+
+---
+
 ## 2026-12-01 — armeabi-v7a 链接失败（`DNN_COMPUTE_LINEAR_IMPL` 未定义）
 
 | | |

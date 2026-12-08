@@ -68,7 +68,11 @@ USB Bulk 字节流
 - 手机 → Windows 方向 selector 恒为 0（Windows 全投递到应用监听口）
 
 RTP 头不带长度、Opus 负载变长，所以 Bulk 上必须自带长度前缀；
-`windows/src/usb/frame.rs` 与安卓 `AoaLink` 两侧按同一规则切帧。
+`windows/src/usb/frame.rs` 与安卓 `AoaLink` 两侧按同一规则切帧。两端都按**借用窗口**处理：
+Windows `FrameReader::next()` 返回 `&[u8]`（读游标，不搬移剩余字节），安卓
+`Listener.onFrame(payload, offset, length)` 直接给出复用缓冲里的区间；回调必须
+同步消费完，不能保存引用。写侧会把队列里已就绪的帧合并进一个 ≤64 KiB 的 batch，
+一次 Bulk 写提交（稳态仍是一帧一写，不额外等待）。
 
 ## 四、链路状态机
 

@@ -47,6 +47,9 @@ object AoaTunnel {
     /** App 正向套接字的源地址：ACK/控制回包必须回到这里（否则 ACK 收不到） */
     @Volatile private var lastAppAddr: SocketAddress? = null
 
+    /** 反向投递的固定目标：不要在每包路径上重建 InetAddress/SocketAddress */
+    private val reverseAddr = InetSocketAddress(InetAddress.getLoopbackAddress(), PORT_REV)
+
     private var upThread: Thread? = null
     /** 投递失败计数（落盘日志限流用） */
     @Volatile private var deliverFailures = 0L
@@ -84,8 +87,8 @@ object AoaTunnel {
                     Log.i(TAG, "link state=$state")
                 }
 
-                override fun onFrame(payload: ByteArray) {
-                    deliver(payload)
+                override fun onFrame(payload: ByteArray, offset: Int, length: Int) {
+                    deliver(payload, offset, length)
                 }
             }
         )
@@ -172,14 +175,19 @@ object AoaTunnel {
         }
     }
 
-    /** USB → UDP：按 selector 投递给正向套接字或反向套接字 */
-    private fun deliver(frame: ByteArray) {
-        if (frame.size < 2) return
+    /**
+     * USB → UDP：按 selector 投递给正向套接字或反向套接字。
+     *
+     * `frame/offset/length` 是 AoaLink 读取线程的借用窗口，本函数同步消费完
+     * （`DatagramSocket.send` 返回即已交给内核），不再复制整个数据报。
+     */
+    private fun deliver(frame: ByteArray, offset: Int, length: Int) {
+        if (length < 2) return
         downPackets++
-        val selector = frame[0].toInt()
+        val selector = frame[offset].toInt() and 0xFF
         if (selector == SELECT_CONTROL) {
             // Windows 端在「启动」时下发，让手机端直接进入采集态
-            val cmd = frame[1].toInt()
+            val cmd = frame[offset + 1].toInt() and 0xFF
             AoaDebugLog.log("control cmd=$cmd")
             val ctx = appContext ?: return
             when (cmd) {
@@ -189,17 +197,19 @@ object AoaTunnel {
             }
             return
         }
-        val data = frame.copyOfRange(1, frame.size)
+        val dataOffset = offset + 1
+        val dataLength = length - 1
         val target: SocketAddress = if (selector == SELECT_REVERSE) {
-            InetSocketAddress(InetAddress.getLoopbackAddress(), PORT_REV)
+            reverseAddr
         } else {
             lastAppAddr ?: run {
-                Log.w(TAG, "尚未看到 App 的发送源地址，丢弃 ${data.size}B")
+                Log.w(TAG, "尚未看到 App 的发送源地址，丢弃 ${dataLength}B")
                 return
             }
         }
         try {
-            udp?.send(DatagramPacket(data, data.size, target))
+            // DatagramPacket(buf, offset, length, addr) 直接引用窗口，不复制
+            udp?.send(DatagramPacket(frame, dataOffset, dataLength, target))
         } catch (e: Exception) {
             Log.w(TAG, "投递到 $target 失败: $e")
             if (deliverFailures++ % 50L == 0L) {

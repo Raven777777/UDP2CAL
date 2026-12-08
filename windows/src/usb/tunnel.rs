@@ -213,7 +213,10 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
                 .name("usb-tun-down".into())
                 .spawn(move || {
                     let mut reader = FrameReader::new();
-                    let mut buf = [0u8; 8192];
+                    // 一次 Bulk 读尽量多取：AOA 端点按 512B 包排队，64 KiB 读
+                    // 能把「每 8 KiB 一次 syscall」的固定开销摊薄 8 倍；分帧器
+                    // 是游标零拷贝的，批越大越省（见 frame.rs 注释）。
+                    let mut buf = vec![0u8; 65536];
                     let mut last_report = std::time::Instant::now();
                     while !stop.load(Ordering::Relaxed) {
                         match link.read(&mut buf, Duration::from_millis(100)) {
@@ -235,7 +238,8 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
                                     continue;
                                 }
                             };
-                            // [selector][datagram]
+                            // [selector][datagram]；body 是 reader 内部的借用切片，
+                            // 下面同步 send_to 完即失效，不再额外拷一份 Datagram。
                             if body.len() < 2 {
                                 continue;
                             }
