@@ -80,6 +80,22 @@ pub struct Libwdi {
     strerror: StrError,
 }
 
+/// 一次安装动作的汇总：`seen` 用于区分"没有安卓设备"和"都已经绑好了"。
+#[derive(Debug, Clone)]
+pub struct InstallSummary {
+    /// 枚举到的安卓/AOA 设备数（含已绑定的）
+    pub seen: usize,
+    /// 实际尝试安装的设备结果（已绑定的不尝试，因此不计入）
+    pub outcomes: Vec<InstallOutcome>,
+}
+
+impl InstallSummary {
+    /// 是否需要（且需要）安装：存在设备但都已绑定 → false
+    pub fn all_bound(&self) -> bool {
+        self.seen > 0 && self.outcomes.is_empty()
+    }
+}
+
 /// 一个设备的只读快照（自测与日志用）。
 #[derive(Debug, Clone)]
 pub struct DeviceSnapshot {
@@ -203,14 +219,22 @@ impl Libwdi {
     ///
     /// 需要管理员权限：`wdi_install_driver` 会调用内嵌 installer 弹 UAC；
     /// 非提升进程会直接返回 `WDI_ERROR_NEEDS_ADMIN(-15)`。
-    pub fn install_winusb_for_android(&self, rounds: u32, wait_between: std::time::Duration) -> Vec<InstallOutcome> {
-        let mut all = Vec::new();
+    pub fn install_winusb_for_android(
+        &self,
+        rounds: u32,
+        wait_between: std::time::Duration,
+    ) -> InstallSummary {
+        let mut summary = InstallSummary {
+            seen: 0,
+            outcomes: Vec::new(),
+        };
         for round in 0..rounds {
-            let Some(outcomes) = self.install_once() else {
+            let Some((seen, outcomes)) = self.install_once() else {
                 break;
             };
+            summary.seen = summary.seen.max(seen);
             let did_work = outcomes.iter().any(|o| o.ok);
-            all.extend(outcomes);
+            summary.outcomes.extend(outcomes);
             if !did_work {
                 break;
             }
@@ -219,10 +243,11 @@ impl Libwdi {
                 std::thread::sleep(wait_between);
             }
         }
-        all
+        summary
     }
 
-    fn install_once(&self) -> Option<Vec<InstallOutcome>> {
+    /// 返回 (枚举到的安卓设备数, 实际尝试安装的结果)
+    fn install_once(&self) -> Option<(usize, Vec<InstallOutcome>)> {
         let mut head: *mut WdiDeviceInfo = std::ptr::null_mut();
         let opts = WdiOptionsCreateList {
             list_all: 1,
@@ -240,6 +265,7 @@ impl Libwdi {
         let _ = std::fs::create_dir_all(&work_dir);
         let inf_name = CString::new("udp2cal_winusb.inf").unwrap();
         let mut outcomes = Vec::new();
+        let mut seen = 0usize;
 
         let mut node = head;
         while !node.is_null() {
@@ -247,6 +273,7 @@ impl Libwdi {
             let info = unsafe { &*node };
             let next = info.next;
             if crate::usb::aoa::is_android_vid(info.vid) {
+                seen += 1;
                 let driver = unsafe { cstr(info.driver) };
                 let hwid = unsafe { cstr(info.hardware_id) };
                 // 已经绑过 libusb 系驱动就别重复装（重复装会反复弹 UAC）
@@ -263,7 +290,7 @@ impl Libwdi {
         }
         // SAFETY: 链表由 libwdi 分配，必须用它的接口释放
         unsafe { (self.destroy_list)(head) };
-        Some(outcomes)
+        Some((seen, outcomes))
     }
 
     fn install_one(&self, info: &WdiDeviceInfo, work_dir: &std::path::Path, inf_name: &CStr) -> InstallOutcome {
@@ -386,19 +413,27 @@ pub fn run_elevated_install_cli() {
     // 该入口由提权子进程执行：不初始化 logger（避免与主进程争用日志文件）
     let summary = match Libwdi::load() {
         Ok(lib) => {
-            let outcomes = lib.install_winusb_for_android(3, std::time::Duration::from_secs(4));
-            if outcomes.is_empty() {
-                "未发现需要安装驱动的安卓设备。\n\n请先插好手机（并关闭 USB 调试），再重新点「安装 USB 驱动」。".to_string()
+            let summary = lib.install_winusb_for_android(3, std::time::Duration::from_secs(4));
+            if summary.outcomes.is_empty() {
+                if summary.all_bound() {
+                    format!(
+                        "已枚举到 {} 个安卓接口，全部已绑定 WinUSB，无需安装。\n\n如果 USB 链路仍提示缺少驱动，请重新插拔手机后再试。",
+                        summary.seen
+                    )
+                } else {
+                    "未发现安卓设备。\n\n请先插好手机（并关闭 USB 调试），再重新点「安装 USB 驱动」。".to_string()
+                }
             } else {
+                let outcomes = &summary.outcomes;
                 let mut text = String::new();
                 let mut ok = 0;
-                for o in &outcomes {
+                for o in outcomes {
                     text.push_str(&format!("{} — {}: {}\n", o.target, if o.ok { "成功" } else { "失败" }, o.detail));
                     if o.ok {
                         ok += 1;
                     }
                 }
-                format!("{ok}/{} 个设备已绑定 WinUSB\n\n{text}", outcomes.len())
+                format!("{ok}/{} 个接口已绑定 WinUSB\n\n{text}", outcomes.len())
             }
         }
         Err(e) => format!("libwdi 不可用：{e}"),

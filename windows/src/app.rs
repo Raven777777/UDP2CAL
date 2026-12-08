@@ -39,8 +39,8 @@ pub(crate) enum Message {
     UsbState(usb::aoa::LinkState),
     /// 托盘请求安装 WinUSB 驱动
     InstallUsbDriver,
-    /// 驱动安装结果（Ok = 每台设备的尝试结果）
-    UsbDriverReport(Result<Vec<usb::driver::InstallOutcome>, String>),
+    /// 驱动安装结果（Ok = 枚举数与每台设备的尝试结果）
+    UsbDriverReport(Result<usb::driver::InstallSummary, String>),
     StatusUpdate(StatusInfo),
     Disconnected,
     /// 引擎级失败（监听失败 / 音频初始化失败）：必须回到停止态并把原因显示出来
@@ -475,7 +475,7 @@ impl AppState {
                         }),
                         |result| {
                             Message::UsbDriverReport(match result {
-                                Ok(Ok(list)) => Ok(list),
+                                Ok(Ok(summary)) => Ok(summary),
                                 Ok(Err(e)) => Err(e),
                                 Err(e) => Err(format!("驱动安装线程异常: {e}")),
                             })
@@ -502,9 +502,9 @@ impl AppState {
             }
             Message::UsbDriverReport(report) => {
                 match report {
-                    Ok(list) if !list.is_empty() => {
-                        let ok = list.iter().filter(|o| o.ok).count();
-                        for item in &list {
+                    Ok(summary) if !summary.outcomes.is_empty() => {
+                        let ok = summary.outcomes.iter().filter(|o| o.ok).count();
+                        for item in &summary.outcomes {
                             logf!(
                                 "[USB/Driver] {} -> {} ({})",
                                 item.target,
@@ -513,22 +513,33 @@ impl AppState {
                             );
                         }
                         let (ok_s, total_s) =
-                            (ok.to_string(), list.len().to_string());
+                            (ok.to_string(), summary.outcomes.len().to_string());
                         let text = i18n::tf("usb.driver_done", &[("ok", &ok_s), ("total", &total_s)]);
                         tray::set_usb_status(&text);
                         self.notice = text;
-                        self.notice_level = if ok == list.len() {
+                        self.notice_level = if ok == summary.outcomes.len() {
                             NoticeLevel::Info
                         } else {
                             NoticeLevel::Error
                         };
                     }
-                    Ok(_) => {
-                        logf!("[USB/Driver] 没有需要安装驱动的设备");
-                        let text = i18n::t("usb.driver_none");
+                    Ok(summary) => {
+                        // 有设备但都已绑定 ≠ 没插手机：文案必须区分，否则用户会以为驱动没装上
+                        let seen_s = summary.seen.to_string();
+                        let (key, level) = if summary.all_bound() {
+                            logf!(
+                                "[USB/Driver] 枚举到 {} 个安卓接口，全部已绑定 WinUSB",
+                                summary.seen
+                            );
+                            ("usb.driver_all_bound", NoticeLevel::Info)
+                        } else {
+                            logf!("[USB/Driver] 未发现安卓设备");
+                            ("usb.driver_none", NoticeLevel::Error)
+                        };
+                        let text = i18n::tf(key, &[("seen", &seen_s)]);
                         tray::set_usb_status(&text);
                         self.notice = text;
-                        self.notice_level = NoticeLevel::Error;
+                        self.notice_level = level;
                     }
                     Err(e) => {
                         logf!("[USB/Driver] 安装失败: {e}");
