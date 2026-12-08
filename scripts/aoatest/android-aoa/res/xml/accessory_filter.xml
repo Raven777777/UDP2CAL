@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 必须与主机端 aoa_probe.py 里的 STRINGS[0]/STRINGS[1] 完全一致 -->
+    <usb-accessory manufacturer="UDP2CAL" model="UDP2CAL-AOA-Test" />
+</resources>
