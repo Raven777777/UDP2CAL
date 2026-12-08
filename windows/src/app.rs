@@ -351,6 +351,18 @@ fn usb_watch_stream(enabled: &bool) -> impl iced::futures::Stream<Item = Message
 }
 
 impl AppState {
+    /// 让手机端开始采集（USB 链路专属）。
+    /// 失败只记日志：USB 控制通道不可用时用户仍可手动在手机上点「启动」。
+    fn nudge_phone_start(&self) {
+        let Some(tunnel) = &self.usb_tunnel else {
+            return;
+        };
+        match tunnel.send_control(1) {
+            Ok(()) => logf!("[USB] 已通知手机端开始采集"),
+            Err(e) => logf!("[USB] 通知手机端开始采集失败（可手动在手机点启动）: {e}"),
+        }
+    }
+
     /// 保存配置，失败必须留证据。
     ///
     /// 注册表写入可能被杀毒软件/组策略拦截。用 `let _ =` 吞掉错误会让用户
@@ -395,6 +407,13 @@ impl AppState {
         self.pending_pair = None;
         self.session.clear_pairing_prompt();
         self.reset_connection_stats();
+        // 通知手机端停止采集（仅 USB 链路；UDP 模式没有这条控制通道）
+        if let Some(tunnel) = &self.usb_tunnel {
+            match tunnel.send_control(0) {
+                Ok(()) => logf!("[USB] 已通知手机端停止采集"),
+                Err(e) => logf!("[USB] 通知手机端停止失败: {e}"),
+            }
+        }
     }
 
     /// 连接状态与瞬时统计归零（启动/停止/引擎错误三条路径共用）。
@@ -512,6 +531,10 @@ impl AppState {
                                     Ok(handle) => {
                                         logf!("[USB] 隧道已启动（应用端口 {listen}）");
                                         self.usb_tunnel = Some(handle);
+                                        // 链路晚于「启动」就绪：补发一条启动指令
+                                        if self.is_running {
+                                            self.nudge_phone_start();
+                                        }
                                     }
                                     Err(e) => {
                                         logf!("[USB] 隧道启动失败: {e}");
@@ -736,6 +759,8 @@ impl AppState {
                     self.vb_cable_installed = audio::detect_vb_cable();
                     // 应用反向串流设置到全局
                     self.session.set_reverse_enabled(self.reverse_enabled);
+                    // USB 链路在跑就顺带把手机端也叫起来（用户不必再去手机点一次「启动」）
+                    self.nudge_phone_start();
                 }
                 Task::none()
             }

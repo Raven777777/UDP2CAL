@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.udp2cal.app.AppLocale
+import com.udp2cal.app.Prefs
 import com.udp2cal.app.R
 import com.udp2cal.app.WifiNetworkBinder
 import kotlinx.coroutines.CoroutineScope
@@ -39,6 +40,23 @@ import kotlinx.coroutines.withTimeoutOrNull
 class CaptureService : Service(), WifiNetworkBinder.Listener {
     companion object {
         private const val TAG = SERVICE_TAG
+
+        /** USB 控制通道：由 AoaTunnel 收到 selector=2 时下发，true 表示自动开始采集 */
+        const val EXTRA_AUTO_START = "udp2cal.auto_start"
+        /** 同上，true 表示自动停止采集 */
+        const val EXTRA_AUTO_STOP = "udp2cal.auto_stop"
+
+        fun autoStart(context: android.content.Context) {
+            val intent = Intent(context, CaptureService::class.java)
+                .putExtra(EXTRA_AUTO_START, true)
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun autoStop(context: android.content.Context) {
+            val intent = Intent(context, CaptureService::class.java)
+                .putExtra(EXTRA_AUTO_STOP, true)
+            context.startService(intent)
+        }
     }
 
     private val binder = LocalBinder()
@@ -80,6 +98,20 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
             Log.e(TAG, "startForeground failed", e)
             stopSelf()
             return START_NOT_STICKY
+        }
+        // USB 模式下由 Windows 端通过隧道下发「开始采集」，这里直接进采集态，
+        // 用户不必再在手机上点一次「启动」。目标地址在 USB 模式下会被
+        // UdpSender 覆盖成 loopback，因此沿用已保存的配置即可。
+        if (intent.getBooleanExtra(EXTRA_AUTO_START, false)) {
+            Log.i(TAG, "收到 USB 控制指令：自动开始采集")
+            startCapture(
+                Prefs.targetIp,
+                Prefs.targetPort,
+                Prefs.testToneMode,
+            )
+        } else if (intent.getBooleanExtra(EXTRA_AUTO_STOP, false)) {
+            Log.i(TAG, "收到 USB 控制指令：自动停止采集")
+            stopCapture()
         }
         if (notificationJob?.isActive != true) {
             notificationJob = serviceScope.launch {
