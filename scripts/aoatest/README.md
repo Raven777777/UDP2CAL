@@ -44,3 +44,33 @@ python scripts/aoatest/aoa_throughput.py --kbps 512 --frame-ms 10 --seconds 10
 ```powershell
 pwsh -NoProfile -File scripts/aoatest/run_test.ps1        # 期望输出 5/5 回显匹配
 ```
+## Windows 侧自测 CLI（`aoa_selftest`）
+
+与上面的 Python 探针等价，纯 Rust 路径，也是唯一能验证 libwdi ABI 布局的工具：
+
+```powershell
+cargo run --bin aoa_selftest -- --driver-check          # 只读枚举：验证 libwdi 加载与结构体布局
+cargo run --bin aoa_selftest                            # 握手：期望退出码 0（就绪）/ 3 NoDevice / 4 NoDriver
+cargo run --bin aoa_selftest -- --framed-echo 5         # 按 u16 长度前缀收发，与安卓 AoaLink 对齐
+cargo run --bin aoa_selftest -- --kbps 512 --frame-ms 10 --seconds 10
+cargo run --bin aoa_selftest -- --no-handshake --echo 5 # 手机已在配件模式，只测数据
+```
+
+退出码约定：`0` 通过 / `3` 未发现设备 / `4` 缺 WinUSB 驱动 / `6` 握手失败 / `7` 打不开配件。
+安装驱动走应用内的 `udp2cal.exe --usb-install-driver`（加 `--quiet` 则不弹结果框）。
+
+## 从零验证 USB 链路（清空驱动后重装）
+
+```powershell
+# ① 清掉旧的 WinUSB 绑定（管理员）
+pnputil /delete-driver <oem*.inf> /uninstall
+# ② 一次 UAC：绑定当前设备接口 + 预装 18D1:2D00..2D05 驱动包
+udp2cal.exe --usb-install-driver
+# ③ 握手 + 数据
+cargo run --bin aoa_selftest -- --framed-echo 5
+# ④ 应用内确认双向音频
+#    托盘 → USB →「USB 链路：已停用（点击启用）」→ 手机点「启动」
+#    日志应出现 [RTP] 收= 与 [Reverse] 30s: 包=
+```
+
+驱动安装结果落盘在 `%LOCALAPPDATA%\UDP2CAL\usb_driver.log`。

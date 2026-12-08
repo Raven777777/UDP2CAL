@@ -32,6 +32,12 @@ Android phone ↔ bidirectional audio ↔ Windows PC
 | `opus-src/`        | libopus 1.6.1 source tree (not committed; `build.bat` downloads and SHA256-verifies it — single copy shared by Android JNI and Windows) | First build needs network |
 | `vendor/`          | Local copies of `audiopus` / `audiopus_sys` (with local patches, referenced via `[patch.crates-io]` — do not overwrite with upstream) | —                                              |
 | `protocol/`        | Protocol v3 crate: control plane + RTP media plane (single source of truth; Android reuses the same implementation via JNI) | —                                              |
+| `vendor/libwdi/`   | Embedded WinUSB driver installer (LGPL, see [docs/USB_LINK.md](docs/USB_LINK.md))                              | —                                              |
+
+> **USB (AOA) transport (optional)**: connect the phone with a cable and audio flows over
+> USB Bulk — no Wi-Fi at all. Toggle from the tray / Android settings; first use needs one
+> UAC confirmation via tray → USB → "Install USB driver".
+> Architecture, port map and the 12 field-tested pitfalls: [docs/USB_LINK.md](docs/USB_LINK.md).
 
 ---
 

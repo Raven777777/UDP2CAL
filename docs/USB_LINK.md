@@ -91,15 +91,49 @@ RTP 头不带长度、Opus 负载变长，所以 Bulk 上必须自带长度前�
 - 看门狗：`accessory_present()` 只枚举不打开，发现配件消失即重新握手（拔插自愈）
 - 驱动缺失（`NoDriver`）→ 托盘「安装 USB 驱动」（libwdi 内嵌，UAC 一次）
 
-## 五、Windows 驱动
+## 五、Windows 驱动与首次安装
 
 | 项 | 说明 |
 |---|---|
 | 需要的驱动 | WinUSB，绑到手机接口与 `18D1:2D00..2D05` |
 | 为什么必须装 | AOA 只能由主机发起，而普通模式接口被 `wpdmtp`/`usbstor` 占用，libusb 打不开 |
 | 安装方式 | `usb/driver.rs` 内嵌 `vendor/libwdi/x86_64/libwdi.dll`（LGPL，运行期释放后 `LoadLibraryW`） |
-| 覆盖范围 | AOA 固件 ID 与手机品牌无关，一台机器装一次；普通模式接口需按机型 VID/PID 装一次 |
-| 提权 | 未提权时 `ShellExecuteW(runas)` 启自身 `--usb-install-driver` 子进程，结果落盘 + 弹框 |
+| 提权 | 未提权时 `ShellExecuteW(runas)` 启自身 `--usb-install-driver` 子进程；结果落盘 `%LOCALAPPDATA%\UDP2CAL\usb_driver.log` 并弹框逐条列出 |
+
+### 关键：AOA 固件 ID 的驱动是**预装**的
+
+配件设备 `18D1:2D00..2D05` 只在握手之后才出现，而握手又需要驱动——先有鸡还是先有蛋；
+更麻烦的是配件模式无驱动时 ROM 几秒就把手机踢回 MTP，等它出现再装根本来不及。
+
+因此 `driver.rs` 的安装流程是两步：
+
+1. **对当前接入的设备**（普通模式，任意已知安卓 VID）逐接口绑 WinUSB
+2. **对 `18D1:2D00..2D05` 预装驱动包**：用 libwdi 生成 INF/CAT，
+   再 `pnputil /add-driver <inf> /install` 放进驱动库 —— 设备出现时 PnP 自动匹配
+
+结果：**从零安装只需要一次 UAC**，不需要"等设备切过去再装第二次"。
+
+### 从零首次安装（实机验证过的步骤）
+
+```text
+① pnputil /delete-driver <oem*.inf> /uninstall     # 清掉旧的 WinUSB 绑定（管理员）
+   验证：手机回到 wpdmtp / usbstor；aoa_selftest 退出码 4（NoDriver）
+② 托盘 → USB → 「安装 USB 驱动」→ 确认 UAC
+   验证：pnputil /enum-drivers 出现 udp2cal_aoa_2d00..2d05（Provider=libwdi）
+③ 托盘 → USB → 「USB 链路：已停用（点击启用）」
+   验证：日志 "USB: 已连接 2d00" → "隧道已建立：身份 127.0.0.1:47557"
+        设备栈里 18D1:2D00 自动匹配到预装包，problem=0
+④ 手机 App 点「启动」
+   验证：[RTP] 收= 与 [Reverse] 30s: 包= 持续增长，丢包 0
+```
+
+一轮实测数据（清空驱动后重装）：
+
+```
+[RTP] 收=5794 字节=3708160 迟到=0 重复=0 溢出=0 重同步=0 PLC=0 FEC=0 水位=20ms
+[Reverse] 30s: 包=3029 字节=1974908 编码错误=0 丢样=0 发送错误=0 发送中断=0
+[Latency] 总延迟≈98ms（水位 105ms = 抖动 20 + 解码 85）比率 +0.018%
+```
 
 ## 六、踩过的坑（改动前必读）
 
@@ -114,6 +148,9 @@ RTP 头不带长度、Opus 负载变长，所以 Bulk 上必须自带长度前�
 | 7 | `OPEN → write EBADF` 每秒循环 | fd 号复用 + 释放逻辑没有会话归属 | 线程绑定自己的 PFD；`pfd !== mine` 时拒绝释放；open 前 join 旧线程 |
 | 8 | 托盘开关关不掉 | `CheckMenuItem` 勾选位兼职显示与状态，muda 还会自动翻转 | 状态写进菜单项文字，只有应用侧可写 |
 | 9 | 拔插后"配件恢复但连不上" | 隧道重建换身份端口，`session.peer.addr` 失效 | 身份端口固定 47557 |
+| 10 | 报 "Entity not found" 而不是"缺驱动" | 无 WinUSB 时 `dev.open()` 仍成功，只有控制传输返回 `NOT_FOUND` | `NotFound/NotSupported/Access/Pipe` 统一归为 `NoDriver` |
+| 11 | 配件无驱动时被判定成"没插手机" | 无驱动设备 libusb 连描述符都读不到 | 存在性改用 PnP 层 `CM_Get_Device_ID_ListW`（并自行校验 `VID_18D1&PID_2D0` 前缀，该 API 的 filter 语义不可靠） |
+| 12 | 装驱动赶不上 ROM 踢回 MTP | 配件模式无驱动存活时间很短 | 驱动包**预装**进驱动库，PnP 自动匹配（见第五节） |
 
 ## 七、带宽与延迟实测
 

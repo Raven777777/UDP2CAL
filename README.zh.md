@@ -31,6 +31,11 @@ Android 手机 ↔ 双向音频 ↔ Windows PC
 | `opus-src/`        | libopus 1.6.1 源码树（不入库；`build.bat` 自动下载并校验 SHA256，Android JNI 与 Windows 共用的唯一副本） | 首次构建需联网 |
 | `vendor/`          | `audiopus` / `audiopus_sys` 本地副本（含本地扩展，经 `[patch.crates-io]` 引用，勿用上游覆盖）                | —                           |
 | `protocol/`        | 协议 v3 crate：控制面 + RTP 媒体面（协议唯一真源；Android 端经 JNI 复用同一份实现）                          | —                           |
+| `vendor/libwdi/`   | 内嵌的 WinUSB 驱动安装库（LGPL，见 [docs/USB_LINK.md](docs/USB_LINK.md)）                                  | —                           |
+
+> **USB（AOA）链路（可选）**：用数据线直连，音频走 USB Bulk，完全不需要 Wi-Fi。
+> 托盘 / 设置页各有开关；首次使用需在托盘「USB → 安装 USB 驱动」点一次 UAC。
+> 架构、端口约定与实测坑见 [docs/USB_LINK.md](docs/USB_LINK.md)。
 
 ---
 
