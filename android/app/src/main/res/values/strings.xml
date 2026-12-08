@@ -157,4 +157,7 @@
     <string name="jitter_overflow">Overflow %1$d</string>
     <string name="jitter_plc">PLC %1$d (hold %2$d, peak %3$d)</string>
     <string name="jitter_resync">Resync %1$d</string>
+    <string name="usb_link_title">USB link (AOA)</string>
+    <string name="usb_link_on">On: audio goes over the USB cable (no Wi-Fi)</string>
+    <string name="usb_link_off">Off: audio uses the local network (UDP)</string>
 </resources>

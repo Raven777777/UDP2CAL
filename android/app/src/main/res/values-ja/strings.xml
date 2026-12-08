@@ -156,4 +156,7 @@
     <string name="jitter_overflow">オーバーフロー %1$d</string>
     <string name="jitter_plc">PLC %1$d（hold %2$d、ピーク %3$d）</string>
     <string name="jitter_resync">再同期 %1$d</string>
+    <string name="usb_link_title">USB リンク（AOA）</string>
+    <string name="usb_link_on">有効：音声は USB ケーブル経由（Wi-Fi 不要）</string>
+    <string name="usb_link_off">無効：音声は LAN の UDP 経由</string>
 </resources>
