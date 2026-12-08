@@ -185,7 +185,7 @@ pub(crate) fn run() -> Result<(), iced::Error> {
             // 避免再读一次注册表（两次读取之间配置理论上可能被外部改写）。
             let cfg = startup_cfg.clone();
             let now = Instant::now();
-            let state = AppState {
+            let mut state = AppState {
                 footer_broadcast: i18n::tf(
                     "footer.broadcast_addr",
                     &[("port", &protocol::DISCOVER_PORT)],
@@ -212,6 +212,14 @@ pub(crate) fn run() -> Result<(), iced::Error> {
                 last_stats_log: now,
                 pending_pair: None,
             };
+            // 无人值守启动：UDP2CAL_AUTOSTART=1 时直接进入运行态（自动化测试 /
+            // 托盘常驻场景），等价于用户点一次"开始"。核心态与 UI 消息路径一致。
+            if std::env::var_os("UDP2CAL_AUTOSTART").is_some_and(|v| v != "0") {
+                ui_session.set_running(true);
+                ui_session.reset_to_ready();
+                state.is_running = true;
+                logf!("[App] UDP2CAL_AUTOSTART 生效：已自动进入运行态");
+            }
             (state, Task::none())
         },
         AppState::update,

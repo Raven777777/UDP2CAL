@@ -175,7 +175,7 @@ internal class ForwardLink(
             host.fail(R.string.error_mic_unsupported)
             return
         }
-        val bufferSize = minBufSize.coerceAtLeast(FRAME * 2 * 4)
+        val bufferSize = minBufSize.coerceAtLeast(FRAME * 2 * 2)
 
         // 音源候选（按优先级）：首选音源初始化失败时回退 MIC 直出。
         // 3003=UNPROCESSED / 3004=VOICE_RECOGNITION 都不做系统降噪处理，
