@@ -13,6 +13,7 @@ use crate::protocol;
 use crate::session;
 use crate::tray;
 use crate::ui;
+use crate::usb;
 use iced::{Subscription, Task, Theme};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -32,6 +33,10 @@ pub(crate) enum Message {
     SetWaterTarget(u32),
     /// 托盘切换界面语言（空串 = 跟随系统）
     SetLanguage(String),
+    /// 托盘切换 USB（AOA）链路开关
+    SetUsbLink(bool),
+    /// USB 链路的异步状态回报（握手在阻塞线程里跑）
+    UsbState(usb::aoa::LinkState),
     StatusUpdate(StatusInfo),
     Disconnected,
     /// 引擎级失败（监听失败 / 音频初始化失败）：必须回到停止态并把原因显示出来
@@ -94,6 +99,10 @@ pub(crate) struct AppState {
     pub(crate) reverse_enabled: bool,
     /// 待用户确认的配对请求（有值时显示模态框）
     pub(crate) pending_pair: Option<PairingRequest>,
+    /// USB（AOA）链路开关（随配置持久化）
+    pub(crate) usb_link: bool,
+    /// 最近一次 USB 链路状态（托盘副项展示 + 日志）
+    pub(crate) usb_state: usb::aoa::LinkState,
 }
 
 pub(crate) fn run() -> Result<(), iced::Error> {
@@ -163,6 +172,7 @@ pub(crate) fn run() -> Result<(), iced::Error> {
         h,
         startup_cfg.resolved_water_target_ms(),
         &startup_cfg.language,
+        startup_cfg.usb_link != 0,
     );
     let tray_ok = tray_icon.is_some();
     if !tray_ok {
@@ -185,6 +195,8 @@ pub(crate) fn run() -> Result<(), iced::Error> {
             // 避免再读一次注册表（两次读取之间配置理论上可能被外部改写）。
             let cfg = startup_cfg.clone();
             let now = Instant::now();
+            // 先取出开关值：cfg 会被 move 进 AppState
+            let usb_link_enabled = cfg.usb_link != 0;
             let mut state = AppState {
                 footer_broadcast: i18n::tf(
                     "footer.broadcast_addr",
@@ -211,6 +223,8 @@ pub(crate) fn run() -> Result<(), iced::Error> {
                 last_toggle_instant: now,
                 last_stats_log: now,
                 pending_pair: None,
+                usb_link: usb_link_enabled,
+                usb_state: usb::aoa::LinkState::Disabled,
             };
             // 无人值守启动：UDP2CAL_AUTOSTART=1 时直接进入运行态（自动化测试 /
             // 托盘常驻场景），等价于用户点一次"开始"。核心态与 UI 消息路径一致。
@@ -220,7 +234,16 @@ pub(crate) fn run() -> Result<(), iced::Error> {
                 state.is_running = true;
                 logf!("[App] UDP2CAL_AUTOSTART 生效：已自动进入运行态");
             }
-            (state, Task::none())
+            // 配置里启用过 USB 链路：启动即在后台枚举/握手，不阻塞窗口首帧
+            let boot_task = if state.usb_link {
+                logf!("[USB] 配置已启用 USB 链路：启动时自动枚举/握手");
+                state.usb_state = usb::aoa::LinkState::Probing;
+                tray::set_usb_status(&i18n::t("usb.probing"));
+                usb_probe_task()
+            } else {
+                Task::none()
+            };
+            (state, boot_task)
         },
         AppState::update,
         AppState::view,
@@ -246,6 +269,38 @@ pub(crate) fn run() -> Result<(), iced::Error> {
 
     drop(tray_icon);
     result
+}
+
+/// USB 链路的异步探测：握手会 sleep 等重枚举，必须离开 UI 线程。
+fn usb_probe_task() -> Task<Message> {
+    Task::perform(tokio::task::spawn_blocking(usb::aoa::bring_up), |result| {
+        Message::UsbState(
+            result.unwrap_or_else(|e| usb::aoa::LinkState::Failed(format!("USB 线程异常: {e}"))),
+        )
+    })
+}
+
+/// 链路状态 → 展示文案（托盘副项 / 窗口提示共用同一份翻译）。
+fn usb_status_text(state: &usb::aoa::LinkState) -> String {
+    use usb::aoa::LinkState as S;
+    match state {
+        S::Disabled => i18n::t("usb.idle"),
+        S::Probing => i18n::t("usb.probing"),
+        S::Linked { pid, ep_in, ep_out } => {
+            let (pid, ep_in, ep_out) = (
+                format!("{pid:04x}"),
+                format!("{ep_in:02x}"),
+                format!("{ep_out:02x}"),
+            );
+            i18n::tf(
+                "usb.linked",
+                &[("pid", &pid), ("ep_in", &ep_in), ("ep_out", &ep_out)],
+            )
+        }
+        S::NoDevice => i18n::t("usb.no_device"),
+        S::NoDriver => i18n::t("usb.no_driver"),
+        S::Failed(err) => i18n::tf("usb.failed", &[("err", err)]),
+    }
 }
 
 impl AppState {
@@ -364,7 +419,44 @@ impl AppState {
                 tray::refresh_menu(
                     self.config.resolved_water_target_ms(),
                     &self.config.language,
+                    self.usb_link,
                 );
+                Task::none()
+            }
+            Message::SetUsbLink(enabled) => {
+                self.usb_link = enabled;
+                self.config.usb_link = if enabled { 1 } else { 0 };
+                if !self.persist_config() {
+                    // 落盘失败不影响本次生效，错误提示已在 persist_config 里写好
+                    logf!("[USB] 链路开关状态未能写入注册表");
+                }
+                // 勾选态由托盘持有，语言/勾选刷新要一起传
+                tray::refresh_menu(
+                    self.config.resolved_water_target_ms(),
+                    &self.config.language,
+                    self.usb_link,
+                );
+                if !enabled {
+                    self.usb_state = usb::aoa::LinkState::Disabled;
+                    tray::set_usb_status(&i18n::t("usb.idle"));
+                    logf!("[USB] 链路已关闭");
+                    return Task::none();
+                }
+                self.usb_state = usb::aoa::LinkState::Probing;
+                tray::set_usb_status(&i18n::t("usb.probing"));
+                logf!("[USB] 开始枚举/握手（后台线程）");
+                usb_probe_task()
+            }
+            Message::UsbState(state) => {
+                let text = usb_status_text(&state);
+                logf!("[USB] {text}");
+                tray::set_usb_status(&text);
+                if matches!(state, usb::aoa::LinkState::Failed(_)) {
+                    // 失败要让用户在窗口里也看到，而不是只在托盘副项里
+                    self.notice = text.clone();
+                    self.notice_level = NoticeLevel::Error;
+                }
+                self.usb_state = state;
                 Task::none()
             }
             Message::ToggleRunning => {

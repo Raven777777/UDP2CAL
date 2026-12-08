@@ -18,6 +18,7 @@ mod protocol;
 mod session;
 mod tray;
 mod ui;
+mod usb;
 
 fn main() -> Result<(), iced::Error> {
     app::run()
