@@ -6,11 +6,16 @@
 
 ## 一、项目结构
 
+> 传输方式有两套：默认的 Wi-Fi/UDP（本文主体），以及可选的 **USB（AOA）链路**——
+> 它把 USB 伪装成一条 loopback UDP 链路，音频与协议代码零改动；
+> 端口约定、状态机、驱动安装与 12 个实测坑见 [USB_LINK.md](USB_LINK.md)。
+
 ```
 udp2cal/
 ├─ android/        # Android 发送端（Kotlin + JNI Opus，Android 10+）
 │  └─ app/src/main/
 │     ├─ java/com/udp2cal/app/
+│     │  ├─ usb/                     # AOA 配件端：AoaLink（轮询/权限/会话归属化读写线程）、AoaTunnel（loopback↔USB）、AoaDebugLog
 │     │  ├─ MainActivity.kt          # Compose UI + 运行时权限申请
 │     │  ├─ DiscoveryManager.kt      # 局域网广播发现
 │     │  ├─ UdpSender.kt             # 主 socket：CONNECT + 正向 RTP；独立 ACK 线程；反向 socket 只收 RTP
@@ -51,6 +56,11 @@ udp2cal/
 │  │  ├─ power.rs      # 电源守卫（SetThreadExecutionState/EcoQoS）+ MMCSS 线程注册
 │  │  ├─ hires.rs      # 高精度可等待定时器（反向发送节拍）
 │  │  ├─ logger.rs     # 日志文件 + 轮转 + panic hook
+│  │  ├─ usb/          # AOA（USB）链路，可选传输方式，见 USB_LINK.md
+│  │  │  ├─ aoa.rs     # 枚举 / 51-52-53 握手 / 重枚举等待 / Bulk 收发 / PnP 存在性探测
+│  │  │  ├─ driver.rs  # libwdi 内嵌：绑 WinUSB + 预装 18D1:2D0x 驱动包（UAC 子进程）
+│  │  │  ├─ frame.rs   # Bulk 流上的 u16 长度前缀分帧
+│  │  │  └─ tunnel.rs  # 虚拟 UDP 隧道：UDP 数据报 ⇄ USB 帧（47555 / 47556 / 47557）
 │  │  └─ protocol.rs   # 协议重新导出
 │  ├─ Cargo.toml
 │  ├─ lang/         # 内嵌语言文件（en-US / zh-CN / ja-JP .lang），build.rs 自动扫描
