@@ -243,10 +243,97 @@ impl Libwdi {
                 std::thread::sleep(wait_between);
             }
         }
+        // 最后一件事：把 18D1:2D00..2D05 的驱动包预装进驱动库，
+        // 这样手机被切到配件模式时 PnP 会自动绑定，不需要"再点一次安装"
+        let work_dir = std::env::temp_dir().join("UDP2CAL_libwdi");
+        let _ = std::fs::create_dir_all(&work_dir);
+        summary.outcomes.extend(self.prestage_aoa(&work_dir));
         summary
     }
 
     /// 返回 (枚举到的安卓设备数, 实际尝试安装的结果)
+    /// 预装 AOA 固件 ID（`18D1:2D00..2D05`）的 WinUSB 驱动包。
+    ///
+    /// 这些设备**只在握手之后**才出现，而握手又需要驱动——先有鸡还是先有蛋。
+    /// 更糟的是：配件模式无驱动时 ROM 几秒就把手机踢回 MTP，等它出现再装根本来不及。
+    ///
+    /// 解法：现在就用 libwdi 生成对应硬件 ID 的 INF/CAT，再用 pnputil 放进驱动库；
+    /// 等设备真正出现时 PnP 会自动匹配，从零安装因此只需要一次 UAC。
+    pub fn prestage_aoa(&self, work_dir: &std::path::Path) -> Vec<InstallOutcome> {
+        let mut outcomes = Vec::new();
+        let dir = work_dir.to_string_lossy().to_string();
+        let Ok(dir_c) = CString::new(dir.clone()) else {
+            return outcomes;
+        };
+        for pid in crate::usb::aoa::AOA_PIDS {
+            let hwid = format!("USB\\VID_{:04X}&PID_{:04X}", crate::usb::aoa::AOA_VID, pid);
+            let Ok(hwid_c) = CString::new(hwid.clone()) else {
+                continue;
+            };
+            let desc_c = CString::new("UDP2CAL AOA accessory").unwrap();
+            let inf_name = match CString::new(format!("udp2cal_aoa_{pid:04x}.inf")) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let mut info = WdiDeviceInfo {
+                next: std::ptr::null_mut(),
+                vid: crate::usb::aoa::AOA_VID,
+                pid,
+                is_composite: 0,
+                mi: 0,
+                desc: desc_c.as_ptr() as *mut c_char,
+                driver: std::ptr::null_mut(),
+                device_id: hwid_c.as_ptr() as *mut c_char,
+                hardware_id: hwid_c.as_ptr() as *mut c_char,
+                compatible_id: std::ptr::null_mut(),
+                upper_filter: std::ptr::null_mut(),
+                driver_version: 0,
+            };
+            let prep = WdiOptionsPrepareDriver {
+                driver_type: WDI_WINUSB,
+                vendor_name: std::ptr::null_mut(),
+                device_guid: std::ptr::null_mut(),
+                disable_cat: 0,
+                disable_signing: 0,
+                cert_subject: std::ptr::null_mut(),
+                use_wcid_driver: 0,
+                external_inf: 0,
+            };
+            // SAFETY: 所有指针都指向本作用域内存活的 CString/结构体
+            let rc = unsafe {
+                (self.prepare_driver)(&mut info as *mut _, dir_c.as_ptr(), inf_name.as_ptr(), &prep)
+            };
+            if rc < 0 {
+                outcomes.push(InstallOutcome {
+                    target: hwid,
+                    ok: false,
+                    detail: format!("生成 INF 失败: {}", self.error_text(rc)),
+                });
+                continue;
+            }
+            let inf_path = std::path::Path::new(&dir).join(inf_name.to_string_lossy().as_ref());
+            let output = std::process::Command::new("pnputil")
+                .arg("/add-driver")
+                .arg(&inf_path)
+                .arg("/install")
+                .output();
+            let ok = output.as_ref().map(|o| o.status.success()).unwrap_or(false);
+            let detail = match &output {
+                Ok(o) => {
+                    let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    text.lines().last().unwrap_or("").to_string()
+                }
+                Err(e) => format!("pnputil 调用失败: {e}"),
+            };
+            outcomes.push(InstallOutcome {
+                target: hwid,
+                ok,
+                detail: if ok { format!("已预装（{detail}）") } else { detail },
+            });
+        }
+        outcomes
+    }
+
     fn install_once(&self) -> Option<(usize, Vec<InstallOutcome>)> {
         let mut head: *mut WdiDeviceInfo = std::ptr::null_mut();
         let opts = WdiOptionsCreateList {
@@ -456,7 +543,14 @@ pub fn run_elevated_install_cli() {
         use std::io::Write;
         let _ = writeln!(file, "--- {} ---\n{summary}", "install run");
     }
-    show_message("UDP2CAL — USB 驱动安装", &summary, summary.starts_with("0/") || summary.contains("失败"));
+    // --quiet：脚本化/自动化测试时不要弹框（结果已经落盘 + 进日志）
+    if !std::env::args().any(|a| a == "--quiet") {
+        show_message(
+            "UDP2CAL — USB 驱动安装",
+            &summary,
+            summary.starts_with("0/") || summary.contains("失败"),
+        );
+    }
 }
 
 fn show_message(title: &str, text: &str, error: bool) {

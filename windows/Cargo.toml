@@ -44,6 +44,9 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
+    # AOA 配件存在性探测：没有 WinUSB 绑定的设备 libusb 读不到描述符，
+    # 只能用 PnP 层的 present 列表判断（见 usb/aoa.rs accessory_present）
+    "Win32_Devices_DeviceAndDriverInstallation",
 ] }
 winreg = "0.56"
 audiopus = "0.3.0-rc.0"
