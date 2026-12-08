@@ -18,6 +18,8 @@ const MAGIC: &[u8; 5] = b"UDP2C";
 
 struct Args {
     driver_check: bool,
+    /// 帧化回显轮数：与安卓端 AoaLink 的「u16 长度前缀」协议一致
+    framed_echo: u32,
     echo: u32,
     kbps: f64,
     frame_ms: f64,
@@ -28,6 +30,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         driver_check: false,
+        framed_echo: 0,
         echo: 0,
         kbps: 0.0,
         frame_ms: 10.0,
@@ -66,6 +69,10 @@ fn parse_args() -> Result<Args, String> {
             "--driver-check" => {
                 args.driver_check = true;
                 i += 1;
+            }
+            "--framed-echo" => {
+                args.framed_echo = need(i)? as u32;
+                i += 2;
             }
             other => return Err(format!("未知参数 {other}")),
         }
@@ -154,6 +161,58 @@ fn run_echo(link: &aoa::AoaLink, rounds: u32) -> Result<(), String> {
     } else {
         Err("回显校验未全通过".into())
     }
+}
+
+fn frame_body(seq: u32, payload_len: usize) -> Vec<u8> {
+    let mut body = Vec::with_capacity(payload_len.max(13));
+    body.extend_from_slice(MAGIC);
+    body.extend_from_slice(&seq.to_le_bytes());
+    body.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    while body.len() < payload_len {
+        body.push((body.len() & 0xFF) as u8);
+    }
+    body
+}
+
+/// 与安卓端 `AoaLink` 对齐的帧化回显：发送 `u16 LE 长度 + 负载`，校验原样回显。
+fn run_framed_echo(link: &aoa::AoaLink, rounds: u32) -> Result<(), String> {
+    wait_echo(link, Duration::from_secs(40))?;
+    let mut buf = [0u8; 8192];
+    let mut reader = FrameReader::new();
+    while let Ok(n) = link.read(&mut buf, Duration::from_millis(100)) {
+        if n == 0 {
+            break;
+        }
+        reader.push(&buf[..n]);
+    }
+    while reader.next().is_some() {}
+
+    let mut ok = 0u32;
+    for seq in 2001..2001 + rounds {
+        let mut wire = Vec::new();
+        frame::encode_into(&frame_body(seq, 32), &mut wire);
+        link.write(&wire, Duration::from_millis(2000))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = false;
+        while Instant::now() < deadline && !got {
+            match link.read(&mut buf, Duration::from_millis(300)) {
+                Ok(0) => break,
+                Ok(n) => reader.push(&buf[..n]),
+                Err(_) => continue,
+            }
+            while let Some(frame) = reader.next() {
+                let body = frame?;
+                if seq_of(&body) == Some(seq) {
+                    got = true;
+                    ok += 1;
+                    break;
+                }
+            }
+        }
+        println!("    framed seq={seq} {}", if got { "回显一致" } else { "未收到匹配回显" });
+    }
+    println!("[=] 帧化回显匹配 {ok}/{rounds}");
+    if ok == rounds { Ok(()) } else { Err("帧化回显未全通过".into()) }
 }
 
 fn run_throughput(link: &aoa::AoaLink, args: &Args) -> Result<(), String> {
@@ -353,7 +412,9 @@ fn main() {
     };
     println!("[*] {}", link.describe());
 
-    let result = if args.kbps > 0.0 {
+    let result = if args.framed_echo > 0 {
+        run_framed_echo(&link, args.framed_echo)
+    } else if args.kbps > 0.0 {
         run_throughput(&link, &args)
     } else if args.echo > 0 {
         wait_echo(&link, Duration::from_secs(40)).and_then(|_| run_echo(&link, args.echo))

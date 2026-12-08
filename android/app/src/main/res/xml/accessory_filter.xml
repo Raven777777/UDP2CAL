@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AOA 配件过滤：manufacturer/model 必须与 Windows 端
+  windows/src/usb/aoa.rs 的 STRINGS[0] / STRINGS[1] 逐字符一致，
+  否则手机不会把 USB_ACCESSORY_ATTACHED 意图派发给本应用。
+-->
+<resources>
+    <usb-accessory manufacturer="UDP2CAL" model="UDP2CAL-AOA-Test" />
+</resources>
