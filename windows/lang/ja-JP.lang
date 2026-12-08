@@ -89,3 +89,4 @@ usb.driver_running = USB: ドライバをインストール中…
 usb.driver_uac = USB ドライバのインストールを要求しました。UAC で「はい」を選択し、完了後に USB リンクを再度有効にしてください
 usb.driver_none = USB: ドライバ導入が必要な端末はありません
 usb.driver_done = USB: ドライバ導入完了 {ok}/{total}
+usb.driver_all_bound = USB: {seen} 個のインターフェースは既に WinUSB にバインド済みです
