@@ -70,8 +70,8 @@ thread_local! {
     /// 托盘对象同样只能在创建它的线程上操作；语言切换时用它重建菜单。
     static TRAY_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
         const { std::cell::RefCell::new(None) };
-    /// USB 链路勾选项与状态文案项：同在创建托盘的线程上更新。
-    static USB_LINK_ITEM: std::cell::RefCell<Option<tray_icon::menu::CheckMenuItem>> =
+    /// USB 链路开关项（普通菜单项，状态写在文字里）与状态文案项。
+    static USB_LINK_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
     static USB_STATUS_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
@@ -211,13 +211,13 @@ fn build_menu(water_target_ms: u32, language: &str, usb_link: bool) -> tray_icon
     // ── USB（AOA）链路 ────────────────────────────────────────────────
     // 托盘是唯一入口：主窗口尺寸是刻意设计的 322×322 正方形，不加控件。
     let usb_menu = tray_icon::menu::Submenu::with_id("usb-menu", i18n::t("menu.usb"), true);
-    let usb_link_item = tray_icon::menu::CheckMenuItem::with_id(
-        "usb-link",
-        i18n::t("menu.usb_link"),
-        true,
-        usb_link,
-        None,
-    );
+    // 不用 CheckMenuItem：勾选位既当显示又当状态，muda 点击时会自动翻转，
+    // 极易与实际状态错相（实测"点两次才生效"）。改用普通菜单项，状态只写在文字里。
+    let usb_link_item = tray_icon::menu::MenuItemBuilder::new()
+        .id("usb-link".into())
+        .text(usb_link_label(usb_link))
+        .enabled(true)
+        .build();
     let _ = usb_menu.append(&usb_link_item);
     let usb_driver_item = tray_icon::menu::MenuItemBuilder::new()
         .id("usb-driver".into())
@@ -261,16 +261,21 @@ pub(crate) fn refresh_menu(water_target_ms: u32, language: &str, usb_link: bool)
 ///
 /// `refresh_menu` 重建菜单时若 thread_local 不可用会静默跳过，菜单就停在旧状态
 /// （表现为"开关不生效、永远显示勾选"）。这里直接改已有的 CheckMenuItem。
-pub(crate) fn set_usb_link_checked(checked: bool) {
+/// 开关项文字：状态直接写在文案里，避免勾选位与实际状态错相。
+fn usb_link_label(enabled: bool) -> String {
+    i18n::t(if enabled { "menu.usb_link_on" } else { "menu.usb_link_off" })
+}
+
+pub(crate) fn set_usb_link_state(enabled: bool) {
     USB_LINK_ITEM.with(|slot| match slot.try_borrow() {
         Ok(slot) => match slot.as_ref() {
             Some(item) => {
-                item.set_checked(checked);
-                logf!("[Tray] 勾选态已同步: usb-link = {checked}");
+                item.set_text(usb_link_label(enabled));
+                logf!("[Tray] USB 开关项已同步: enabled = {enabled}");
             }
-            None => logf!("[Tray] 勾选态同步跳过：菜单尚未创建"),
+            None => logf!("[Tray] USB 开关项同步跳过：菜单尚未创建"),
         },
-        Err(_) => logf!("[Tray] 勾选态同步跳过：状态被占用"),
+        Err(_) => logf!("[Tray] USB 开关项同步跳过：状态被占用"),
     });
 }
 

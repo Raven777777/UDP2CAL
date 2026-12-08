@@ -90,3 +90,5 @@ usb.driver_uac = 已请求安装 USB 驱动：请在 UAC 弹窗点「是」，�
 usb.driver_none = USB: 没有需要安装驱动的设备
 usb.driver_done = USB: 驱动安装完成 {ok}/{total}
 usb.driver_all_bound = USB: 已枚举到 {seen} 个接口，全部已绑定 WinUSB，无需安装
+menu.usb_link_on = USB 链路：已启用
+menu.usb_link_off = USB 链路：已停用（点击启用）
