@@ -58,6 +58,8 @@ enum TrayCommand {
     SetLanguage(String),
     /// 托盘切换 USB（AOA）链路开关
     SetUsbLink(bool),
+    /// 托盘请求安装 WinUSB 驱动（libwdi）
+    InstallUsbDriver,
 }
 
 // 勾选态需要菜单项句柄；muda 的 CheckMenuItem 内部是 Rc（非 Send/Sync），
@@ -114,6 +116,8 @@ pub(crate) fn install_tray(
                     }
                 });
                 let _ = sender.try_send(TrayCommand::SetWaterTarget(ms));
+            } else if event.id.0 == "usb-driver" {
+                let _ = sender.try_send(TrayCommand::InstallUsbDriver);
             } else if event.id.0 == "usb-link" {
                 // CheckMenuItem 的勾选态由本程序维护：取反后立刻写回，
                 // 避免菜单显示与实际状态不一致
@@ -221,6 +225,12 @@ fn build_menu(water_target_ms: u32, language: &str, usb_link: bool) -> tray_icon
         None,
     );
     let _ = usb_menu.append(&usb_link_item);
+    let usb_driver_item = tray_icon::menu::MenuItemBuilder::new()
+        .id("usb-driver".into())
+        .text(i18n::t("menu.usb_driver"))
+        .enabled(true)
+        .build();
+    let _ = usb_menu.append(&usb_driver_item);
     let usb_status_item = tray_icon::menu::MenuItemBuilder::new()
         .id("usb-status".into())
         .text(i18n::t("usb.idle"))
@@ -480,6 +490,7 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
                     TrayCommand::SetWaterTarget(ms) => Message::SetWaterTarget(ms),
                     TrayCommand::SetLanguage(code) => Message::SetLanguage(code),
                     TrayCommand::SetUsbLink(enabled) => Message::SetUsbLink(enabled),
+                    TrayCommand::InstallUsbDriver => Message::InstallUsbDriver,
                 };
                 // 托盘事件是可重复的用户点击：UI 卡住时丢一次点击比阻塞托盘
                 // 线程好；仅接收端已退出才退出转发循环。

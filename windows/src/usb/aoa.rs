@@ -245,6 +245,12 @@ fn handshake(handle: &DeviceHandle<Context>) -> Result<u16, OpenError> {
     Ok(proto)
 }
 
+/// 是否是已知安卓厂商 VID（普通模式）或 AOA 配件 VID。
+/// 驱动安装（libwdi）用它决定"这台设备该不该绑 WinUSB"。
+pub fn is_android_vid(vid: u16) -> bool {
+    ANDROID_VIDS.contains(&vid)
+}
+
 fn already_linked(link: &AoaLink) -> LinkState {
     LinkState::Linked {
         pid: link.pid,

@@ -37,6 +37,10 @@ pub(crate) enum Message {
     SetUsbLink(bool),
     /// USB 链路的异步状态回报（握手在阻塞线程里跑）
     UsbState(usb::aoa::LinkState),
+    /// 托盘请求安装 WinUSB 驱动
+    InstallUsbDriver,
+    /// 驱动安装结果（Ok = 每台设备的尝试结果）
+    UsbDriverReport(Result<Vec<usb::driver::InstallOutcome>, String>),
     StatusUpdate(StatusInfo),
     Disconnected,
     /// 引擎级失败（监听失败 / 音频初始化失败）：必须回到停止态并把原因显示出来
@@ -457,6 +461,81 @@ impl AppState {
                     self.notice_level = NoticeLevel::Error;
                 }
                 self.usb_state = state;
+                Task::none()
+            }
+            Message::InstallUsbDriver => {
+                if usb::driver::is_elevated() {
+                    logf!("[USB/Driver] 已在提升权限的进程里，直接安装");
+                    tray::set_usb_status(&i18n::t("usb.driver_running"));
+                    Task::perform(
+                        tokio::task::spawn_blocking(|| {
+                            usb::driver::Libwdi::load().map(|lib| {
+                                lib.install_winusb_for_android(3, Duration::from_secs(4))
+                            })
+                        }),
+                        |result| {
+                            Message::UsbDriverReport(match result {
+                                Ok(Ok(list)) => Ok(list),
+                                Ok(Err(e)) => Err(e),
+                                Err(e) => Err(format!("驱动安装线程异常: {e}")),
+                            })
+                        },
+                    )
+                } else {
+                    // 安装驱动必须提权：把自己以 runas 重启成子进程执行
+                    match usb::driver::relaunch_elevated() {
+                        Ok(()) => {
+                            logf!("[USB/Driver] 已请求提权安装（UAC）");
+                            let text = i18n::t("usb.driver_uac");
+                            tray::set_usb_status(&text);
+                            self.notice = text;
+                            self.notice_level = NoticeLevel::Info;
+                        }
+                        Err(e) => {
+                            logf!("[USB/Driver] 提权失败: {e}");
+                            self.notice = i18n::tf("usb.failed", &[("err", &e)]);
+                            self.notice_level = NoticeLevel::Error;
+                        }
+                    }
+                    Task::none()
+                }
+            }
+            Message::UsbDriverReport(report) => {
+                match report {
+                    Ok(list) if !list.is_empty() => {
+                        let ok = list.iter().filter(|o| o.ok).count();
+                        for item in &list {
+                            logf!(
+                                "[USB/Driver] {} -> {} ({})",
+                                item.target,
+                                item.ok,
+                                item.detail
+                            );
+                        }
+                        let (ok_s, total_s) =
+                            (ok.to_string(), list.len().to_string());
+                        let text = i18n::tf("usb.driver_done", &[("ok", &ok_s), ("total", &total_s)]);
+                        tray::set_usb_status(&text);
+                        self.notice = text;
+                        self.notice_level = if ok == list.len() {
+                            NoticeLevel::Info
+                        } else {
+                            NoticeLevel::Error
+                        };
+                    }
+                    Ok(_) => {
+                        logf!("[USB/Driver] 没有需要安装驱动的设备");
+                        let text = i18n::t("usb.driver_none");
+                        tray::set_usb_status(&text);
+                        self.notice = text;
+                        self.notice_level = NoticeLevel::Error;
+                    }
+                    Err(e) => {
+                        logf!("[USB/Driver] 安装失败: {e}");
+                        self.notice = i18n::tf("usb.failed", &[("err", &e)]);
+                        self.notice_level = NoticeLevel::Error;
+                    }
+                }
                 Task::none()
             }
             Message::ToggleRunning => {
