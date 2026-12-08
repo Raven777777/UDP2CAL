@@ -103,6 +103,15 @@ object Prefs {
             )
             .apply()
 
+    // ═══ 传输方式 ═══
+    /**
+     * USB（AOA）链路开关。true 时由 [com.udp2cal.app.usb.AoaLink] 接管数据面，
+     * 不再走 UDP；与 Windows 端「USB 链路」勾选项对应。
+     */
+    var usbLink: Boolean
+        get() = prefs.getBoolean("usb_link", true)
+        set(v) = prefs.edit().putBoolean("usb_link", v).apply()
+
     // ═══ P2P 独占通信配置 ═══
     var deviceId: String
         get() = prefs.getString("device_id", "") ?: ""
