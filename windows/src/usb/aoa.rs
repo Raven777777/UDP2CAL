@@ -1,6 +1,6 @@
 //! AOA（Android Open Accessory）主机端：枚举、握手、配件设备 Bulk 收发。
 //!
-//! 与 `scripts/aoatest/aoa_probe.py` 的语义一致：
+//! 与 `tools/aoatest/aoa_probe.py` 的语义一致：
 //! 普通模式下发 `GET_PROTOCOL(51)` → `SEND_STRING(52)`×6 → `START(53)`，
 //! 之后手机重枚举成 `18d1:2d0x`，主机重新打开并 **真实 claim** 接口。
 //!

@@ -64,6 +64,7 @@ USB Bulk 字节流
 
 - `selector 0`：投递给手机的**正向发送套接字**（源地址由隧道记住；ACK/控制回包走这里）
 - `selector 1`：投递给手机的**反向套接字**（47556）
+- `selector 2`：**控制帧**，由手机端隧道拦截、不转给 UDP；`[2, cmd]`，`cmd=1` 开始采集、`0` 停止
 - 手机 → Windows 方向 selector 恒为 0（Windows 全投递到应用监听口）
 
 RTP 头不带长度、Opus 负载变长，所以 Bulk 上必须自带长度前缀；
@@ -90,6 +91,15 @@ RTP 头不带长度、Opus 负载变长，所以 Bulk 上必须自带长度前�
   等设备重枚举成 `18d1:2d00`，重新 open 并 claim interface
 - 看门狗：`accessory_present()` 只枚举不打开，发现配件消失即重新握手（拔插自愈）
 - 驱动缺失（`NoDriver`）→ 托盘「安装 USB 驱动」（libwdi 内嵌，UAC 一次）
+
+### 联动启动（USB 专属）
+
+USB 链路上 Windows 是"主控"：点「启动」时除了自己进入监听态，还会通过隧道下发
+`[selector=2, cmd=1]`，安卓端 `AoaTunnel` 收到后直接 `startForegroundService(CaptureService)`
+并让服务进入采集态（`EXTRA_AUTO_START`）；点「停止」下发 `cmd=0` 对称地停采集。
+若链路是后于「启动」才就绪，隧道建立时也会补发一次。
+
+UDP 模式没有这条控制通道（对端可能是任意设备），仍然由用户在手机上手动点「启动」。
 
 ## 五、Windows 驱动与首次安装
 
@@ -164,7 +174,7 @@ USB 2.0 Bulk 的余量远大于音频需求；实测瓶颈在手机端 CPU（`Re
 
 ## 八、测试工具
 
-`scripts/aoatest/`（不参与业务构建）：
+`tools/aoatest/`（不参与业务构建）：
 
 | 工具 | 用途 |
 |---|---|

@@ -9,12 +9,12 @@
 - 上游：https://github.com/pbatard/libwdi （v1.5.1，与 Zadig 2.9 同源）
 - 许可：LGPL-3.0-or-later（见 `COPYING-LGPL`）。本项目以**动态链接**方式使用：
   运行时把 DLL 释放到 `%LOCALAPPDATA%\UDP2CAL\libwdi.dll` 后 `LoadLibraryW`，
-  可自行替换该文件。上游源码公开，重建脚本见 `scripts/get-libwdi.ps1`。
+  可自行替换该文件。上游源码公开，重建脚本见 `scripts/deps/build-libwdi.ps1`。
 - 本 DLL 版本：1.5.1.792
 
 ## 本地构建裁剪（脚本自动施加）
 
-`scripts/get-libwdi.ps1` 会修改 `libwdi/embedder_files.h` 的 `embeddable_fixed[]`，
+`scripts/deps/build-libwdi.ps1` 会修改 `libwdi/embedder_files.h` 的 `embeddable_fixed[]`，
 去掉三类**本机不存在/本项目不使用**的嵌入资源，其余保持上游不变：
 
 | 去掉的内容 | 原因 |
