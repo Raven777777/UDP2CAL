@@ -36,6 +36,8 @@ pub(crate) enum Message {
     SetLanguage(String),
     /// 托盘切换 USB（AOA）链路开关
     SetUsbLink(bool),
+    /// 托盘点击「启用 USB 链路」：由应用决定新状态（托盘不维护状态）
+    ToggleUsbLink,
     /// USB 链路的异步状态回报（握手在阻塞线程里跑）
     UsbState(usb::aoa::LinkState),
     /// 托盘请求安装 WinUSB 驱动
@@ -468,6 +470,11 @@ impl AppState {
                 );
                 Task::none()
             }
+            Message::ToggleUsbLink => {
+                let next = !self.usb_link;
+                logf!("[USB] 托盘请求切换链路: {} -> {}", self.usb_link, next);
+                return self.update(Message::SetUsbLink(next));
+            }
             Message::SetUsbLink(enabled) => {
                 self.usb_link = enabled;
                 self.config.usb_link = if enabled { 1 } else { 0 };
@@ -475,13 +482,8 @@ impl AppState {
                     // 落盘失败不影响本次生效，错误提示已在 persist_config 里写好
                     logf!("[USB] 链路开关状态未能写入注册表");
                 }
-                // 勾选态由托盘持有，语言/勾选刷新要一起传；再显式同步一次，
-                // 防止 refresh_menu 因 thread_local 不可用而静默跳过
-                tray::refresh_menu(
-                    self.config.resolved_water_target_ms(),
-                    &self.config.language,
-                    self.usb_link,
-                );
+                // 只同步勾选态，不重建整份菜单：重建会让托盘对象换新，
+                // 反而容易出现"显示不同步"。语言切换才需要 refresh_menu。
                 tray::set_usb_link_checked(self.usb_link);
                 if !enabled {
                     self.usb_state = usb::aoa::LinkState::Disabled;

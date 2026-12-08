@@ -56,8 +56,8 @@ enum TrayCommand {
     Quit,
     SetWaterTarget(u32),
     SetLanguage(String),
-    /// 托盘切换 USB（AOA）链路开关
-    SetUsbLink(bool),
+    /// 托盘请求切换 USB（AOA）链路开关（真正的状态由 app 决定）
+    ToggleUsbLink,
     /// 托盘请求安装 WinUSB 驱动（libwdi）
     InstallUsbDriver,
 }
@@ -119,17 +119,11 @@ pub(crate) fn install_tray(
             } else if event.id.0 == "usb-driver" {
                 let _ = sender.try_send(TrayCommand::InstallUsbDriver);
             } else if event.id.0 == "usb-link" {
-                // CheckMenuItem 的勾选态由本程序维护：取反后立刻写回，
-                // 避免菜单显示与实际状态不一致
-                let next = USB_LINK_ITEM.with(|slot| match slot.borrow().as_ref() {
-                    Some(item) => {
-                        let next = !item.is_checked();
-                        item.set_checked(next);
-                        next
-                    }
-                    None => false,
-                });
-                let _ = sender.try_send(TrayCommand::SetUsbLink(next));
+                // ⚠ 不要在这里读 is_checked() 再取反：muda 的 CheckMenuItem 被点击时
+                // 会**自己**翻转勾选态，我们再翻一次等于翻了两遍——结果是
+                // "点关闭 → 又变回勾选"。托盘只负责发出"请求切换"，真正的状态
+                // 由应用持有（app 处理完再 set_checked 同步显示）。
+                let _ = sender.try_send(TrayCommand::ToggleUsbLink);
             } else if event.id.0 == "lang-system" {
                 let _ = sender.try_send(TrayCommand::SetLanguage(String::new()));
             } else if let Some(code) = event.id.0.strip_prefix("lang-") {
@@ -268,12 +262,15 @@ pub(crate) fn refresh_menu(water_target_ms: u32, language: &str, usb_link: bool)
 /// `refresh_menu` 重建菜单时若 thread_local 不可用会静默跳过，菜单就停在旧状态
 /// （表现为"开关不生效、永远显示勾选"）。这里直接改已有的 CheckMenuItem。
 pub(crate) fn set_usb_link_checked(checked: bool) {
-    USB_LINK_ITEM.with(|slot| {
-        if let Ok(slot) = slot.try_borrow()
-            && let Some(item) = slot.as_ref()
-        {
-            item.set_checked(checked);
-        }
+    USB_LINK_ITEM.with(|slot| match slot.try_borrow() {
+        Ok(slot) => match slot.as_ref() {
+            Some(item) => {
+                item.set_checked(checked);
+                logf!("[Tray] 勾选态已同步: usb-link = {checked}");
+            }
+            None => logf!("[Tray] 勾选态同步跳过：菜单尚未创建"),
+        },
+        Err(_) => logf!("[Tray] 勾选态同步跳过：状态被占用"),
     });
 }
 
@@ -503,7 +500,7 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
                     TrayCommand::Quit => Message::Quit,
                     TrayCommand::SetWaterTarget(ms) => Message::SetWaterTarget(ms),
                     TrayCommand::SetLanguage(code) => Message::SetLanguage(code),
-                    TrayCommand::SetUsbLink(enabled) => Message::SetUsbLink(enabled),
+                    TrayCommand::ToggleUsbLink => Message::ToggleUsbLink,
                     TrayCommand::InstallUsbDriver => Message::InstallUsbDriver,
                 };
                 // 托盘事件是可重复的用户点击：UI 卡住时丢一次点击比阻塞托盘
