@@ -1,6 +1,6 @@
 # 系统架构与实现细节
 
-> 相关文档：[协议规范](PROTOCOL_V3_RTP.md) · [控制面审查归档](archive/CONTROL_PLANE_REMEDIATION.md) · [构建说明](BUILD.md) · [功能特性](FEATURES.md) · [延迟校准](LATENCY_CALIBRATION.md)
+> 相关文档：[USB 链路架构](USB_LINK.md) · [协议规范](PROTOCOL_V3_RTP.md) · [控制面审查归档](archive/CONTROL_PLANE_REMEDIATION.md) · [构建说明](BUILD.md) · [功能特性](FEATURES.md) · [延迟校准](LATENCY_CALIBRATION.md)
 
 ---
 
