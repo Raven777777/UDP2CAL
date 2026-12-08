@@ -9,7 +9,7 @@ object Prefs {
     internal fun sanitizeOpusComplexity(value: Int): Int = value.coerceIn(1, 10)
 
     /** 码率默认档位（自动档已移除，新装与旧版"自动"都落到这里） */
-    const val DEFAULT_BITRATE_KBPS = 128
+    const val DEFAULT_BITRATE_KBPS = 384
 
     /** 主线程 init、工作线程读取；volatile 保证安全发布 */
     @Volatile private lateinit var prefs: SharedPreferences
@@ -47,7 +47,7 @@ object Prefs {
     // ── Opus 编码器设置 ──
     var opusComplexity: Int
         get() = sanitizeOpusComplexity(
-            prefs.getInt("opus_complexity", 3)
+            prefs.getInt("opus_complexity", 10)
         )
         set(v) = prefs.edit()
             .putInt("opus_complexity", sanitizeOpusComplexity(v))

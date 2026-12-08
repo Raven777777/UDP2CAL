@@ -86,7 +86,7 @@ object Udp2CalProtocol {
      * Android 没有环境变量，
      * 但 [DriftController] 保留了可注入的 `targetMs` 通道。
      */
-    const val WATER_TARGET_MS = 200
+    const val WATER_TARGET_MS = 120
     const val WATER_TARGET_MIN_MS = 80
     const val WATER_TARGET_MAX_MS = 600
 

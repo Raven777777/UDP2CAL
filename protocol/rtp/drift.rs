@@ -4,38 +4,28 @@ use super::{FRAME_MS, FRAME_SAMPLES, OPUS_SAMPLE_RATE};
 
 // ── 目标水位（规范 7.2）──
 
-/// 目标总水位（20 帧）——**单一口径**：抖动缓冲 + PCM 环 + 声卡缓冲。
+/// 目标总水位 —— **单一口径**：抖动缓冲 + PCM 环 + 声卡缓冲。
 ///
-/// 旧实现把声卡缓冲排除在外（目标只约束抖动缓冲 + PCM 环），实际总水位
-/// 因此被悄悄抬到 70–80 ms，"目标 60 ms"这句话失去意义。现在三者同口径
-/// 相加：这个数就是"从可听点往后还压着多少音频"，也是控制器唯一的输入。
+/// 这个数是"从可听点往后还压着多少音频"，也是漂移控制器唯一的输入，因此它基本
+/// 等于端到端延迟本身（实测 总延迟 ≈ 水位 - 5 ms）。
 ///
-/// **这个值由环境实测决定：**
+/// **取值依据：2.4 GHz / 802.11ax / 单一 BSS / 两端 -25~-34 dBm 的实测 A/B**
+/// （手机 100 pps 上行、DTX 关、双向 DSCP EF 实测落在 WMM AC_VO；每档跑 4 min，
+/// 取收敛后的窗口）：
 ///
-/// * v1.3.0 取 260 ms，是因为当时链路上有"每 60–120 s 一次、双向同时
-///   600–1100 ms 的停摆"（手机全频段 Wi-Fi 扫描，`com.vivo.multinlp`）。
-///   那 260 ms 里约 200 ms 纯粹是在扛扫描风暴——风暴一停就全是多余延迟。
-/// * v1.4.0 关掉扫描（外加双端 DSCP 46）后，同一链路 4 次长跑 **0 次 >200 ms**，
-///   最大空档 68–90 ms；按 ×1.6 余量取整 → **150 ms**（PCM 环 44 + 声卡 10 +
-///   抖动缓冲 ~96），比 260 低 110 ms。
-/// * v1.5.1 同链路双目标实测（docs/LATENCY_CALIBRATION.md §5.2）：目标 80 →
-///   总延迟 83–99 ms 且 `PLC=0`。PC 正向（本端接收）默认随之降到 **80 ms**。
-///   代价要写明：同一链路 >100 ms 级到达停顿，目标 150 时是 1–3 帧 PLC，
-///   目标 80 时会变成 7–10 帧——所以 80 只适合**实测稳态空档 <40 ms** 的
-///   链路；反向链路（Android 接收）未按 80 重测，当时仍取 150（见
-///   `Udp2CalProtocol.kt` 的同名 Kotlin 常量，两端各自独立定值）。
-/// * 2026-11-13 pktmon 复测：Wi-Fi/AP 会按 ~100 ms 把 10 个 10 ms 包攒批交付，
-///   目标 80 下必然 7–9 帧 PLC；802.11ax + 屏幕常亮后仍有 83 ms 扫描空档。
-///   为稳定优先，两端默认统一回到 **200 ms**（见 docs/LATENCY_CALIBRATION.md §5.3）。
-/// * 若环境里重新出现扫描源（换路由器 / 换手机 / 对方装新 App），水位会
-///   周期性地被顶穿、`adjust` 贴回 ±5000。此时用环境变量
-///   [`WATER_TARGET_ENV`] 临时抬高目标（`UDP2CAL_WATER_TARGET_MS=220`），
-///   不要改编译常数；定值规则是"目标 ≥ 实测最大空档 ×1.5"。
+/// | 目标 | 总延迟 | 抖动缓冲实际水位 | PLC |
+/// |------|--------|------------------|-----|
+/// | 80 ms | 92 ms | 20 ms | 20 帧 / 4 min（5.0 次/分）|
+/// | 120 ms | 128 ms | 30-50 ms | 6 帧 / 4 min（1.5 次/分）|
+/// | 200 ms | 227 ms | 150 ms | 0 |
 ///
-/// 这仍是整套实现里唯一跟环境相关的常数。**不要靠压低它去赢延迟**：80 只是
-/// 干净链路的实测值，不是普适值；空档更深的链路上压低目标只会把延迟换成 PLC 破音
-/// 与常年变调（见 [`STEP_TRIM_EXCESS_MS`](super::STEP_TRIM_EXCESS_MS) 的配套措施）。
-pub const WATER_TARGET_MS: u32 = 200;
+/// 抖动缓冲水位 ≈ 目标 - 管道下限（PCM 环 ~40 + 声卡 ~40）。80 ms 会把缓冲压到
+/// PLC_LEAD_MS 上，空口偶发的 40-155 ms 上行停顿（实测 65 s 内 19 次 >38 ms）
+/// 直接变成 concealment；120 ms 是"延迟 -99 ms 且 concealment 稀疏"的拐点，
+/// 故取 120。追求极限延迟用 80 档（可接受 5 次/分 PLC），链路变差用 160/200。
+///
+/// 现场覆盖：环境变量 [WATER_TARGET_ENV]；桌面端注册表 water_target_ms 优先于它。
+pub const WATER_TARGET_MS: u32 = 120;
 
 /// 目标水位的环境变量覆盖名（现场调参不改编译，见 [`water_target_ms`]）。
 pub const WATER_TARGET_ENV: &str = "UDP2CAL_WATER_TARGET_MS";
@@ -265,8 +255,8 @@ mod tests {
     }
 
     #[test]
-    fn water_target_default_is_200_and_override_is_clamped() {
-        assert_eq!(WATER_TARGET_MS, 200);
+    fn water_target_default_is_120_and_override_is_clamped() {
+        assert_eq!(WATER_TARGET_MS, 120);
         // 同上：编译期求值（默认值必须落在允许区间内）
         const { assert!(WATER_TARGET_MIN_MS <= WATER_TARGET_MS) };
         const { assert!(WATER_TARGET_MS < WATER_TARGET_MAX_MS) };
@@ -288,9 +278,9 @@ mod tests {
         // 目标降到 80 应判“水位偏高”并加速播放排掉缓冲。
         let mut d = DriftController::with_target(48_000, WATER_TARGET_MS);
         let mut dev = 0u64;
-        run_pi(&mut d, WATER_TARGET_MS, 100, &mut dev);
+        run_pi(&mut d, WATER_TARGET_MS + 80, 100, &mut dev);
         d.set_target(WATER_TARGET_MIN_MS);
-        let a = run_pi(&mut d, WATER_TARGET_MS, 1000, &mut dev);
+        let a = run_pi(&mut d, WATER_TARGET_MS + 80, 1000, &mut dev);
         assert!(a > 0.0, "目标降低后旧水位应判偏高: {a}");
     }
 

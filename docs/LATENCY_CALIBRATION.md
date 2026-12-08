@@ -283,3 +283,60 @@ UDP 筛选器（对端 IP 10.10.10.5）抓 605 s（923k 行 → 五元组去重 
 
 判读捷径：若 `adjust_ppm` 长时间贴在 ±5000，说明目标不可达（或者真有超过 ±0.5% 的钟差）；
 `ff_ppm` 大跳后自行归零属正常（时间线重建，`RATE_JUMP_MAX_SAMPLES` 会作废旧窗口）。
+
+### 5.3 2026-12-08 2.4 GHz 专项（双端默认改 120 ms / 384 kbps / FEC）
+
+环境：vivo V2463A（Android 17 / SDK 37）↔ ThinkPad 21Q4 + MediaTek MT7925，2.4 GHz
+信道 10（2457 MHz），802.11ax 20 MHz 2×2（286 Mbps），PC RSSI −22 dBm、手机 −30~−34 dBm，
+扫描结果只有 1 个 BSS，信道利用率 13–32%（空口干净，不是干扰问题）。
+
+工具：`tools/probe`（Rust，aarch64 静态二进制经 adb 推送，不经 Gradle；`echo`/`rtt`/`send`/`recv`
+四种模式，逐包单调时钟纳秒戳 + CSV 落盘，可设 `--tos`/`--prio`/`--pps`/`--size`）。
+**ICMP 不能用来评空口**：`ping` 1 pps 时手机深度省电，PC→手机 RTT p50 = 81 ms / max 208 ms，
+同一时刻 PC→AP 只有 4 ms；换成 50 pps UDP 后 p50 立刻降到 8.8 ms。
+
+| 实验（PC→手机，50 pps × 200 B） | RTT p50 | p99 | max |
+|---|---|---|---|
+| 无标记、无对向上行 | 8.8 ms | 58.0 ms | 143.8 ms |
+| 仅 DSCP EF（TOS 0xB8） | 6.2 ms | 21.1 ms | 32.4 ms |
+| 仅手机上行 keepalive 50–300 pps | 6.6 ms | 29.5 ms | 39.2 ms |
+| EF + 上行 keepalive 100 pps | 5.7 ms | 18.6 ms | 31.1 ms |
+
+`dumpsys wifi` 的 `access_category=3,tx_success=102455` 证明 DSCP EF 确实落到 WMM **AC_VO** 队列，
+这是 EF 有效的机制。`SO_PRIORITY=6` 无额外收益（同一 AC，实测 6.8 vs 6.9 ms），不采用。
+
+**手机侧省电是唯一的结构性障碍，且无法用系统接口绕过**：
+`adb shell cmd wifi force-low-latency-mode enable` → `SecurityException`（uid 2000 无权限）；
+即使 App 已持有 `WIFI_MODE_FULL_LOW_LATENCY` WifiLock，`dumpsys wifi` 仍报
+`is_low_latency_activated=false`（该 ROM 忽略该锁）。唯一有效的替代是**持续上行**：
+DTX 关 + 100 pps 常发，手机接收侧到达空档 p99 33 ms / max 41–49 ms（未开 keepalive 时 108 ms）。
+
+**正向（手机→PC）到达实测**（App 在跑 + 50 pps 探针 65 s）：0 丢包、0 重排、单向 p50 2.3 / p99 23.7 ms，
+到达间隔 p99 33 ms，但仍有 19 次 >38 ms 的停顿、最深 155 ms —— 2.4 GHz 空口的上行攒批下限。
+因此「目标 ≥ 最大空档 ×1.5」在这条链路上会要求 ≥230 ms；折中取 **120 ms**。
+
+**端到端 A/B（每档 4 min，取收敛后窗口）**
+
+| 目标 | `总延迟` | 抖动缓冲实际水位 | PLC | 结论 |
+|------|---------|-----------------|-----|------|
+| 80 ms | 92 ms | 20 ms（压在 `PLC_LEAD_MS` 上） | 20 帧 / 4 min = 5.0 次/分 | 极限延迟档 |
+| **120 ms** | **128 ms** | 30–50 ms | 6 帧 / 4 min = 1.5 次/分 | **新默认** |
+| 200 ms | 227 ms | 150 ms | 0 | 旧默认，延迟代价 99 ms |
+
+同窗口 0 丢包 / 0 迟到 / 0 重复 / 0 溢出 / 0 重同步。
+
+**`DECODE_LIMIT_MS` 单独调小不省延迟（实测反证）**：目标 80 下把它从 40 收到 25，
+总延迟 100 → 121 ms、PLC 6 → 18 帧（水只是从 PCM 环搬进抖动缓冲，抗抖动余量更薄）；
+收到 15 → 总延迟 160 ms。故 `DECODE_LIMIT_MS` 保持 40，省延迟只有降目标一条路。
+
+**声卡缓冲是硬地板**：`BufferSize::Fixed` 请求 5 ms 与 10 ms 实测都是 36–42 ms（WASAPI 共享模式
+按引擎周期向上取整，cpal 不支持 `IAudioClient3` 低延迟周期），软件层无法再压。
+
+**同轮一并定下的音频参数**（原 128 kbps / cplx 3 / FEC 关）：
+384 kbps CBR + `complexity=10` + inband FEC（`pl=5`）。实测 `encode=37–40 µs/帧`（30 s 内 3001 帧、
+`pace_late=0`），手机 CPU 占用可忽略；384 kbps 单声道 48 kHz 已是透明档。
+AudioRecord 侧 `getMinBufferSize` 在本机返回 1920 帧（40 ms），请求更小会被框架钳回，属硬件下限。
+
+复现：`tools/probe` 编 aarch64 → `adb push` + `chmod 755` → 手机起 `echo`/`recv`，PC 跑
+`rtt`/`send`；`--tos 184` 即 EF。**注意 `pkill -f 'probe echo'` 会匹配并杀掉自己的 adb shell**，
+用 `pkill -x probe`。
