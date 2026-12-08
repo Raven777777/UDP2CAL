@@ -1,0 +1,168 @@
+package com.udp2cal.app.usb
+
+import android.content.Context
+import android.util.Log
+import com.udp2cal.app.Prefs
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketAddress
+
+/**
+ * 虚拟 UDP 隧道（安卓侧）：把「本地 UDP 数据报 ↔ AOA 帧」互转。
+ *
+ * 为什么用隧道：`ForwardLink`/`ReverseLink`/`ControlLoop` 的配对、ACK、SSRC、
+ * 反向端口协商全部建立在 UDP 之上。把 USB 伪装成一条 loopback UDP 链路，
+ * 音频与协议代码一行都不用改。
+ *
+ * 端口约定（与 Windows `windows/src/usb/tunnel.rs` 必须一致）：
+ * - [PORT_APP]：本隧道监听口，`UdpSender` 的正向目标指向 `127.0.0.1:PORT_APP`
+ * - [PORT_REV]：`UdpSender` 反向套接字固定监听此端口；Windows 侧把反向 RTP
+ *   发到 `127.0.0.1:PORT_REV`（它用的是协商出来的 reverse_port）
+ *
+ * 帧格式：`[1 字节 selector][原始 UDP 数据报]`
+ * - selector 0 → 投递给 App 的**正向发送套接字**（源地址由本类记住）
+ * - selector 1 → 投递给 App 的**反向套接字**（PORT_REV）
+ */
+object AoaTunnel {
+    /** 手机侧隧道监听端口（App 正向目标） */
+    const val PORT_APP = 47555
+
+    /** App 反向套接字端口（Windows 反向 RTP 的落点） */
+    const val PORT_REV = 47556
+
+    private const val TAG = "UDP2CAL/AoaTunnel"
+    private const val SELECT_FORWARD = 0
+    private const val SELECT_REVERSE = 1
+
+    @Volatile private var link: AoaLink? = null
+    @Volatile private var udp: DatagramSocket? = null
+
+    /** App 正向套接字的源地址：ACK/控制回包必须回到这里（否则 ACK 收不到） */
+    @Volatile private var lastAppAddr: SocketAddress? = null
+
+    private var upThread: Thread? = null
+    private var statsThread: Thread? = null
+
+    @Synchronized
+    fun ensureStarted(ctx: Context) {
+        if (!Prefs.usbLink) {
+            Log.i(TAG, "USB 链路未启用")
+            return
+        }
+        if (link != null) return
+
+        val socket = try {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getLoopbackAddress(), PORT_APP))
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "绑定 127.0.0.1:$PORT_APP 失败: $e")
+            return
+        }
+        udp = socket
+
+        lateinit var created: AoaLink
+        created = AoaLink(
+            ctx.applicationContext,
+            object : AoaLink.Listener {
+                override fun onState(state: AoaLink.State) {
+                    Log.i(TAG, "link state=$state")
+                }
+
+                override fun onFrame(payload: ByteArray) {
+                    deliver(payload)
+                }
+            }
+        )
+        link = created
+        created.start()
+
+        upThread = Thread({ udpToUsb(socket, created) }, "aoa-tun-up").apply {
+            isDaemon = true
+            start()
+        }
+        statsThread = Thread({
+            var lastUp = 0L
+            var lastDown = 0L
+            while (link === created) {
+                try {
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                val up = created.txBytes.get()
+                val down = created.rxBytes.get()
+                if (up != lastUp || down != lastDown) {
+                    Log.i(
+                        TAG,
+                        "隧道 up=${up - lastUp}B/s down=${down - lastDown}B/s " +
+                            "(累计 up=${up}B down=${down}B)"
+                    )
+                    lastUp = up
+                    lastDown = down
+                }
+            }
+        }, "aoa-tun-stats").apply { isDaemon = true; start() }
+        Log.i(TAG, "隧道已启动: 127.0.0.1:$PORT_APP ↔ USB，反向口 $PORT_REV")
+    }
+
+    @Synchronized
+    fun stop() {
+        val l = link
+        link = null
+        l?.stop()
+        try {
+            udp?.close()
+        } catch (_: Exception) {
+        }
+        udp = null
+        lastAppAddr = null
+        upThread?.interrupt()
+        statsThread?.interrupt()
+        upThread = null
+        statsThread = null
+    }
+
+    /** UDP → USB：App 发出的每个数据报前面加 selector 后成帧发送 */
+    private fun udpToUsb(socket: DatagramSocket, link: AoaLink) {
+        val buf = ByteArray(2048)
+        val pkt = DatagramPacket(buf, buf.size)
+        while (link === this.link) {
+            pkt.length = buf.size
+            try {
+                socket.receive(pkt)
+            } catch (e: Exception) {
+                if (socket.isClosed) break
+                continue
+            }
+            lastAppAddr = pkt.socketAddress
+            val payload = ByteArray(pkt.length + 1)
+            payload[0] = SELECT_FORWARD.toByte()
+            System.arraycopy(buf, 0, payload, 1, pkt.length)
+            link.send(payload)
+        }
+    }
+
+    /** USB → UDP：按 selector 投递给正向套接字或反向套接字 */
+    private fun deliver(frame: ByteArray) {
+        if (frame.size < 2) return
+        val selector = frame[0].toInt()
+        val data = frame.copyOfRange(1, frame.size)
+        val target: SocketAddress = if (selector == SELECT_REVERSE) {
+            InetSocketAddress(InetAddress.getLoopbackAddress(), PORT_REV)
+        } else {
+            lastAppAddr ?: run {
+                Log.w(TAG, "尚未看到 App 的发送源地址，丢弃 ${data.size}B")
+                return
+            }
+        }
+        try {
+            udp?.send(DatagramPacket(data, data.size, target))
+        } catch (e: Exception) {
+            Log.w(TAG, "投递到 $target 失败: $e")
+        }
+    }
+}

@@ -3,6 +3,7 @@ package com.udp2cal.app
 import android.net.Network
 import android.os.SystemClock
 import android.util.Log
+import com.udp2cal.app.usb.AoaTunnel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -111,16 +112,23 @@ class UdpSender(
         var sockLocal: DatagramSocket? = null
         var revSockLocal: DatagramSocket? = null
         try {
-            // 只解析一次；之后每帧发送不再触碰 DNS / IP 解析
-            val addr = InetSocketAddress(InetAddress.getByName(host), port)
+            // USB（AOA）模式：目标改成隧道监听口，整套 UDP 协议原样跑在 loopback 上
+            val usb = Prefs.usbLink
+            val addr = if (usb) {
+                InetSocketAddress(InetAddress.getLoopbackAddress(), AoaTunnel.PORT_APP)
+            } else {
+                // 只解析一次；之后每帧发送不再触碰 DNS / IP 解析
+                InetSocketAddress(InetAddress.getByName(host), port)
+            }
 
             // ── Wi-Fi 网络绑定（P1）──
             // 手机同时有蜂窝/VPN 时，未绑定的 socket 走默认路由：Wi-Fi 一断，
             // 发往局域网 IP 的包就会被交给外壳网络。优先把两个 socket 都钉在
             // Wi-Fi 上；连 Wi-Fi 都没有、默认路由还是蜂窝时直接拒绝连接，
             // 避免音频流悄悄跑在移动数据上。
-            val wifi = WifiNetworkBinder.currentNetwork()
-            if (wifi == null) {
+            // loopback 不需要也不应该绑 Wi-Fi：USB 模式下直接跳过网络绑定与蜂窝拦截
+            val wifi = if (usb) null else WifiNetworkBinder.currentNetwork()
+            if (wifi == null && !usb) {
                 if (WifiNetworkBinder.isCellularDefault()) {
                     Log.w(TAG, "当前无 Wi-Fi 且默认路由为蜂窝，拒绝建立未绑定的 UDP 会话")
                     return@withContext false
@@ -164,7 +172,15 @@ class UdpSender(
             } catch (e: Exception) {
                 Log.w(TAG, "正向接收缓冲（ACK）设置失败：${e.message}")
             }
-            val revSock = DatagramSocket()
+            // USB 模式下反向套接字必须固定在隧道反向口，Windows 侧才知道往哪发
+            val revSock = if (usb) {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(InetAddress.getLoopbackAddress(), AoaTunnel.PORT_REV))
+                }
+            } else {
+                DatagramSocket()
+            }
             revSockLocal = revSock
             if (wifi != null && bound) {
                 if (!WifiNetworkBinder.bind(revSock, wifi)) {
