@@ -87,4 +87,12 @@ class UdpSenderTest {
             )
         )
     }
+@Test
+    fun ackPeerWildcardPortAcceptsTunnelSource() {
+        // USB（AOA）隧道模式：端口通配（-1），IP 与 device_id 仍需匹配
+        val id = byteArrayOf(1, 2, 3)
+        assertTrue(isExpectedAckPeer("127.0.0.1", 64794, "127.0.0.1", -1, id, id))
+        assertFalse(isExpectedAckPeer("10.0.0.2", 64794, "127.0.0.1", -1, id, id))
+        assertFalse(isExpectedAckPeer("127.0.0.1", 64794, "127.0.0.1", -1, byteArrayOf(9), id))
+    }
 }

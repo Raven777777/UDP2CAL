@@ -35,7 +35,10 @@ internal fun isExpectedAckPeer(
     expectedPort: Int,
     sourceDeviceId: ByteArray,
     expectedDeviceId: ByteArray?
-): Boolean = sourceIp == expectedIp && sourcePort == expectedPort &&
+): Boolean = sourceIp == expectedIp &&
+    // 负值 = 端口通配。USB（AOA）是点对点链路，主机侧 ACK 由隧道转发，
+    // 源端口是隧道的身份端口而不是配置的目标端口，强制比对会让 ACK 永远被丢弃。
+    (expectedPort < 0 || sourcePort == expectedPort) &&
     (expectedDeviceId == null || sourceDeviceId.contentEquals(expectedDeviceId))
 
 class UdpSender(
@@ -73,6 +76,8 @@ class UdpSender(
     @Volatile private var remoteAddr: InetSocketAddress? = null
     @Volatile private var remoteIp: String? = null
     @Volatile private var expectedRemoteDeviceId: ByteArray? = null
+    /** 期望的 ACK 源端口；-1 = 通配（USB 隧道模式，主机侧端口不可预知） */
+    @Volatile private var expectedAckPort: Int = port
     private var ackThread: Thread? = null
 
     @Volatile private var running = false
@@ -207,6 +212,8 @@ class UdpSender(
             // 这张 Wi-Fi 断开仍必须触发会话重建（否则永远停在"等待重连"）。
             boundNetwork = wifi
             remoteIp = addr.address?.hostAddress
+            // USB 隧道模式下主机 ACK 的源端口由隧道分配，无法预知 → 端口通配
+            expectedAckPort = if (usb) -1 else port
             expectedRemoteDeviceId = DiscoveryManager.parseStoredDeviceId(Prefs.targetDeviceId)
             startAckLoop()
             Log.i(TAG, "已连接 $addr，正向 SSRC=${"%08x".format(forwardSsrc)}，反向端口=$reversePort")
@@ -321,7 +328,7 @@ class UdpSender(
                 if (hdr.msgType != Udp2CalProtocol.TYPE_CONNECT_ACK.toInt()) continue
                 // ACK 必须来自已配置的确切端点；发现选择时还要匹配 Windows device_id。
                 if (!isExpectedAckPeer(
-                        pkt.address?.hostAddress, pkt.port, remoteIp, port,
+                        pkt.address?.hostAddress, pkt.port, remoteIp, expectedAckPort,
                         hdr.deviceId, expectedRemoteDeviceId
                     )) continue
                 val ack = Udp2CalProtocol.ConnectAckPayload.decode(
