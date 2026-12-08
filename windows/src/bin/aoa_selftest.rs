@@ -17,6 +17,7 @@ use usb::frame::{self, FrameReader};
 const MAGIC: &[u8; 5] = b"UDP2C";
 
 struct Args {
+    driver_check: bool,
     echo: u32,
     kbps: f64,
     frame_ms: f64,
@@ -26,6 +27,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
+        driver_check: false,
         echo: 0,
         kbps: 0.0,
         frame_ms: 10.0,
@@ -59,6 +61,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-handshake" => {
                 args.handshake = false;
+                i += 1;
+            }
+            "--driver-check" => {
+                args.driver_check = true;
                 i += 1;
             }
             other => return Err(format!("未知参数 {other}")),
@@ -273,6 +279,30 @@ fn run_throughput(link: &aoa::AoaLink, args: &Args) -> Result<(), String> {
     if pass { Ok(()) } else { Err("吞吐测试未通过".into()) }
 }
 
+/// 只读检查 libwdi 是否可用：验证 DLL 加载与结构体布局（不安装任何驱动）。
+fn driver_check() -> Result<(), String> {
+    let lib = usb::driver::Libwdi::load()?;
+    println!("[+] libwdi.dll 已加载");
+    let rows = lib.snapshot()?;
+    println!("[*] 列表共 {} 个设备，其中安卓/AOA 相关：", rows.len());
+    let mut hits = 0;
+    for r in &rows {
+        if !usb::aoa::is_android_vid(r.vid) {
+            continue;
+        }
+        hits += 1;
+        println!(
+            "    {:04x}:{:04x} MI={:02} composite={} driver={:?} desc={:?}",
+            r.vid, r.pid, r.mi, r.is_composite, r.driver, r.desc
+        );
+        println!("        hwid={}", r.hardware_id);
+    }
+    if hits == 0 {
+        println!("    （无：手机没插？或 VID 不在已知安卓厂商列表里）");
+    }
+    Ok(())
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -281,6 +311,16 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    if args.driver_check {
+        match driver_check() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("[-] 驱动检查失败: {e}");
+                std::process::exit(8);
+            }
+        }
+    }
 
     if args.handshake {
         match aoa::bring_up() {

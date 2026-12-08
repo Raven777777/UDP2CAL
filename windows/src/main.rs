@@ -21,5 +21,10 @@ mod ui;
 mod usb;
 
 fn main() -> Result<(), iced::Error> {
+    // 提升后的子进程入口：只装 USB 驱动，不建 GUI（窗口与托盘都不需要）
+    if std::env::args().any(|arg| arg == "--usb-install-driver") {
+        usb::driver::run_elevated_install_cli();
+        return Ok(());
+    }
     app::run()
 }
