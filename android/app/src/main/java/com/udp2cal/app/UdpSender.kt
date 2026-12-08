@@ -3,6 +3,7 @@ package com.udp2cal.app
 import android.net.Network
 import android.os.SystemClock
 import android.util.Log
+import com.udp2cal.app.usb.AoaDebugLog
 import com.udp2cal.app.usb.AoaTunnel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
@@ -177,11 +178,34 @@ class UdpSender(
             } catch (e: Exception) {
                 Log.w(TAG, "正向接收缓冲（ACK）设置失败：${e.message}")
             }
-            // USB 模式下反向套接字必须固定在隧道反向口，Windows 侧才知道往哪发
+            // USB 模式下反向套接字必须固定在隧道反向口，Windows 侧才知道往哪发。
+            // 重连时旧 socket 可能尚未释放（关闭是异步的），bind 会抛 EADDRINUSE；
+            // 若直接向上抛，connect 失败会让 ControlLoop 立刻重连，形成"反复中断"死循环。
+            // 因此这里重试，最后退化到临时端口：反向不可用，但正向音频不受影响。
             val revSock = if (usb) {
-                DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(InetAddress.getLoopbackAddress(), AoaTunnel.PORT_REV))
+                var bound: DatagramSocket? = null
+                for (attempt in 1..10) {
+                    val candidate = DatagramSocket(null)
+                    try {
+                        candidate.reuseAddress = true
+                        candidate.bind(
+                            InetSocketAddress(InetAddress.getLoopbackAddress(), AoaTunnel.PORT_REV)
+                        )
+                        bound = candidate
+                        break
+                    } catch (e: Exception) {
+                        try { candidate.close() } catch (_: Exception) {}
+                        Log.w(TAG, "反向口 ${AoaTunnel.PORT_REV} 绑定失败(第 $attempt 次): ${e.message}")
+                        AoaDebugLog.log("rev bind attempt $attempt failed: ${e.message}")
+                        Thread.sleep(150)
+                    }
+                }
+                if (bound == null) {
+                    Log.e(TAG, "反向口 ${AoaTunnel.PORT_REV} 无法绑定，退化为临时端口（反向串流不可用）")
+                    AoaDebugLog.log("rev port fallback to ephemeral")
+                    DatagramSocket()
+                } else {
+                    bound
                 }
             } else {
                 DatagramSocket()
