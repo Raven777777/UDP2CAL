@@ -81,6 +81,7 @@ class AoaLink(
         if (state == next) return
         state = next
         Log.i(TAG, "状态 -> $next")
+        AoaDebugLog.log("link state -> $next")
         listener.onState(next)
     }
 
@@ -199,7 +200,10 @@ class AoaLink(
                 }
             }
         } catch (e: Exception) {
-            if (running) Log.w(TAG, "读取结束: $e")
+            if (running) {
+                Log.w(TAG, "读取结束: $e")
+                AoaDebugLog.log("read loop exit: ${e.javaClass.simpleName}: ${e.message}")
+            }
         } finally {
             closeAccessory("read loop exit")
         }
@@ -224,7 +228,10 @@ class AoaLink(
         } catch (e: InterruptedException) {
             // 正常停止
         } catch (e: Exception) {
-            if (running) Log.w(TAG, "写入结束: $e")
+            if (running) {
+                Log.w(TAG, "写入结束: $e")
+                AoaDebugLog.log("write loop exit: ${e.javaClass.simpleName}: ${e.message}")
+            }
         } finally {
             closeAccessory("write loop exit")
         }
@@ -237,6 +244,7 @@ class AoaLink(
         outQueue.clear()
         try { old.close() } catch (_: Exception) { }
         Log.i(TAG, "配件已释放（$reason）")
+        AoaDebugLog.log("accessory released: $reason")
         if (running) setState(State.WAITING_ACCESSORY)
     }
 }
