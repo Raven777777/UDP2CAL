@@ -46,6 +46,8 @@ class AoaLink(
         private const val TAG = "UDP2CAL/Aoa"
         private const val ACTION_PERMISSION = "com.udp2cal.app.USB_ACCESSORY_PERMISSION"
         private const val POLL_MS = 400L
+        /** 等待读/写线程退出的上限；超过就放弃等待（宁可偶发一次 EBADF 也不能卡住） */
+        private const val JOIN_TIMEOUT_MS = 600L
         /** 与主机侧 windows/src/usb/frame.rs 的 MAX_FRAME 一致 */
         const val MAX_FRAME = 8192
     }
@@ -108,8 +110,11 @@ class AoaLink(
         running = false
         closeAccessory("stop()")
         try { appContext.unregisterReceiver(permissionReceiver) } catch (_: Exception) { }
-        pollThread?.interrupt(); readThread?.interrupt(); writeThread?.interrupt()
-        pollThread = null; readThread = null; writeThread = null
+        pollThread?.interrupt()
+        readThread?.interrupt()
+        writeThread?.interrupt()
+        pollThread = null
+        joinLoops(JOIN_TIMEOUT_MS)
         setState(State.CLOSED)
     }
 
@@ -155,7 +160,17 @@ class AoaLink(
         }
     }
 
+    /**
+     * 打开配件。
+     *
+     * **必须先等上一轮的读/写线程退出再 open**：`ParcelFileDescriptor` 关闭后
+     * fd 号会被系统立即回收复用；旧线程 `finally` 里关闭自己的流时会关掉
+     * **新链路的 fd**，表现为新链路刚 OPEN 就 `write failed: EBADF`，
+     * 然后无线循环（实测：每 ~1 秒 OPEN → EBADF → 释放 → 再 OPEN）。
+     */
     private fun open(acc: UsbAccessory) {
+        closeAccessory("reopen")
+        joinLoops(JOIN_TIMEOUT_MS)
         val p = usbManager.openAccessory(acc) ?: run {
             setState(State.ERROR)
             Log.w(TAG, "openAccessory() 返回 null")
@@ -167,6 +182,20 @@ class AoaLink(
         setState(State.OPEN)
         readThread = Thread({ readLoop() }, "aoa-read").apply { isDaemon = true; start() }
         writeThread = Thread({ writeLoop() }, "aoa-write").apply { isDaemon = true; start() }
+    }
+
+    /** 等读/写线程真正退出（有上限，绝不无限等待 UI/轮询线程）。 */
+    private fun joinLoops(timeoutMs: Long) {
+        val self = Thread.currentThread()
+        for (t in listOfNotNull(readThread, writeThread)) {
+            if (t === self || !t.isAlive) continue
+            try {
+                t.join(timeoutMs)
+            } catch (_: InterruptedException) {
+            }
+        }
+        readThread = null
+        writeThread = null
     }
 
     private fun readLoop() {
