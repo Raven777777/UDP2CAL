@@ -49,6 +49,9 @@ pub const PORT_PEER: u16 = 47557;
 
 const SELECT_FORWARD: u8 = 0;
 const SELECT_REVERSE: u8 = 1;
+/// 控制指令（手机侧隧道拦截，不再转给 UDP）：
+/// 负载 = [SELECT_CONTROL, cmd]，cmd 1 = 开始采集，0 = 停止采集
+const SELECT_CONTROL: u8 = 2;
 
 /// 两台机器上 selector 的取值规则必须一致：目的端口是反向口 → 1，否则 → 0。
 pub fn selector_for_dst(dst_port: u16) -> u8 {
@@ -76,11 +79,26 @@ pub struct TunnelHandle {
     stop: Arc<AtomicBool>,
     pub stats: Arc<TunnelStats>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// 控制帧要走同一条 bulk 通道；libusb 句柄是线程安全的，
+    /// 与上行线程并发写不会打乱分帧（每次 write_bulk 是一整个帧）。
+    link: Arc<AoaLink>,
 }
 
 impl TunnelHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// 给手机端发一条控制指令：1 = 开始采集，0 = 停止采集。
+    ///
+    /// 用途：USB 链路就绪后，Windows 点「启动」可以直接把安卓端也叫起来，
+    /// 用户不用再去手机上点一次「启动」。
+    pub fn send_control(&self, cmd: u8) -> Result<(), String> {
+        let mut wire = Vec::with_capacity(4);
+        if !crate::usb::frame::encode_into(&[SELECT_CONTROL, cmd], &mut wire) {
+            return Err("控制帧编码失败".into());
+        }
+        self.link.write(&wire, Duration::from_millis(300)).map(|_| ())
     }
 }
 
@@ -241,6 +259,7 @@ pub fn spawn(link: Arc<AoaLink>, app_listen_port: u16) -> Result<TunnelHandle, S
         stop,
         stats,
         threads,
+        link,
     })
 }
 

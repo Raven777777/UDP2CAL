@@ -3,6 +3,7 @@ package com.udp2cal.app.usb
 import android.content.Context
 import android.util.Log
 import com.udp2cal.app.Prefs
+import com.udp2cal.app.service.CaptureService
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -35,8 +36,12 @@ object AoaTunnel {
     private const val TAG = "UDP2CAL/AoaTunnel"
     private const val SELECT_FORWARD = 0
     private const val SELECT_REVERSE = 1
+    /** 控制帧（不转给 UDP）：负载 = [selector, cmd]，cmd 1=开始采集、0=停止采集 */
+    private const val SELECT_CONTROL = 2
 
     @Volatile private var link: AoaLink? = null
+    /** 控制帧要拉起前台服务，需要 application context */
+    @Volatile private var appContext: Context? = null
     @Volatile private var udp: DatagramSocket? = null
 
     /** App 正向套接字的源地址：ACK/控制回包必须回到这里（否则 ACK 收不到） */
@@ -67,6 +72,7 @@ object AoaTunnel {
             return
         }
         udp = socket
+        appContext = ctx.applicationContext
         AoaDebugLog.init(ctx)
         AoaDebugLog.log("tunnel bind 127.0.0.1:$PORT_APP ok, rev=$PORT_REV")
 
@@ -171,6 +177,18 @@ object AoaTunnel {
         if (frame.size < 2) return
         downPackets++
         val selector = frame[0].toInt()
+        if (selector == SELECT_CONTROL) {
+            // Windows 端在「启动」时下发，让手机端直接进入采集态
+            val cmd = frame[1].toInt()
+            AoaDebugLog.log("control cmd=$cmd")
+            val ctx = appContext ?: return
+            when (cmd) {
+                1 -> CaptureService.autoStart(ctx)
+                0 -> CaptureService.autoStop(ctx)
+                else -> Log.w(TAG, "未知控制指令 $cmd")
+            }
+            return
+        }
         val data = frame.copyOfRange(1, frame.size)
         val target: SocketAddress = if (selector == SELECT_REVERSE) {
             InetSocketAddress(InetAddress.getLoopbackAddress(), PORT_REV)

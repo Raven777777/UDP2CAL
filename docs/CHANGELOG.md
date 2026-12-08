@@ -5,7 +5,11 @@
 
 ---
 
-## 未发布 — 2026-12-08 · USB（AOA）链路：免 Wi-Fi 的有线传输
+## v1.5.5 — 2026-12-08 · USB（AOA）链路：免 Wi-Fi 的有线传输
+
+> 本版包含三项此前记在"未发布"下的改动：USB 链路、Opus 源码移出版本库、v7a 链接修复。
+
+### USB（AOA）链路
 
 一条完整的新传输通道：手机与电脑用数据线直连，音频走 USB Bulk，**完全不需要 Wi-Fi**。
 设计上把 USB 伪装成一条 loopback UDP 链路，`ForwardLink` / `ReverseLink` /
@@ -15,15 +19,18 @@
   PnP 存在性探测）、`usb/frame.rs`（u16 长度前缀分帧）、`usb/tunnel.rs`（虚拟 UDP 隧道，
   端口 47555 App / 47556 反向 / 47557 身份）、`usb/driver.rs`（libwdi 内嵌装 WinUSB）
 - **驱动**：`vendor/libwdi` 内嵌 `libwdi.dll 1.5.1`（LGPL，运行期释放后动态加载）+
-  `scripts/get-libwdi.ps1` 可复现重建；一次 UAC 同时绑定当前设备接口并**预装**
+  `scripts/deps/build-libwdi.ps1` 可复现重建；一次 UAC 同时绑定当前设备接口并**预装**
   `18D1:2D00..2D05` 驱动包，配件模式出现时 PnP 自动匹配
 - **Android**：`usb/AoaLink.kt`（配件轮询、权限、u16 分帧读写线程、会话归属化释放）、
   `usb/AoaTunnel.kt`（loopback ↔ USB）、`usb/AoaDebugLog.kt`（AOA 模式下的落盘日志）；
   `UdpSender` 在 USB 模式下走 loopback 并跳过 Wi-Fi/蜂窝判定；设置页新增 USB 开关
 - **托盘**：USB 子菜单（开关用文字表达状态 + 安装驱动 + 状态副项），2 秒看门狗做拔插自愈；
   主窗口目标卡片显示 USB 徽标（如 `USB 已连接 · 2d00 81/01`）
+- **联动启动**：USB 链路就绪后，Windows 点「启动」会通过隧道下发控制帧
+  （selector=2，命令 1/0），安卓端 `CaptureService` 收到即自动开始/停止采集，
+  用户不必再在手机上点一次「启动」
 - **窗口/安卓文案**：三语补齐 `menu.usb*` / `usb.*` / `usb.chip_*`
-- **测试**：`scripts/aoatest/`（Python 探针 + 回显/吞吐脚本 + 最小回显 APK）与
+- **测试**：`tools/aoatest/`（Python 探针 + 回显/吞吐脚本 + 最小回显 APK）与
   Windows `aoa_selftest`（`--driver-check` / `--framed-echo` / `--kbps`）互为对照
 
 实机数据（iQOO Neo10 Pro+ ↔ Windows 11，Opus 384 kbps CBR / 10 ms）：
@@ -32,7 +39,7 @@
 30 s 零丢帧、RTT avg 0.99 ms（p95 3.08 ms）。从零装驱动（清空全部 WinUSB 绑定后）
 一次 UAC 即可连通。踩过的 12 个坑汇总见 [USB_LINK.md](USB_LINK.md) 第六节。
 
-## 未发布 — 2026-12-06 · Opus 源码移出版本库并自动拉取校验
+### Opus 源码移出版本库并自动拉取校验
 
 - `opus-src/` 不再入库（`.gitignore` 排除），仓库体积减少约 30 MB；
   首次构建由脚本从 xiph.org 下载 Opus 1.6.1，按固定 SHA256 校验后解包、自动应用 v7a 本地补丁。
@@ -40,7 +47,7 @@
 - Python 测试 76 项全过；真实下载/解包结果与旧 `opus-src/` 逐文件一致（忽略 CRLF），缓存复用不重复下载。
   细节见 [BUILD.md](BUILD.md)「Opus 源码共用」。
 
-## 未发布 — 2026-12-01 · armeabi-v7a 链接修复
+### armeabi-v7a 链接修复
 
 - 修复 32 位 Android（armeabi-v7a）构建在链接 `libopus_jni.so` 时因
   `undefined symbol: DNN_COMPUTE_LINEAR_IMPL` 失败：Opus 1.6.1 的
