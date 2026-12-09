@@ -58,8 +58,8 @@ enum TrayCommand {
     SetLanguage(String),
     /// 托盘请求切换 USB（AOA）链路开关（真正的状态由 app 决定）
     ToggleUsbLink,
-    /// 托盘请求安装 WinUSB 驱动（libwdi）
-    InstallUsbDriver,
+    /// 托盘请求「安装 / 卸载 USB 驱动」（动作由 app 按真实状态决定）
+    UsbDriverAction,
 }
 
 // 勾选态需要菜单项句柄；muda 的 CheckMenuItem 内部是 Rc（非 Send/Sync），
@@ -74,6 +74,9 @@ thread_local! {
     static USB_LINK_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
     static USB_STATUS_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
+        const { std::cell::RefCell::new(None) };
+    /// 「安装 / 卸载 USB 驱动」项：文案随驱动库真实状态切换。
+    static USB_DRIVER_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -90,6 +93,7 @@ pub(crate) fn install_tray(
     water_target_ms: u32,
     language: &str,
     usb_link: bool,
+    driver_installed: bool,
 ) -> Option<tray_icon::TrayIcon> {
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     let _ = TRAY_COMMANDS.set(tokio::sync::Mutex::new(receiver));
@@ -117,7 +121,7 @@ pub(crate) fn install_tray(
                 });
                 let _ = sender.try_send(TrayCommand::SetWaterTarget(ms));
             } else if event.id.0 == "usb-driver" {
-                let _ = sender.try_send(TrayCommand::InstallUsbDriver);
+                let _ = sender.try_send(TrayCommand::UsbDriverAction);
             } else if event.id.0 == "usb-link" {
                 // ⚠ 不要在这里读 is_checked() 再取反：muda 的 CheckMenuItem 被点击时
                 // 会**自己**翻转勾选态，我们再翻一次等于翻了两遍——结果是
@@ -132,7 +136,7 @@ pub(crate) fn install_tray(
         },
     ));
 
-    let menu = build_menu(water_target_ms, language, usb_link);
+    let menu = build_menu(water_target_ms, language, usb_link, driver_installed);
 
     let tray_icon_img = match tray_icon::Icon::from_rgba(icon_rgba, width, height) {
         Ok(icon) => icon,
@@ -159,7 +163,12 @@ pub(crate) fn install_tray(
     }
 }
 
-fn build_menu(water_target_ms: u32, language: &str, usb_link: bool) -> tray_icon::menu::Menu {
+fn build_menu(
+    water_target_ms: u32,
+    language: &str,
+    usb_link: bool,
+    driver_installed: bool,
+) -> tray_icon::menu::Menu {
     let tray_menu = tray_icon::menu::Menu::new();
     let delay_menu = tray_icon::menu::Submenu::with_id(
         "water-target-menu",
@@ -219,9 +228,11 @@ fn build_menu(water_target_ms: u32, language: &str, usb_link: bool) -> tray_icon
         .enabled(true)
         .build();
     let _ = usb_menu.append(&usb_link_item);
+    // 同一项两种文案：驱动库里没有本程序的包 → 安装；有 → 卸载。
+    // 文案只反映探测到的真实状态，不记「上次点了什么」。
     let usb_driver_item = tray_icon::menu::MenuItemBuilder::new()
         .id("usb-driver".into())
-        .text(i18n::t("menu.usb_driver"))
+        .text(usb_driver_label(driver_installed))
         .enabled(true)
         .build();
     let _ = usb_menu.append(&usb_driver_item);
@@ -233,6 +244,7 @@ fn build_menu(water_target_ms: u32, language: &str, usb_link: bool) -> tray_icon
     let _ = usb_menu.append(&usb_status_item);
     USB_LINK_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_link_item));
     USB_STATUS_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_status_item));
+    USB_DRIVER_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_driver_item));
     let _ = tray_menu.append(&usb_menu);
 
     let quit_item = tray_icon::menu::MenuItemBuilder::new()
@@ -246,8 +258,13 @@ fn build_menu(water_target_ms: u32, language: &str, usb_link: bool) -> tray_icon
 
 /// 语言切换后重建托盘菜单。托盘对象绑定在创建线程上；若当前线程没有它
 /// （理论上不会发生），主窗口仍会更新，菜单在下一次启动时使用新语言。
-pub(crate) fn refresh_menu(water_target_ms: u32, language: &str, usb_link: bool) {
-    let menu = build_menu(water_target_ms, language, usb_link);
+pub(crate) fn refresh_menu(
+    water_target_ms: u32,
+    language: &str,
+    usb_link: bool,
+    driver_installed: bool,
+) {
+    let menu = build_menu(water_target_ms, language, usb_link, driver_installed);
     TRAY_ICON.with(|slot| match slot.try_borrow() {
         Ok(slot) => match slot.as_ref() {
             Some(tray) => tray.set_menu(Some(Box::new(menu))),
@@ -276,6 +293,29 @@ pub(crate) fn set_usb_link_state(enabled: bool) {
             None => logf!("[Tray] USB 开关项同步跳过：菜单尚未创建"),
         },
         Err(_) => logf!("[Tray] USB 开关项同步跳过：状态被占用"),
+    });
+}
+
+/// 「安装 / 卸载 USB 驱动」项文案：由驱动库真实状态决定。
+fn usb_driver_label(installed: bool) -> String {
+    i18n::t(if installed {
+        "menu.usb_driver_uninstall"
+    } else {
+        "menu.usb_driver"
+    })
+}
+
+/// 同步驱动项文案（安装 / 卸载完成后、周期探测发现外部改动时调用）。
+pub(crate) fn set_usb_driver_state(installed: bool) {
+    USB_DRIVER_ITEM.with(|slot| match slot.try_borrow() {
+        Ok(slot) => match slot.as_ref() {
+            Some(item) => {
+                item.set_text(usb_driver_label(installed));
+                logf!("[Tray] USB 驱动项已同步: installed = {installed}");
+            }
+            None => logf!("[Tray] USB 驱动项同步跳过：菜单尚未创建"),
+        },
+        Err(_) => logf!("[Tray] USB 驱动项同步跳过：状态被占用"),
     });
 }
 
@@ -506,7 +546,7 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
                     TrayCommand::SetWaterTarget(ms) => Message::SetWaterTarget(ms),
                     TrayCommand::SetLanguage(code) => Message::SetLanguage(code),
                     TrayCommand::ToggleUsbLink => Message::ToggleUsbLink,
-                    TrayCommand::InstallUsbDriver => Message::InstallUsbDriver,
+                    TrayCommand::UsbDriverAction => Message::UsbDriverAction,
                 };
                 // 托盘事件是可重复的用户点击：UI 卡住时丢一次点击比阻塞托盘
                 // 线程好；仅接收端已退出才退出转发循环。

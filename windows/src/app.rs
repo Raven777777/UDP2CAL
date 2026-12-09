@@ -40,10 +40,12 @@ pub(crate) enum Message {
     ToggleUsbLink,
     /// USB 链路的异步状态回报（握手在阻塞线程里跑）
     UsbState(usb::aoa::LinkState),
-    /// 托盘请求安装 WinUSB 驱动
-    InstallUsbDriver,
-    /// 驱动安装结果（Ok = 枚举数与每台设备的尝试结果）
-    UsbDriverReport(Result<usb::driver::InstallSummary, String>),
+    /// 托盘点击「安装 / 卸载 USB 驱动」：动作由 app 按探测到的真实状态决定
+    UsbDriverAction,
+    /// 驱动操作的结论（安装 / 卸载共用；文案只描述"刚才发生了什么"）
+    UsbDriverReport(Result<usb::driver::DriverReport, String>),
+    /// 驱动库痕迹探测结果（None = 本轮不可信，保留上一次状态）
+    DriverState(Option<bool>),
     StatusUpdate(StatusInfo),
     Disconnected,
     /// 引擎级失败（监听失败 / 音频初始化失败）：必须回到停止态并把原因显示出来
@@ -112,6 +114,10 @@ pub(crate) struct AppState {
     pub(crate) usb_state: usb::aoa::LinkState,
     /// USB 隧道（链路就绪时存在；Drop 会停线程）
     pub(crate) usb_tunnel: Option<usb::tunnel::TunnelHandle>,
+    /// 驱动库里是否还有本程序装的包——菜单「安装 / 卸载 USB 驱动」文案的唯一依据
+    pub(crate) driver_installed: bool,
+    /// 驱动操作进行中：此间忽略链路回报，避免刚释放的设备又被抢回去
+    pub(crate) driver_busy: bool,
 }
 
 pub(crate) fn run() -> Result<(), iced::Error> {
@@ -173,6 +179,18 @@ pub(crate) fn run() -> Result<(), iced::Error> {
     net::start_broadcast_state_machine(Arc::clone(&session));
     session::init_audio_worker(Arc::clone(&session));
 
+    // 驱动库痕迹：菜单「安装 / 卸载 USB 驱动」的文案由它决定。
+    // 探测只读（非提升也能跑），失败按"未安装"处理——最坏情况是多弹一次 UAC。
+    let driver_footprint = usb::driver::probe();
+    match &driver_footprint.error {
+        Some(e) => logf!("[USB/Driver] 驱动库探测失败: {e}"),
+        None => logf!(
+            "[USB/Driver] 驱动库中本程序的包: {} 个",
+            driver_footprint.count()
+        ),
+    }
+    let driver_installed = driver_footprint.installed();
+
     // 初始化图标
     let (icon_rgba, w, h) = tray::load_icon_rgba();
 
@@ -184,6 +202,7 @@ pub(crate) fn run() -> Result<(), iced::Error> {
         startup_cfg.resolved_water_target_ms(),
         &startup_cfg.language,
         startup_cfg.usb_link != 0,
+        driver_installed,
     );
     let tray_ok = tray_icon.is_some();
     if !tray_ok {
@@ -237,6 +256,8 @@ pub(crate) fn run() -> Result<(), iced::Error> {
                 usb_link: usb_link_enabled,
                 usb_state: usb::aoa::LinkState::Disabled,
                 usb_tunnel: None,
+                driver_installed,
+                driver_busy: false,
             };
             // 无人值守启动：UDP2CAL_AUTOSTART=1 时直接进入运行态（自动化测试 /
             // 托盘常驻场景），等价于用户点一次"开始"。核心态与 UI 消息路径一致。
@@ -313,6 +334,65 @@ fn usb_status_text(state: &usb::aoa::LinkState) -> String {
         S::NoDriver => i18n::t("usb.no_driver"),
         S::Failed(err) => i18n::tf("usb.failed", &[("err", err)]),
     }
+}
+
+/// 在后台线程执行一次驱动操作（已提权路径直接执行）。
+fn run_driver_op(op: usb::driver::Op) -> Result<usb::driver::DriverReport, String> {
+    match op {
+        usb::driver::Op::Install => usb::driver::Libwdi::load()
+            .map(|lib| lib.install_winusb_for_android(3, Duration::from_secs(4)).report()),
+        usb::driver::Op::Uninstall => usb::driver::uninstall().map(|summary| summary.report()),
+    }
+}
+
+/// 等提权子进程把结果写进结果文件。
+///
+/// `ShellExecuteW` 拿不到子进程输出，结果只能靠文件回传；`requested_at`
+/// 保证读到的不是上一次留下的结果（重启前已清空文件，这里是双保险）。
+async fn wait_driver_result(requested_at: u64) -> Result<usb::driver::DriverReport, String> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if let Some((ts, report)) = usb::driver::read_result()
+            && ts >= requested_at
+        {
+            return Ok(report);
+        }
+        if Instant::now() > deadline {
+            return Err(i18n::t("usb.driver_result_timeout"));
+        }
+    }
+}
+
+/// 重新探测驱动库状态。放在后台线程：`pnputil /enum-drivers` 要一两百毫秒，
+/// 不能让 UI 线程等它。
+fn probe_driver_state() -> Task<Message> {
+    Task::perform(
+        tokio::task::spawn_blocking(|| usb::driver::probe().installed()),
+        |result| Message::DriverState(result.ok()),
+    )
+}
+
+/// 驱动库痕迹的周期探测：用户可能用 pnputil / 别的工具在外部增删驱动，
+/// 菜单文案必须跟着真实状态走。只读文件仓目录，几毫秒，不调 pnputil。
+fn driver_watch_stream(_key: &&'static str) -> impl iced::futures::Stream<Item = Message> + use<> {
+    iced::stream::channel(
+        2,
+        |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                // 目录读不到就跳过本轮（权限收紧等），保留上一次状态
+                let Some(installed) = usb::driver::quick_installed() else {
+                    continue;
+                };
+                if let Err(e) = output.try_send(Message::DriverState(Some(installed)))
+                    && e.is_disconnected()
+                {
+                    break;
+                }
+            }
+        },
+    )
 }
 
 /// USB 链路看门狗：启用 USB 时每 2 秒确认配件设备是否还在。
@@ -424,6 +504,144 @@ impl AppState {
         self.last_level_db = -60.0;
     }
 
+    /// 托盘「安装 / 卸载 USB 驱动」：动作由探测到的真实状态决定。
+    /// 菜单文字只是显示，绝不反过来当状态用。
+    fn usb_driver_action(&mut self) -> Task<Message> {
+        if self.driver_busy {
+            logf!("[USB/Driver] 忽略点击：上一次驱动操作还在进行");
+            let text = i18n::t("usb.driver_busy");
+            tray::set_usb_status(&text);
+            self.notice = text;
+            self.notice_level = NoticeLevel::Info;
+            return Task::none();
+        }
+        let op = if self.driver_installed {
+            usb::driver::Op::Uninstall
+        } else {
+            usb::driver::Op::Install
+        };
+        self.start_driver_op(op)
+    }
+
+    /// 安装 / 卸载的公共前半段：先释放设备，再提权执行。
+    fn start_driver_op(&mut self, op: usb::driver::Op) -> Task<Message> {
+        // 必须先释放设备：libusb 句柄占着时 pnputil 会拒绝卸载；
+        // 安装同理，设备被占着绑定会失败。关链路也顺手停掉看门狗。
+        if self.usb_link {
+            logf!("[USB/Driver] 先停用 USB 链路以释放设备");
+            let _ = self.update(Message::SetUsbLink(false));
+        }
+        self.driver_busy = true;
+        let running = i18n::t(match op {
+            usb::driver::Op::Install => "usb.driver_running",
+            usb::driver::Op::Uninstall => "usb.driver_uninstalling",
+        });
+        logf!("[USB/Driver] 开始 {}：{running}", op.name());
+        tray::set_usb_status(&running);
+        self.notice = running;
+        self.notice_level = NoticeLevel::Info;
+
+        if usb::driver::is_elevated() {
+            logf!("[USB/Driver] 已提权，直接在本进程执行");
+            return Task::perform(tokio::task::spawn_blocking(move || run_driver_op(op)), |result| {
+                Message::UsbDriverReport(match result {
+                    Ok(result) => result,
+                    Err(e) => Err(format!("驱动线程异常: {e}")),
+                })
+            });
+        }
+
+        // 需要提权：以 runas 重启自身；ShellExecuteW 拿不到子进程输出，
+        // 结果只能靠落盘文件回传（重启前先清空，避免读到上一次的"成功"）。
+        usb::driver::clear_result();
+        let requested_at = usb::driver::now_secs();
+        match usb::driver::relaunch_elevated(op.cli_arg()) {
+            Ok(()) => {
+                logf!("[USB/Driver] 已请求提权执行 {}（UAC）", op.name());
+                let text = i18n::t(match op {
+                    usb::driver::Op::Install => "usb.driver_uac",
+                    usb::driver::Op::Uninstall => "usb.driver_uninstall_uac",
+                });
+                tray::set_usb_status(&text);
+                self.notice = text;
+                self.notice_level = NoticeLevel::Info;
+                Task::perform(wait_driver_result(requested_at), Message::UsbDriverReport)
+            }
+            Err(e) => {
+                self.driver_busy = false;
+                logf!("[USB/Driver] 提权失败: {e}");
+                self.notice = i18n::tf("usb.failed", &[("err", &e)]);
+                self.notice_level = NoticeLevel::Error;
+                probe_driver_state()
+            }
+        }
+    }
+
+    fn set_driver_installed(&mut self, installed: bool) {
+        if self.driver_installed == installed {
+            return;
+        }
+        logf!(
+            "[USB/Driver] 驱动库状态变化: {} -> {}",
+            self.driver_installed,
+            installed
+        );
+        self.driver_installed = installed;
+        tray::set_usb_driver_state(installed);
+    }
+
+    /// 操作结论 → 提示文案（描述"刚才发生了什么"；菜单文字另由真实状态决定）。
+    fn driver_report_text(&self, report: &usb::driver::DriverReport) -> (String, NoticeLevel) {
+        use usb::driver::Op;
+        match report.op {
+            Op::Install => {
+                if report.ok == 0 && report.failed == 0 {
+                    // 有设备但都已绑定 ≠ 没插手机：文案必须区分，否则用户会以为驱动没装上
+                    if report.seen > 0 {
+                        let seen = report.seen.to_string();
+                        return (
+                            i18n::tf("usb.driver_all_bound", &[("seen", &seen)]),
+                            NoticeLevel::Info,
+                        );
+                    }
+                    return (i18n::t("usb.driver_none"), NoticeLevel::Error);
+                }
+                let ok = report.ok.to_string();
+                let total = (report.ok + report.failed).to_string();
+                (
+                    i18n::tf("usb.driver_done", &[("ok", &ok), ("total", &total)]),
+                    if report.failed == 0 {
+                        NoticeLevel::Info
+                    } else {
+                        NoticeLevel::Error
+                    },
+                )
+            }
+            Op::Uninstall => {
+                if report.ok == 0 && report.failed == 0 {
+                    return (i18n::t("usb.driver_nothing_to_remove"), NoticeLevel::Info);
+                }
+                if report.failed == 0 {
+                    let n = report.ok.to_string();
+                    (
+                        i18n::tf("usb.driver_uninstalled", &[("n", &n)]),
+                        NoticeLevel::Info,
+                    )
+                } else {
+                    let ok = report.ok.to_string();
+                    let failed = report.failed.to_string();
+                    (
+                        i18n::tf(
+                            "usb.driver_uninstall_partial",
+                            &[("ok", &ok), ("failed", &failed)],
+                        ),
+                        NoticeLevel::Error,
+                    )
+                }
+            }
+        }
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::IpChanged(s) => {
@@ -486,6 +704,7 @@ impl AppState {
                     self.config.resolved_water_target_ms(),
                     &self.config.language,
                     self.usb_link,
+                    self.driver_installed,
                 );
                 Task::none()
             }
@@ -517,6 +736,18 @@ impl AppState {
                 usb_probe_task()
             }
             Message::UsbState(state) => {
+                // 驱动操作期间不接受链路回报：安装/卸载会让设备重枚举，
+                // 此时拉起握手等于把刚释放的设备又抢回来（pnputil 会报 in use）。
+                if self.driver_busy {
+                    logf!("[USB] 驱动操作进行中，忽略链路状态回报");
+                    return Task::none();
+                }
+                // 迟到的握手回报：链路已经关了（可能是驱动操作刚把设备释放掉），
+                // 此时再拉起隧道会让"已停用"的链路偷偷跑起来。
+                if !self.usb_link && !matches!(state, usb::aoa::LinkState::Disabled) {
+                    logf!("[USB] 链路已停用，丢弃迟到的状态回报");
+                    return Task::none();
+                }
                 let text = usb_status_text(&state);
                 logf!("[USB] {text}");
                 tray::set_usb_status(&text);
@@ -560,91 +791,40 @@ impl AppState {
                 self.usb_state = state;
                 Task::none()
             }
-            Message::InstallUsbDriver => {
-                if usb::driver::is_elevated() {
-                    logf!("[USB/Driver] 已在提升权限的进程里，直接安装");
-                    tray::set_usb_status(&i18n::t("usb.driver_running"));
-                    Task::perform(
-                        tokio::task::spawn_blocking(|| {
-                            usb::driver::Libwdi::load().map(|lib| {
-                                lib.install_winusb_for_android(3, Duration::from_secs(4))
-                            })
-                        }),
-                        |result| {
-                            Message::UsbDriverReport(match result {
-                                Ok(Ok(summary)) => Ok(summary),
-                                Ok(Err(e)) => Err(e),
-                                Err(e) => Err(format!("驱动安装线程异常: {e}")),
-                            })
-                        },
-                    )
-                } else {
-                    // 安装驱动必须提权：把自己以 runas 重启成子进程执行
-                    match usb::driver::relaunch_elevated() {
-                        Ok(()) => {
-                            logf!("[USB/Driver] 已请求提权安装（UAC）");
-                            let text = i18n::t("usb.driver_uac");
-                            tray::set_usb_status(&text);
-                            self.notice = text;
-                            self.notice_level = NoticeLevel::Info;
-                        }
-                        Err(e) => {
-                            logf!("[USB/Driver] 提权失败: {e}");
-                            self.notice = i18n::tf("usb.failed", &[("err", &e)]);
-                            self.notice_level = NoticeLevel::Error;
-                        }
-                    }
-                    Task::none()
+            Message::UsbDriverAction => self.usb_driver_action(),
+            Message::DriverState(installed) => {
+                // 驱动操作进行中不采信周期探测：删到一半会让菜单文案乱跳
+                if !self.driver_busy && let Some(installed) = installed {
+                    self.set_driver_installed(installed);
                 }
+                Task::none()
             }
             Message::UsbDriverReport(report) => {
+                self.driver_busy = false;
                 match report {
-                    Ok(summary) if !summary.outcomes.is_empty() => {
-                        let ok = summary.outcomes.iter().filter(|o| o.ok).count();
-                        for item in &summary.outcomes {
-                            logf!(
-                                "[USB/Driver] {} -> {} ({})",
-                                item.target,
-                                item.ok,
-                                item.detail
-                            );
+                    Ok(report) => {
+                        for detail in &report.details {
+                            logf!("[USB/Driver] {detail}");
                         }
-                        let (ok_s, total_s) =
-                            (ok.to_string(), summary.outcomes.len().to_string());
-                        let text = i18n::tf("usb.driver_done", &[("ok", &ok_s), ("total", &total_s)]);
-                        tray::set_usb_status(&text);
-                        self.notice = text;
-                        self.notice_level = if ok == summary.outcomes.len() {
-                            NoticeLevel::Info
-                        } else {
-                            NoticeLevel::Error
-                        };
-                    }
-                    Ok(summary) => {
-                        // 有设备但都已绑定 ≠ 没插手机：文案必须区分，否则用户会以为驱动没装上
-                        let seen_s = summary.seen.to_string();
-                        let (key, level) = if summary.all_bound() {
-                            logf!(
-                                "[USB/Driver] 枚举到 {} 个安卓接口，全部已绑定 WinUSB",
-                                summary.seen
-                            );
-                            ("usb.driver_all_bound", NoticeLevel::Info)
-                        } else {
-                            logf!("[USB/Driver] 未发现安卓设备");
-                            ("usb.driver_none", NoticeLevel::Error)
-                        };
-                        let text = i18n::tf(key, &[("seen", &seen_s)]);
+                        logf!(
+                            "[USB/Driver] {} 结束: ok={} failed={}",
+                            report.op.name(),
+                            report.ok,
+                            report.failed
+                        );
+                        let (text, level) = self.driver_report_text(&report);
                         tray::set_usb_status(&text);
                         self.notice = text;
                         self.notice_level = level;
                     }
                     Err(e) => {
-                        logf!("[USB/Driver] 安装失败: {e}");
+                        logf!("[USB/Driver] 操作失败: {e}");
                         self.notice = i18n::tf("usb.failed", &[("err", &e)]);
                         self.notice_level = NoticeLevel::Error;
                     }
                 }
-                Task::none()
+                // 文案以驱动库的真实状态收尾，不记忆"刚才做了什么"
+                probe_driver_state()
             }
             Message::ToggleRunning => {
                 if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
@@ -928,6 +1108,8 @@ impl AppState {
             Subscription::run_with("show-request", |_| tray::show_request_stream()),
             // 键用 usb_link：勾选状态变化时 iced 会重建这条流
             Subscription::run_with(self.usb_link, usb_watch_stream),
+            // 驱动库状态的周期探测（外部增删也能反映到菜单文案）
+            Subscription::run_with("driver-watch", driver_watch_stream),
         ];
 
         if self.is_running {
