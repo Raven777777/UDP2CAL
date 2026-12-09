@@ -6,8 +6,10 @@
 //! DLL 以 `include_bytes!` 内嵌，运行时释放到 `%LOCALAPPDATA%\UDP2CAL\libwdi.dll`
 //! 再 `LoadLibraryW`——这样发布物仍是单文件（LGPL 要求可替换，见 vendor/libwdi/README.md）。
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::PathBuf;
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -116,11 +118,200 @@ pub struct InstallOutcome {
     pub detail: String,
 }
 
-fn dll_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
+/// 本程序生成的 INF 文件名前缀——驱动库条目的识别指纹。
+///
+/// 卸载靠它和 `pnputil /enum-drivers` 的 `Original Name` 精确匹配，
+/// 不需要维护"装过什么"的清单，因此对手动 pnputil、旧版本、别的工具都成立。
+pub const INF_PREFIX: &str = "udp2cal_";
+
+/// 逐设备绑定用的固定 INF 名（安装与预装共用这套命名）。
+const WUSB_INF: &str = "udp2cal_winusb.inf";
+
+fn local_app_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("UDP2CAL").join("libwdi.dll")
+        .unwrap_or_else(std::env::temp_dir)
+        .join("UDP2CAL")
+}
+
+fn dll_path() -> PathBuf {
+    local_app_dir().join("libwdi.dll")
+}
+
+/// 生成 INF/CAT 的工作目录（本程序独占，卸载时整体删除）。
+fn work_dir() -> PathBuf {
+    std::env::temp_dir().join("UDP2CAL_libwdi")
+}
+
+fn system_root() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// `pnputil` 绝对路径。
+///
+/// ⚠ 必须绝对路径：本程序会把自己以管理员身份重启去调它，按名调用会让
+/// PATH/CWD 劫持变成"以管理员权限执行任意程序"。
+fn pnputil_path() -> PathBuf {
+    system_root().join("System32").join("pnputil.exe")
+}
+
+/// 驱动库文件仓目录：`udp2cal_*` 子目录存在 == 我们的包还在。
+fn driver_store_repository() -> PathBuf {
+    system_root()
+        .join("System32")
+        .join("DriverStore")
+        .join("FileRepository")
+}
+
+/// GUI 子系统进程默认会给子控制台程序开一个窗口，
+/// 每次探测都闪一下黑框是不可接受的。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn run_pnputil(args: &[&OsStr]) -> std::io::Result<Output> {
+    Command::new(pnputil_path())
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+/// 驱动库里的一条发布包记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageEntry {
+    /// 发布名（`oemNN.inf`），删除时用它
+    pub published: String,
+    /// 原始 INF 名（`udp2cal_*.inf`），识别指纹
+    pub original: String,
+}
+
+/// 本程序在驱动库里的痕迹。`error` 有值时 `packages` 不可信（按"未安装"处理）。
+#[derive(Debug, Clone, Default)]
+pub struct Footprint {
+    pub packages: Vec<PackageEntry>,
+    pub error: Option<String>,
+}
+
+impl Footprint {
+    pub fn installed(&self) -> bool {
+        !self.packages.is_empty()
+    }
+
+    pub fn count(&self) -> usize {
+        self.packages.len()
+    }
+
+    /// 某个原始 INF 是否已经在驱动库里（安装侧据此跳过重复预装）
+    pub fn has_original(&self, inf: &str) -> bool {
+        self.packages
+            .iter()
+            .any(|p| p.original.eq_ignore_ascii_case(inf))
+    }
+}
+
+/// 完整探测（`pnputil /enum-drivers`）：拿到发布名，可直接用于卸载。
+///
+/// 非提升权限即可运行（实测），因此"菜单文案"和"卸载动作"可以分开：
+/// 只有真正删除才需要 UAC。
+pub fn probe() -> Footprint {
+    match enumerate() {
+        Ok(packages) => Footprint {
+            packages,
+            error: None,
+        },
+        Err(e) => Footprint {
+            packages: Vec::new(),
+            error: Some(e),
+        },
+    }
+}
+
+/// 快速探测：只读文件仓目录，几毫秒。给周期轮询用（探测结果只需 bool）。
+/// `None` = 目录不可读，调用方应保留上一次的状态。
+pub fn quick_installed() -> Option<bool> {
+    let dir = std::fs::read_dir(driver_store_repository()).ok()?;
+    Some(dir.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(INF_PREFIX)
+    }))
+}
+
+fn enumerate() -> Result<Vec<PackageEntry>, String> {
+    let out =
+        run_pnputil(&[OsStr::new("/enum-drivers")]).map_err(|e| format!("调用 pnputil 失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "pnputil /enum-drivers 退出码 {:?}",
+            out.status.code()
+        ));
+    }
+    // pnputil 的标签随系统语言变化，值始终是 ASCII 的 `*.inf`；
+    // 非 UTF-8 字节（中文标签）会被替换掉，不影响我们关心的字段。
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_enum(&text)
+        .into_iter()
+        .filter(|p| p.original.to_ascii_lowercase().starts_with(INF_PREFIX))
+        .collect())
+}
+
+/// 解析 `/enum-drivers` 的文本输出。
+///
+/// 不认标签（`Published Name:` / `发布名称:` 都可能），只认每个块里的
+/// `*.inf` 令牌：块内第一个是发布名，第二个是原始名。空行分块，块内顺序固定。
+fn parse_enum(text: &str) -> Vec<PackageEntry> {
+    fn flush(
+        published: &mut Option<String>,
+        original: &mut Option<String>,
+        out: &mut Vec<PackageEntry>,
+    ) {
+        if let Some(published) = published.take() {
+            out.push(PackageEntry {
+                published,
+                original: original.take().unwrap_or_default(),
+            });
+        } else {
+            // 没有发布名的块不是驱动包记录，丢弃
+            let _ = original.take();
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut published = None;
+    let mut original = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            flush(&mut published, &mut original, &mut out);
+            continue;
+        }
+        let Some(token) = line.split_whitespace().last() else {
+            continue;
+        };
+        if !is_inf_token(token) {
+            continue;
+        }
+        if published.is_none() {
+            published = Some(token.to_string());
+        } else if original.is_none() {
+            original = Some(token.to_string());
+        }
+    }
+    flush(&mut published, &mut original, &mut out);
+    out
+}
+
+fn is_inf_token(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".inf") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// 把内嵌 DLL 释放到磁盘（内容不同才重写，避免每次都碰杀软）。
@@ -245,7 +436,7 @@ impl Libwdi {
         }
         // 最后一件事：把 18D1:2D00..2D05 的驱动包预装进驱动库，
         // 这样手机被切到配件模式时 PnP 会自动绑定，不需要"再点一次安装"
-        let work_dir = std::env::temp_dir().join("UDP2CAL_libwdi");
+        let work_dir = work_dir();
         let _ = std::fs::create_dir_all(&work_dir);
         summary.outcomes.extend(self.prestage_aoa(&work_dir));
         summary
@@ -259,7 +450,7 @@ impl Libwdi {
     ///
     /// 解法：现在就用 libwdi 生成对应硬件 ID 的 INF/CAT，再用 pnputil 放进驱动库；
     /// 等设备真正出现时 PnP 会自动匹配，从零安装因此只需要一次 UAC。
-    pub fn prestage_aoa(&self, work_dir: &std::path::Path) -> Vec<InstallOutcome> {
+    pub fn prestage_aoa(&self, work_dir: &Path) -> Vec<InstallOutcome> {
         let mut outcomes = Vec::new();
         let dir = work_dir.to_string_lossy().to_string();
         let Ok(dir_c) = CString::new(dir.clone()) else {
@@ -312,11 +503,11 @@ impl Libwdi {
                 continue;
             }
             let inf_path = std::path::Path::new(&dir).join(inf_name.to_string_lossy().as_ref());
-            let output = std::process::Command::new("pnputil")
-                .arg("/add-driver")
-                .arg(&inf_path)
-                .arg("/install")
-                .output();
+            let output = run_pnputil(&[
+                OsStr::new("/add-driver"),
+                inf_path.as_os_str(),
+                OsStr::new("/install"),
+            ]);
             let ok = output.as_ref().map(|o| o.status.success()).unwrap_or(false);
             let detail = match &output {
                 Ok(o) => {
@@ -348,9 +539,9 @@ impl Libwdi {
             return None;
         }
 
-        let work_dir = std::env::temp_dir().join("UDP2CAL_libwdi");
+        let work_dir = work_dir();
         let _ = std::fs::create_dir_all(&work_dir);
-        let inf_name = CString::new("udp2cal_winusb.inf").unwrap();
+        let inf_name = CString::new(WUSB_INF).unwrap();
         let mut outcomes = Vec::new();
         let mut seen = 0usize;
 
@@ -380,7 +571,7 @@ impl Libwdi {
         Some((seen, outcomes))
     }
 
-    fn install_one(&self, info: &WdiDeviceInfo, work_dir: &std::path::Path, inf_name: &CStr) -> InstallOutcome {
+    fn install_one(&self, info: &WdiDeviceInfo, work_dir: &Path, inf_name: &CStr) -> InstallOutcome {
         let target = format!(
             "{:04x}:{:04x}{} ({})",
             info.vid,
@@ -565,5 +756,78 @@ fn show_message(title: &str, text: &str, error: bool) {
             PCWSTR::from_raw(title_w.as_ptr()),
             MB_OK | icon,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 真实 `pnputil /enum-drivers` 输出的节选（块之间空行分隔）。
+    const SAMPLE: &str = r#"Microsoft PnP Utility
+
+Published Name:     oem118.inf
+Original Name:      udp2cal_aoa_2d00.inf
+Provider Name:      libwdi
+Class Name:         USBDevice
+Class GUID:         {88bae032-5a81-49f0-bc3d-a4ff138216d6}
+Driver Version:     12/08/2026 0.0.0.0
+Signer Name:        USB\VID_18D1&PID_2D00 (libwdi autogenerated)
+Attributes:         Legacy
+WHCP Version:       Unknown
+
+Published Name:     oem5.inf
+Original Name:      someother.inf
+Provider Name:      Contoso
+
+Published Name:     oem124.inf
+Original Name:      udp2cal_winusb.inf
+Provider Name:      libwdi
+"#;
+
+    #[test]
+    fn parse_enum_keeps_published_and_original_names() {
+        let all = parse_enum(SAMPLE);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].published, "oem118.inf");
+        assert_eq!(all[0].original, "udp2cal_aoa_2d00.inf");
+        assert_eq!(all[1].published, "oem5.inf");
+        assert_eq!(all[1].original, "someother.inf");
+        assert_eq!(all[2].published, "oem124.inf");
+        assert_eq!(all[2].original, "udp2cal_winusb.inf");
+    }
+
+    /// 标签随系统语言变化（中文 / 日文 / 英文都可能），解析只认 `*.inf` 值。
+    #[test]
+    fn parse_enum_ignores_localized_labels() {
+        let text = "发布名称:     oem7.inf\r\n原始名称:      udp2cal_winusb.inf\r\n提供程序名称:      libwdi\r\n\r\n";
+        let all = parse_enum(text);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].published, "oem7.inf");
+        assert_eq!(all[0].original, "udp2cal_winusb.inf");
+    }
+
+    #[test]
+    fn is_inf_token_accepts_only_inf_names() {
+        assert!(is_inf_token("oem118.inf"));
+        assert!(is_inf_token("udp2cal_aoa_2d00.inf"));
+        assert!(!is_inf_token("0.0.0.0"));
+        assert!(!is_inf_token(".inf"));
+        assert!(!is_inf_token("udp2cal.inf_amd64_1234"));
+        assert!(!is_inf_token("winusb.inf,"));
+    }
+
+    #[test]
+    fn footprint_matches_original_name_case_insensitively() {
+        let footprint = Footprint {
+            packages: parse_enum(SAMPLE)
+                .into_iter()
+                .filter(|p| p.original.starts_with(INF_PREFIX))
+                .collect(),
+            error: None,
+        };
+        assert_eq!(footprint.count(), 2);
+        assert!(footprint.has_original("UDP2CAL_AOA_2D00.INF"));
+        assert!(!footprint.has_original("udp2cal_aoa_2d01.inf"));
     }
 }
