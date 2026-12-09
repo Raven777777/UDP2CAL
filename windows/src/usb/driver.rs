@@ -593,23 +593,29 @@ type Sink = Box<dyn Fn(&Progress)>;
 thread_local! {
     /// 子进程里的进度窗：report() 同时更新它和进度文件。
     static PROGRESS_SINK: std::cell::RefCell<Option<Sink>> = const { std::cell::RefCell::new(None) };
-    /// 各步骤耗时（ms）。驱动安装是真慢，没有这些数字只能猜哪里慢。
-    static TIMINGS: std::cell::RefCell<Vec<(String, u128)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// 各步骤耗时（ms）。工作线程写、主线程收尾时读，所以不能放 thread_local。
+static TIMINGS: std::sync::Mutex<Vec<(String, u128)>> = std::sync::Mutex::new(Vec::new());
 
 fn record_timing(label: impl Into<String>, started: std::time::Instant) {
     let ms = started.elapsed().as_millis();
-    TIMINGS.with(|slot| slot.borrow_mut().push((label.into(), ms)));
+    if let Ok(mut timings) = TIMINGS.lock() {
+        timings.push((label.into(), ms));
+    }
 }
 
 /// 取走本进程记录的耗时明细（收尾时落盘）。
 fn take_timings() -> Vec<String> {
-    TIMINGS.with(|slot| {
-        slot.borrow_mut()
-            .drain(..)
-            .map(|(label, ms)| format!("{label}: {ms} ms"))
-            .collect()
-    })
+    TIMINGS
+        .lock()
+        .map(|mut timings| {
+            timings
+                .drain(..)
+                .map(|(label, ms)| format!("{label}: {ms} ms"))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn set_progress_sink(sink: Option<Sink>) {
@@ -1261,8 +1267,7 @@ pub fn relaunch_elevated(arg: &str) -> Result<(), String> {
 
 /// 提升后的子进程入口：装驱动 → 回传结果 → 弹框告知 → 退出。
 pub fn run_elevated_install_cli() {
-    begin_progress("UDP2CAL — USB 驱动安装", 4);
-    let (text, report) = match Libwdi::load() {
+    let (text, report) = run_with_progress("UDP2CAL — USB 驱动安装", 4, || match Libwdi::load() {
         Ok(lib) => {
             let summary = lib.install_winusb_for_android(3, Duration::from_secs(4));
             (install_text(&summary), summary.report())
@@ -1271,22 +1276,19 @@ pub fn run_elevated_install_cli() {
             format!("libwdi 不可用：{e}"),
             DriverReport::failed(Op::Install, &e),
         ),
-    };
-    end_progress();
+    });
     finish_cli(&text, &report);
 }
 
 /// 提升后的子进程入口：卸载本程序安装的驱动 → 回传结果 → 弹框告知 → 退出。
 pub fn run_elevated_uninstall_cli() {
-    begin_progress("UDP2CAL — 卸载 USB 驱动", 3);
-    let (text, report) = match uninstall() {
+    let (text, report) = run_with_progress("UDP2CAL — 卸载 USB 驱动", 3, || match uninstall() {
         Ok(summary) => (uninstall_text(&summary), summary.report()),
         Err(e) => (
             format!("卸载失败：{e}"),
             DriverReport::failed(Op::Uninstall, &e),
         ),
-    };
-    end_progress();
+    });
     finish_cli(&text, &report);
 }
 
@@ -1361,23 +1363,45 @@ fn uninstall_text(summary: &UninstallSummary) -> String {
     )
 }
 
-/// 显示进度窗并把它挂到 `report()` 上（`--quiet` 时不弹：脚本化场景）。
-fn begin_progress(title: &str, total: usize) {
-    if std::env::args().any(|a| a == "--quiet") {
-        return;
-    }
-    let Some(window) = crate::usb::progress::ProgressWindow::show(title, "准备中…", total) else {
-        return;
+/// 在工作线程里跑 `work`，主线程只负责进度窗与消息泵。
+///
+/// ⚠ 工作线程是硬要求：`wdi_install_driver` 一次要 39 s，跑在 UI 线程上
+/// 窗口会被 Windows 标成"未响应"，用户就以为程序卡死了。
+fn run_with_progress<T, F>(title: &str, total: usize, work: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let quiet = std::env::args().any(|a| a == "--quiet");
+    let window = if quiet {
+        None
+    } else {
+        crate::usb::progress::ProgressWindow::show(title, total)
     };
-    let cell = std::cell::RefCell::new(window);
-    set_progress_sink(Some(Box::new(move |progress: &Progress| {
-        cell.borrow_mut().update(progress.done, progress.total, &progress.text);
-    })));
-}
-
-/// 关掉进度窗（sink 里持有窗口，丢掉即销毁），随后由 `finish_cli` 弹结果框。
-fn end_progress() {
-    set_progress_sink(None);
+    let Some(window) = window else {
+        // 没有窗口（--quiet 或建窗失败）：照常干活，进度仍然写文件
+        return work();
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<Progress>();
+    let handle = std::thread::spawn(move || {
+        set_progress_sink(Some(Box::new(move |progress: &Progress| {
+            let _ = tx.send(progress.clone());
+        })));
+        let out = work();
+        set_progress_sink(None);
+        out
+    });
+    let started = Instant::now();
+    while !handle.is_finished() {
+        window.tick(&rx, started.elapsed());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    window.tick(&rx, started.elapsed());
+    drop(window);
+    match handle.join() {
+        Ok(out) => out,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// 子进程收尾：stderr / 日志文件 / 结果回传 / 弹框。
