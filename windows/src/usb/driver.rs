@@ -904,13 +904,28 @@ impl Libwdi {
             );
         }
         report(2, 4, "绑定手机接口…");
-        // 本次运行已经绑定成功的设备（vid, pid, mi）。
-        // 驱动库提交后设备会重枚举，下一轮枚举到的可能还是旧状态；
-        // 重复安装只会白签一次证书再建一个同名包（实测多出过第 3 个
-        // udp2cal_winusb.inf，而手机只有 2 个接口）。
-        let mut installed: Vec<(u16, u16, u8)> = Vec::new();
+        // 已经绑定过的手机（vid, pid）：一台手机只要有一个接口绑上 WinUSB，
+        // libusb 就能打开它（open_normal_mode 只取第一个能开的设备），
+        // 再绑第二个接口纯属白等——实测每绑一个接口 39 s，全花在 Windows 的
+        // PnP 驱动替换上（签名只有 350 ms）。
+        let mut bound_phones: Vec<(u16, u16)> = Vec::new();
+        // 先按"这台手机已经有接口绑上 WinUSB"判一遍：否则下次运行会把同一台
+        // 手机的第二个接口再绑一次（又是 39 s），而 libusb 根本用不到它。
+        if let Ok(rows) = self.snapshot() {
+            for row in rows {
+                if crate::usb::aoa::is_android_vid(row.vid)
+                    && !crate::usb::aoa::AOA_PIDS.contains(&row.pid)
+                    && is_winusb_driver(&row.driver)
+                {
+                    let phone = (row.vid, row.pid);
+                    if !bound_phones.contains(&phone) {
+                        bound_phones.push(phone);
+                    }
+                }
+            }
+        }
         for round in 0..rounds {
-            let Some((seen, outcomes)) = self.install_once(&mut installed) else {
+            let Some((seen, outcomes)) = self.install_once(&mut bound_phones) else {
                 break;
             };
             summary.seen = summary.seen.max(seen);
@@ -1060,7 +1075,7 @@ impl Libwdi {
 
     fn install_once(
         &self,
-        installed: &mut Vec<(u16, u16, u8)>,
+        bound_phones: &mut Vec<(u16, u16)>,
     ) -> Option<(usize, Vec<InstallOutcome>)> {
         let mut head: *mut WdiDeviceInfo = std::ptr::null_mut();
         let opts = WdiOptionsCreateList {
@@ -1090,22 +1105,24 @@ impl Libwdi {
             let next = info.next;
             if crate::usb::aoa::is_android_vid(info.vid) {
                 seen += 1;
+                // AOA 配件设备（18D1:2D0x）由预装包负责：预装包里已经有它的
+                // 硬件 ID，PnP 会自动匹配。旧实现在这里又逐设备装了一遍，
+                // 一次就是 39 s（日志里见过绑 18d1:2d00 的那一行）。
+                if crate::usb::aoa::AOA_PIDS.contains(&info.pid) {
+                    node = next;
+                    continue;
+                }
                 let driver = unsafe { cstr(info.driver) };
-                let hwid = unsafe { cstr(info.hardware_id) };
-                // 已经绑过 libusb 系驱动就别重复装（重复装会反复弹 UAC）
-                let already = {
-                    let d = driver.to_ascii_lowercase();
-                    d.contains("winusb") || d.contains("libusb")
-                };
-                let key = (info.vid, info.pid, info.mi);
-                if !already && !installed.contains(&key) {
+                let phone = (info.vid, info.pid);
+                // 已经绑过 WinUSB 的设备不重复装；一台手机只要有一个接口绑上，
+                // 就不再绑它的其余接口（libusb 只需要一个能打开的句柄）。
+                if !is_winusb_driver(&driver) && !bound_phones.contains(&phone) {
                     let outcome = self.install_one(info, &work_dir, &inf_name);
                     if outcome.ok {
-                        installed.push(key);
+                        bound_phones.push(phone);
                     }
                     outcomes.push(outcome);
                 }
-                let _ = hwid;
             }
             node = next;
         }
@@ -1180,6 +1197,12 @@ impl Libwdi {
             },
         }
     }
+}
+
+/// libwdi 报出来的驱动名是否已经是 libusb 系（WinUSB / libusbK / libusb0）。
+fn is_winusb_driver(driver: &str) -> bool {
+    let driver = driver.to_ascii_lowercase();
+    driver.contains("winusb") || driver.contains("libusb")
 }
 
 unsafe fn cstr(ptr: *const c_char) -> String {
@@ -1578,5 +1601,16 @@ Provider Name:      libwdi
         assert!(text.contains("oem1.inf"), "{text}");
         assert!(text.contains("oem2.inf"), "{text}");
         assert!(text.contains("请重新插拔手机"), "{text}");
+    }
+
+    #[test]
+    fn winusb_driver_name_detection() {
+        assert!(is_winusb_driver("WinUSB"));
+        assert!(is_winusb_driver("winusb.inf"));
+        assert!(is_winusb_driver("libusbK"));
+        // 原厂驱动：绝不能被认成"已绑定"，否则永远不装
+        assert!(!is_winusb_driver("WUDFWpdMtp"));
+        assert!(!is_winusb_driver("USBSTOR"));
+        assert!(!is_winusb_driver(""));
     }
 }
