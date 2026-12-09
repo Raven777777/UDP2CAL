@@ -429,25 +429,32 @@ impl UninstallSummary {
 /// 需要管理员权限（`pnputil /delete-driver` 会拒绝非提升进程）。
 pub fn uninstall() -> Result<UninstallSummary, String> {
     report(1, 3, "枚举驱动库…");
+    let started = Instant::now();
     let footprint = probe();
+    record_timing("探测驱动库（pnputil /enum-drivers）", started);
     if let Some(e) = footprint.error {
         return Err(e);
     }
     let mut summary = UninstallSummary::default();
     for package in &footprint.packages {
         report(2, 3, &format!("删除 {}…", package.published));
-        match delete_package(&package.published) {
+        let started = Instant::now();
+        let outcome = delete_package(&package.published);
+        record_timing(format!("删除 {}", package.published), started);
+        match outcome {
             Ok(()) => summary.removed.push(package.published.clone()),
             Err(e) => summary.failures.push((package.published.clone(), e)),
         }
     }
     // 只有全部删除成功才清本程序的临时文件：失败时留着 INF/DLL 便于重试
     report(3, 3, "清理本程序文件…");
+    let started = Instant::now();
     summary.cleaned_files = if summary.failures.is_empty() {
         cleanup_local_files()
     } else {
         0
     };
+    record_timing("清理本程序文件", started);
     Ok(summary)
 }
 
@@ -586,6 +593,23 @@ type Sink = Box<dyn Fn(&Progress)>;
 thread_local! {
     /// 子进程里的进度窗：report() 同时更新它和进度文件。
     static PROGRESS_SINK: std::cell::RefCell<Option<Sink>> = const { std::cell::RefCell::new(None) };
+    /// 各步骤耗时（ms）。驱动安装是真慢，没有这些数字只能猜哪里慢。
+    static TIMINGS: std::cell::RefCell<Vec<(String, u128)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_timing(label: impl Into<String>, started: std::time::Instant) {
+    let ms = started.elapsed().as_millis();
+    TIMINGS.with(|slot| slot.borrow_mut().push((label.into(), ms)));
+}
+
+/// 取走本进程记录的耗时明细（收尾时落盘）。
+fn take_timings() -> Vec<String> {
+    TIMINGS.with(|slot| {
+        slot.borrow_mut()
+            .drain(..)
+            .map(|(label, ms)| format!("{label}: {ms} ms"))
+            .collect()
+    })
 }
 
 pub fn set_progress_sink(sink: Option<Sink>) {
@@ -880,8 +904,13 @@ impl Libwdi {
             );
         }
         report(2, 4, "绑定手机接口…");
+        // 本次运行已经绑定成功的设备（vid, pid, mi）。
+        // 驱动库提交后设备会重枚举，下一轮枚举到的可能还是旧状态；
+        // 重复安装只会白签一次证书再建一个同名包（实测多出过第 3 个
+        // udp2cal_winusb.inf，而手机只有 2 个接口）。
+        let mut installed: Vec<(u16, u16, u8)> = Vec::new();
         for round in 0..rounds {
-            let Some((seen, outcomes)) = self.install_once() else {
+            let Some((seen, outcomes)) = self.install_once(&mut installed) else {
                 break;
             };
             summary.seen = summary.seen.max(seen);
@@ -944,9 +973,11 @@ impl Libwdi {
         // libwdi 生成的 INF 把 `DriverVer` 打成当天日期，`pnputil /add-driver`
         // 因此每次都当新包收下——实测同一 PID 堆了 3 份（本机 20 个包）。
         // 预装是"驱动库里有没有覆盖这些硬件 ID 的包"，已经覆盖就没必要再加。
+        let started = Instant::now();
         let footprint = probe();
+        record_timing("探测驱动库（pnputil /enum-drivers）", started);
         let mut skipped = 0usize;
-        for pid in crate::usb::aoa::AOA_PIDS {
+        for pid in crate::usb::aoa::AOA_PRESTAGE_PIDS {
             let inf_file = format!("udp2cal_aoa_{pid:04x}.inf");
             if footprint.has_original(&inf_file) {
                 skipped += 1;
@@ -986,9 +1017,11 @@ impl Libwdi {
                 external_inf: 0,
             };
             // SAFETY: 所有指针都指向本作用域内存活的 CString/结构体
+            let started = Instant::now();
             let rc = unsafe {
                 (self.prepare_driver)(&mut info as *mut _, dir_c.as_ptr(), inf_name.as_ptr(), &prep)
             };
+            record_timing(format!("生成并签名 INF（预装 {pid:04x}）"), started);
             if rc < 0 {
                 outcomes.push(InstallOutcome {
                     target: hwid,
@@ -998,11 +1031,13 @@ impl Libwdi {
                 continue;
             }
             let inf_path = std::path::Path::new(&dir).join(inf_name.to_string_lossy().as_ref());
+            let started = Instant::now();
             let output = run_pnputil(&[
                 OsStr::new("/add-driver"),
                 inf_path.as_os_str(),
                 OsStr::new("/install"),
             ]);
+            record_timing(format!("pnputil /add-driver（预装 {pid:04x}）"), started);
             let ok = output.as_ref().map(|o| o.status.success()).unwrap_or(false);
             let detail = match &output {
                 Ok(o) => {
@@ -1023,7 +1058,10 @@ impl Libwdi {
         outcomes
     }
 
-    fn install_once(&self) -> Option<(usize, Vec<InstallOutcome>)> {
+    fn install_once(
+        &self,
+        installed: &mut Vec<(u16, u16, u8)>,
+    ) -> Option<(usize, Vec<InstallOutcome>)> {
         let mut head: *mut WdiDeviceInfo = std::ptr::null_mut();
         let opts = WdiOptionsCreateList {
             list_all: 1,
@@ -1031,7 +1069,9 @@ impl Libwdi {
             trim_whitespaces: 1,
         };
         // SAFETY: 按上游契约传入 options 指针；成功时 head 由 libwdi 分配，末尾用 destroy_list 释放
+        let started = Instant::now();
         let rc = unsafe { (self.create_list)(&mut head, &opts) };
+        record_timing("枚举设备（wdi_create_list）", started);
         if rc < 0 {
             eprintln!("[USB/Driver] wdi_create_list 失败: {}", self.error_text(rc));
             return None;
@@ -1057,8 +1097,13 @@ impl Libwdi {
                     let d = driver.to_ascii_lowercase();
                     d.contains("winusb") || d.contains("libusb")
                 };
-                if !already {
-                    outcomes.push(self.install_one(info, &work_dir, &inf_name));
+                let key = (info.vid, info.pid, info.mi);
+                if !already && !installed.contains(&key) {
+                    let outcome = self.install_one(info, &work_dir, &inf_name);
+                    if outcome.ok {
+                        installed.push(key);
+                    }
+                    outcomes.push(outcome);
                 }
                 let _ = hwid;
             }
@@ -1103,7 +1148,9 @@ impl Libwdi {
             external_inf: 0,
         };
         // SAFETY: 指针均指向本作用域内有效的 CString/结构体
+        let started = Instant::now();
         let rc = unsafe { (self.prepare_driver)(info as *const _ as *mut _, dir_c.as_ptr(), inf_name.as_ptr(), &prep) };
+        record_timing(format!("生成并签名 INF（{target}）"), started);
         if rc < 0 {
             return InstallOutcome {
                 target,
@@ -1115,10 +1162,14 @@ impl Libwdi {
         let inst = WdiOptionsInstallDriver {
             hwnd: std::ptr::null_mut(),
             install_filter_driver: 0,
-            pending_install_timeout: 60_000,
+            // 60 s 太长：设备安装若卡在"待重启"，用户会干等整整一分钟。
+            // 15 s 足够正常的 PnP 安装，超时就报错让用户重试。
+            pending_install_timeout: 15_000,
         };
         // SAFETY: 同上
+        let started = Instant::now();
         let rc = unsafe { (self.install_driver)(info as *const _ as *mut _, dir_c.as_ptr(), inf_name.as_ptr(), &inst) };
+        record_timing(format!("绑定设备（{target}）"), started);
         InstallOutcome {
             target,
             ok: rc >= 0,
@@ -1312,6 +1363,7 @@ fn end_progress() {
 fn finish_cli(text: &str, report: &DriverReport) {
     eprintln!("[USB/Driver] {text}");
     write_result(report);
+    let timings = take_timings();
     let log_path = local_app_dir().join("usb_driver.log");
     if let Some(dir) = log_path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -1323,6 +1375,11 @@ fn finish_cli(text: &str, report: &DriverReport) {
     {
         use std::io::Write;
         let _ = writeln!(file, "--- {} ---\n{text}", report.op.name());
+        if !timings.is_empty() {
+            // 耗时明细只落盘（release 构建里主进程日志是编译期关闭的，
+            // 这张表是唯一能看到"慢在哪一步"的地方）
+            let _ = writeln!(file, "--- 耗时 ---\n{}", timings.join("\n"));
+        }
     }
     // --quiet：脚本化/自动化测试时不要弹框（结果已经落盘 + 进主进程日志）
     if !std::env::args().any(|a| a == "--quiet") {

@@ -28,6 +28,7 @@
 - **提权子进程结果回传**：`ShellExecuteW` 拿不到子进程输出，历史上主进程永远不知道
   装成没装成（非提升路径点了安装只有一句"已请求 UAC"）。改为子进程写
   `%LOCALAPPDATA%\UDP2CAL\driver_result.txt`，主进程按 ts 轮询；安装与卸载共用。
+- **首次安装提速**：libwdi 每个包都要新建自签证书（实测 RSA2048 建证书 687 ms）+ 写两个证书存储 + 生成 CAT + 提交驱动库 + PnP 安装，所以包数就是时间。预装从 6 个 PID 缩到 2 个（`2D00`/`2D01`，其余是 AOA 音频变体，本程序不发送音频能力字符串就不会出现）；同一次运行内按 `(vid,pid,mi)` 去重（设备重枚举会导致重复装，实测多出过第 3 个 `udp2cal_winusb.inf`）；`pending_install_timeout` 60 s → 15 s；每步耗时写进 `usb_driver.log` 的「--- 耗时 ---」段。
 - **安装改为幂等**：`prestage_aoa` 先 `probe()`，同名包已在驱动库里就跳过。
   旧行为每次安装都重新预装 6 个包——libwdi 的 `DriverVer` 打当天日期，pnputil
   当新包收下，一台机器实测堆到 20 个 `udp2cal_*` 包。
