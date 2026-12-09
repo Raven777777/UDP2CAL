@@ -287,6 +287,8 @@ fn build_menu(state: MenuState<'_>) -> tray_icon::menu::Menu {
         .enabled(false)
         .build();
     let _ = usb_menu.append(&usb_hint_item);
+    // ⚠ 别漏：子菜单必须挂到托盘菜单上（漏过一次，整个 USB 菜单凭空消失）
+    let _ = tray_menu.append(&usb_menu);
 
     let quit_item = tray_icon::menu::MenuItemBuilder::new()
         .id("quit".into())
@@ -595,6 +597,48 @@ mod tests {
             let _ = CloseHandle(opened);
             // 测试自建自管的句柄，用完关闭（真实路径的句柄故意泄漏）。
             let _ = CloseHandle(handle);
+        }
+    }
+
+    /// 结构回归：托盘菜单里必须始终有 USB 子菜单，且子项按状态增减。
+    /// （曾经漏掉 `tray_menu.append(&usb_menu)`，整个 USB 菜单直接消失。）
+    #[test]
+    fn tray_menu_always_exposes_usb_submenu() {
+        use tray_icon::menu::MenuItemKind;
+        let cases = [(false, false), (true, false), (true, true)];
+        for (installed, bound) in cases {
+            let menu = build_menu(MenuState {
+                water_target_ms: 120,
+                language: "zh-CN",
+                usb_link: false,
+                driver_installed: installed,
+                driver_bound: bound,
+            });
+            let usb = menu
+                .items()
+                .into_iter()
+                .find_map(|item| match item {
+                    MenuItemKind::Submenu(submenu) if submenu.id().0 == "usb-menu" => Some(submenu),
+                    _ => None,
+                })
+                .expect("托盘菜单里必须有 USB 子菜单");
+            let ids: Vec<String> = usb.items().into_iter().map(|item| item.id().0.clone()).collect();
+            assert!(
+                ids.iter().any(|id| id == "usb-driver-install"),
+                "安装项必须一直在: {ids:?}"
+            );
+            assert_eq!(
+                ids.iter().any(|id| id == "usb-link"),
+                bound,
+                "链路项只在绑定过设备时出现: {ids:?}"
+            );
+            assert_eq!(
+                ids.iter().any(|id| id == "usb-driver-uninstall"),
+                installed,
+                "卸载项只在有包时出现: {ids:?}"
+            );
+            assert!(ids.iter().any(|id| id == "usb-status"), "状态行: {ids:?}");
+            assert!(ids.iter().any(|id| id == "usb-hint"), "说明行: {ids:?}");
         }
     }
 }
