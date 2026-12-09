@@ -18,8 +18,9 @@ status.vb_cable_missing = ● VB-Cable 未インストール
 
 footer.latency = 遅延 {ms}ms · 欠落 {dropped} · アンダーラン {underrun}
 footer.broadcast_addr = ブロードキャストアドレス: 255.255.255.255:{port}
-footer.reverse_on = 逆方向
-footer.reverse_off = 逆方向
+footer.reverse_on = ● 逆方向
+footer.reverse_off = ● 逆方向
+footer.usb = ● USB
 footer.broadcasting = ● ブロードキャスト中
 footer.muted = ● ミュート
 

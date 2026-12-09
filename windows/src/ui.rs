@@ -367,11 +367,12 @@ impl AppState {
                 row![
                     text(footer_left).size(10).color(grey),
                     Space::new().width(Length::Fill),
-                    // USB 指示（仿 VB-Cable 的小色块）：装了驱动才出现；
-                    // 链路通=绿，其余（未连手机 / 未握手 / 失败）=红。
+                    // USB 状态：与 status.* / footer.broadcasting 同一风格——
+                    // 「● 文字」整体上色（点写在文案里），不用色块。
+                    // 装了驱动才出现；链路通=绿，其余（未连手机 / 未握手 / 失败）=红。
                     {
-                        let usb_badge: Element<'_, Message> = if self.driver_bound {
-                            let badge = if matches!(
+                        let usb_state: Element<'_, Message> = if self.driver_bound {
+                            let color = if matches!(
                                 self.usb_state,
                                 usb::aoa::LinkState::Linked { .. }
                             ) {
@@ -379,21 +380,11 @@ impl AppState {
                             } else {
                                 red
                             };
-                            container(text("USB").size(10).color(Color::WHITE))
-                                .padding([1, 6])
-                                .style(move |_: &iced::Theme| container::Style {
-                                    background: Some(iced::Background::Color(badge)),
-                                    border: iced::Border {
-                                        radius: 3.0.into(),
-                                        ..Default::default()
-                                    },
-                                    ..Default::default()
-                                })
-                                .into()
+                            text(t("footer.usb")).size(10).color(color).into()
                         } else {
                             Space::new().into()
                         };
-                        usb_badge
+                        usb_state
                     },
                     Space::new().width(8),
                     text(footer_right).size(10).color(footer_right_color),
