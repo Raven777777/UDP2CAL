@@ -12,8 +12,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HMENU, PM_REMOVE,
     PeekMessageW, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_SETFONT, WM_USER, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPED, WS_VISIBLE,
+    TranslateMessage, WM_SETFONT, WM_USER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -52,7 +52,9 @@ impl ProgressWindow {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class,
                 PCWSTR::from_raw(title_w.as_ptr()),
-                WS_OVERLAPPED,
+                // 有标题栏（可拖动、看得见是哪个程序），但不给关闭按钮：
+                // 工作没做完之前关掉只会留下半删状态
+                WS_POPUP | WS_CAPTION,
                 // 居中偏上：不要盖住 UAC 提示与设备管理器
                 (1280 - WIDTH) / 2,
                 220,
