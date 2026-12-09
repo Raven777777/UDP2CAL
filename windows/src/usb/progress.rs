@@ -22,9 +22,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    HTCAPTION, HTCLIENT, IDC_ARROW, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use windows::core::{PCWSTR, w};
@@ -102,6 +103,9 @@ impl ProgressWindow {
                 lpszClassName: class,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
+                // 不给光标，Windows 会一直显示"箭头 + 转圈"（app starting）——
+                // 用户看到的就是"鼠标一直在转圈"。必须显式给箭头。
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 ..Default::default()
             };
             // 第二次安装会重复注册失败，无所谓
@@ -230,6 +234,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     if msg == WM_PAINT {
         unsafe { paint(hwnd) };
         return LRESULT(0);
+    }
+    if msg == WM_NCHITTEST {
+        // 无标题栏仍可拖动：整窗都当成标题栏
+        return LRESULT(HTCAPTION as isize);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
@@ -379,6 +387,7 @@ pub(crate) fn show_message(title: &str, body: &str, ok: bool) {
             lpszClassName: class,
             lpfnWndProc: Some(msg_wndproc),
             hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -477,6 +486,20 @@ unsafe extern "system" fn msg_wndproc(
                 let _ = unsafe { DestroyWindow(hwnd) };
             }
             LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let on_button = MSG.with(|slot| {
+                slot.borrow().as_ref().is_some_and(|state| {
+                    x >= state.button.left
+                        && x < state.button.right
+                        && y >= state.button.top
+                        && y < state.button.bottom
+                })
+            });
+            // 按钮区域保持客户区（否则点不动），其余部分当标题栏拖
+            LRESULT(if on_button { HTCLIENT as isize } else { HTCAPTION as isize })
         }
         WM_CLOSE => {
             let _ = unsafe { DestroyWindow(hwnd) };
