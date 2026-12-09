@@ -265,7 +265,7 @@ Get-PnpDevice -Class USBDevice | Where-Object InstanceId -match '18D1'         #
 | 14 | 每点一次安装就多 6 个驱动包 | libwdi 的 `DriverVer` 打当天日期，pnputil 当新包收下 | 预装前 `probe()`，同名包已存在就跳过 |
 | 15 | 卸载报 "in use" / 删完设备又挂回 WinUSB | 隧道还持有 libusb 句柄；看门狗在操作期间重新握手 | 先 `SetUsbLink(false)` 释放设备 + `driver_busy` 门闩丢弃链路回报 |
 | 16 | 卸载后重装，插上手机启用链路却「USB 缺驱动」 | 装的时候手机没插：只预装了 AOA 包，手机接口一个都没绑 | 逐设备绑定与预装分开计数；`seen == 0` 时文案要求"插好手机再装"；安装前等设备 8 s |
-| 17 | 首次安装要一两分钟 | libwdi **每个包**都要：生成 INF + 新建自签证书（实测 RSA2048 建证书 687 ms）+ 写两个证书存储 + 生成 CAT + 提交驱动库 + PnP 安装；旧实现预装 6 个包，设备重枚举还会重复装一次（多出第 3 个 `udp2cal_winusb.inf`） | 预装缩到 2 个 PID；同一次运行内按 `(vid,pid,mi)` 去重；`pending_install_timeout` 60 s → 15 s；耗时明细落 `usb_driver.log` 的「--- 耗时 ---」段 |
+| 17 | 首次安装要一两分钟 | 真机耗时表：生成并签名 INF **343 ms**、`pnputil /add-driver` **312 ms**、而 `wdi_install_driver` **39048 ms/接口**——慢的不是签名，是 Windows 的 PnP 驱动替换。旧实现还要为 AOA 配件设备和同一台手机的**第二个接口**各付一次 39 s | 跳过 AOA PID（交给预装包）；一台手机只绑**一个**接口就够（libusb 只用第一个能打开的句柄，已绑过的手机后续整台跳过）；预装缩到 2 个 PID；`pending_install_timeout` 60 s → 15 s；耗时明细落 `usb_driver.log` 的「--- 耗时 ---」段 |
 
 ## 七、带宽与延迟实测
 
