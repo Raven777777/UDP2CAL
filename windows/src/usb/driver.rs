@@ -10,6 +10,7 @@ use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -83,18 +84,33 @@ pub struct Libwdi {
 }
 
 /// 一次安装动作的汇总：`seen` 用于区分"没有安卓设备"和"都已经绑好了"。
+///
+/// ⚠ 逐设备绑定与 AOA 预装必须分开记：预装只是往驱动库里放包，
+/// 它**不能让手机接口可用**。历史实现把两者混在 `outcomes` 里，
+/// 于是"手机没插"的安装也会报成"N/N 个接口已绑定 WinUSB"，
+/// 用户按提示插上手机启用链路却只看到「USB 缺驱动」。
 #[derive(Debug, Clone)]
 pub struct InstallSummary {
     /// 枚举到的安卓/AOA 设备数（含已绑定的）
     pub seen: usize,
-    /// 实际尝试安装的设备结果（已绑定的不尝试，因此不计入）
+    /// 逐设备绑定结果（已绑定的不尝试，因此不计入）
     pub outcomes: Vec<InstallOutcome>,
+    /// AOA 固件 ID 的预装结果（包进了驱动库，与"设备已绑定"无关）
+    pub prestaged: Vec<InstallOutcome>,
 }
 
 impl InstallSummary {
-    /// 是否需要（且需要）安装：存在设备但都已绑定 → false
+    /// 是否存在设备且都已绑定（因此这次没做任何绑定动作）
     pub fn all_bound(&self) -> bool {
         self.seen > 0 && self.outcomes.is_empty()
+    }
+
+    pub fn bound_ok(&self) -> usize {
+        self.outcomes.iter().filter(|o| o.ok).count()
+    }
+
+    pub fn prestaged_ok(&self) -> usize {
+        self.prestaged.iter().filter(|o| o.ok).count()
     }
 }
 
@@ -168,6 +184,9 @@ fn driver_store_repository() -> PathBuf {
 /// GUI 子系统进程默认会给子控制台程序开一个窗口，
 /// 每次探测都闪一下黑框是不可接受的。
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 安装时等手机出现的上限。用户常在插好手机前就点了安装。
+const DEVICE_WAIT: Duration = Duration::from_secs(8);
 
 fn run_pnputil(args: &[&OsStr]) -> std::io::Result<Output> {
     Command::new(pnputil_path())
@@ -286,8 +305,12 @@ impl Op {
 pub struct DriverReport {
     pub op: Op,
     pub seen: usize,
+    /// 逐设备绑定：成功 / 失败
     pub ok: usize,
     pub failed: usize,
+    /// AOA 预装包：成功 / 失败（与设备绑定无关，别混算）
+    pub prestaged: usize,
+    pub prestage_failed: usize,
     pub details: Vec<String>,
 }
 
@@ -298,6 +321,8 @@ impl DriverReport {
             seen: 0,
             ok: 0,
             failed: 1,
+            prestaged: 0,
+            prestage_failed: 0,
             details: vec![error.to_string()],
         }
     }
@@ -305,24 +330,36 @@ impl DriverReport {
 
 impl InstallSummary {
     pub fn report(&self) -> DriverReport {
-        let ok = self.outcomes.iter().filter(|o| o.ok).count();
+        let ok = self.bound_ok();
+        let prestaged = self.prestaged_ok();
+        let mut details: Vec<String> = self
+            .outcomes
+            .iter()
+            .map(|o| {
+                format!(
+                    "绑定 {} -> {} ({})",
+                    o.target,
+                    if o.ok { "成功" } else { "失败" },
+                    o.detail
+                )
+            })
+            .collect();
+        details.extend(self.prestaged.iter().map(|o| {
+            format!(
+                "预装 {} -> {} ({})",
+                o.target,
+                if o.ok { "成功" } else { "失败" },
+                o.detail
+            )
+        }));
         DriverReport {
             op: Op::Install,
             seen: self.seen,
             ok,
             failed: self.outcomes.len() - ok,
-            details: self
-                .outcomes
-                .iter()
-                .map(|o| {
-                    format!(
-                        "{} -> {} ({})",
-                        o.target,
-                        if o.ok { "成功" } else { "失败" },
-                        o.detail
-                    )
-                })
-                .collect(),
+            prestaged,
+            prestage_failed: self.prestaged.len() - prestaged,
+            details,
         }
     }
 }
@@ -352,6 +389,8 @@ impl UninstallSummary {
             seen: self.removed.len() + self.failures.len(),
             ok: self.removed.len(),
             failed: self.failures.len(),
+            prestaged: 0,
+            prestage_failed: 0,
             details,
         }
     }
@@ -480,11 +519,13 @@ fn write_result(report: &DriverReport) {
 
 fn format_result(ts: u64, report: &DriverReport) -> String {
     let mut text = format!(
-        "op={}\nts={ts}\nseen={}\nok={}\nfailed={}\n",
+        "op={}\nts={ts}\nseen={}\nok={}\nfailed={}\nprestaged={}\nprestage_failed={}\n",
         report.op.name(),
         report.seen,
         report.ok,
-        report.failed
+        report.failed,
+        report.prestaged,
+        report.prestage_failed
     );
     for detail in &report.details {
         // 明细是单行日志；换行会破坏 key=value 解析
@@ -504,6 +545,8 @@ fn parse_result(text: &str) -> Option<(u64, DriverReport)> {
     let mut seen = 0usize;
     let mut ok = 0usize;
     let mut failed = 0usize;
+    let mut prestaged = 0usize;
+    let mut prestage_failed = 0usize;
     let mut details = Vec::new();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -515,6 +558,8 @@ fn parse_result(text: &str) -> Option<(u64, DriverReport)> {
             "seen" => seen = value.parse().unwrap_or(0),
             "ok" => ok = value.parse().unwrap_or(0),
             "failed" => failed = value.parse().unwrap_or(0),
+            "prestaged" => prestaged = value.parse().unwrap_or(0),
+            "prestage_failed" => prestage_failed = value.parse().unwrap_or(0),
             "detail" => details.push(value.to_string()),
             _ => {}
         }
@@ -526,6 +571,8 @@ fn parse_result(text: &str) -> Option<(u64, DriverReport)> {
             seen,
             ok,
             failed,
+            prestaged,
+            prestage_failed,
             details,
         },
     ))
@@ -705,12 +752,21 @@ impl Libwdi {
     pub fn install_winusb_for_android(
         &self,
         rounds: u32,
-        wait_between: std::time::Duration,
+        wait_between: Duration,
     ) -> InstallSummary {
         let mut summary = InstallSummary {
             seen: 0,
             outcomes: Vec::new(),
+            prestaged: Vec::new(),
         };
+        // 先给设备一点时间出现：常见顺序是"点安装 → 才把手机插上"，
+        // 而真正需要绑定的正是刚插上来的这台。等不到也照常往下走。
+        if !self.wait_for_device(DEVICE_WAIT) {
+            eprintln!(
+                "[USB/Driver] {}s 内没有枚举到安卓设备，本次只能预装 AOA 驱动包",
+                DEVICE_WAIT.as_secs()
+            );
+        }
         for round in 0..rounds {
             let Some((seen, outcomes)) = self.install_once() else {
                 break;
@@ -730,8 +786,28 @@ impl Libwdi {
         // 这样手机被切到配件模式时 PnP 会自动绑定，不需要"再点一次安装"
         let work_dir = work_dir();
         let _ = std::fs::create_dir_all(&work_dir);
-        summary.outcomes.extend(self.prestage_aoa(&work_dir));
+        summary.prestaged = self.prestage_aoa(&work_dir);
         summary
+    }
+
+    /// 等一台安卓设备出现（最多 `timeout`）。仅用于"点得太早"的场景，
+    /// 等不到不算错误：预装包照样有价值，文案会明确告诉用户去插手机。
+    fn wait_for_device(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            // snapshot 只读枚举（不安装），几毫秒
+            if let Ok(rows) = self.snapshot()
+                && rows
+                    .iter()
+                    .any(|row| crate::usb::aoa::is_android_vid(row.vid))
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     /// 返回 (枚举到的安卓设备数, 实际尝试安装的结果)
@@ -997,7 +1073,7 @@ pub fn relaunch_elevated(arg: &str) -> Result<(), String> {
 pub fn run_elevated_install_cli() {
     let (text, report) = match Libwdi::load() {
         Ok(lib) => {
-            let summary = lib.install_winusb_for_android(3, std::time::Duration::from_secs(4));
+            let summary = lib.install_winusb_for_android(3, Duration::from_secs(4));
             (install_text(&summary), summary.report())
         }
         Err(e) => (
@@ -1021,32 +1097,49 @@ pub fn run_elevated_uninstall_cli() {
 }
 
 fn install_text(summary: &InstallSummary) -> String {
-    if summary.outcomes.is_empty() {
-        if summary.all_bound() {
-            format!(
-                "已枚举到 {} 个安卓接口，全部已绑定 WinUSB，无需安装。\n\n如果 USB 链路仍提示缺少驱动，请重新插拔手机后再试。",
-                summary.seen
-            )
-        } else {
-            "未发现安卓设备。\n\n请先插好手机（并关闭 USB 调试），再重新点「安装 USB 驱动」。".to_string()
-        }
-    } else {
-        let outcomes = &summary.outcomes;
-        let mut text = String::new();
-        let mut ok = 0;
-        for o in outcomes {
-            text.push_str(&format!(
-                "{} — {}: {}\n",
-                o.target,
-                if o.ok { "成功" } else { "失败" },
-                o.detail
-            ));
-            if o.ok {
-                ok += 1;
-            }
-        }
-        format!("{ok}/{} 个接口已绑定 WinUSB\n\n{text}", outcomes.len())
+    let mut text = String::new();
+    for outcome in &summary.outcomes {
+        text.push_str(&format!(
+            "  {} — {}: {}\n",
+            outcome.target,
+            if outcome.ok { "成功" } else { "失败" },
+            outcome.detail
+        ));
     }
+    let mut head = if summary.seen == 0 {
+        // 只有预装时**绝不能**说"已绑定"：手机接口没绑上，链路照样缺驱动
+        "未发现安卓设备：手机接口没有被绑定 WinUSB。\n".to_string()
+    } else if summary.all_bound() {
+        format!(
+            "已枚举到 {} 个安卓接口，全部已绑定 WinUSB，无需安装。\n",
+            summary.seen
+        )
+    } else {
+        format!(
+            "{}/{} 个接口已绑定 WinUSB。\n",
+            summary.bound_ok(),
+            summary.outcomes.len()
+        )
+    };
+    head.push_str(&text);
+
+    if !summary.prestaged.is_empty() {
+        head.push_str(&format!(
+            "\nAOA 预装包：{}/{} 个已进入驱动库。\n",
+            summary.prestaged_ok(),
+            summary.prestaged.len()
+        ));
+        for outcome in summary.prestaged.iter().filter(|o| !o.ok) {
+            head.push_str(&format!("  {} — 失败: {}\n", outcome.target, outcome.detail));
+        }
+    }
+
+    if summary.seen == 0 {
+        head.push_str("\n请插好手机（并关闭 USB 调试），再点一次「安装 USB 驱动」。");
+    } else if summary.bound_ok() > 0 {
+        head.push_str("\n现在可以启用「USB 链路」了。");
+    }
+    head
 }
 
 fn uninstall_text(summary: &UninstallSummary) -> String {
@@ -1094,11 +1187,11 @@ fn finish_cli(text: &str, report: &DriverReport) {
     }
     // --quiet：脚本化/自动化测试时不要弹框（结果已经落盘 + 进主进程日志）
     if !std::env::args().any(|a| a == "--quiet") {
-        show_message(
-            "UDP2CAL — USB 驱动",
-            text,
-            report.failed > 0 || text.starts_with("0/"),
-        );
+        // 装的时候没插手机也算"需要用户动手"，不能给个成功标记就完事
+        let needs_action = report.failed > 0
+            || report.prestage_failed > 0
+            || (report.op == Op::Install && report.seen == 0);
+        show_message("UDP2CAL — USB 驱动", text, needs_action);
     }
 }
 
@@ -1196,6 +1289,8 @@ Provider Name:      libwdi
             seen: 3,
             ok: 2,
             failed: 1,
+            prestaged: 0,
+            prestage_failed: 0,
             details: vec![
                 "oem1.inf -> 已删除".to_string(),
                 "oem2.inf -> 失败\n(设备占用)".to_string(),
@@ -1216,6 +1311,45 @@ Provider Name:      libwdi
         assert!(parse_result("").is_none());
         assert!(parse_result("ts=1\nok=2\n").is_none());
         assert!(parse_result("op=bogus\nts=1\n").is_none());
+    }
+
+    fn outcome(target: &str, ok: bool) -> InstallOutcome {
+        InstallOutcome {
+            target: target.to_string(),
+            ok,
+            detail: if ok { "ok" } else { "denied" }.to_string(),
+        }
+    }
+
+    /// 手机没插时只预装了包：文案不能说"已绑定"，否则用户按提示插上手机
+    /// 启用链路只会看到「USB 缺驱动」（真机踩到过）。
+    #[test]
+    fn install_text_without_device_never_claims_bound() {
+        let summary = InstallSummary {
+            seen: 0,
+            outcomes: Vec::new(),
+            prestaged: (0..6)
+                .map(|pid| outcome(&format!("USB\\VID_18D1&PID_2D0{pid}"), true))
+                .collect(),
+        };
+        let text = install_text(&summary);
+        assert!(!text.contains("已绑定 WinUSB。"), "{text}");
+        assert!(text.contains("未发现安卓设备"), "{text}");
+        assert!(text.contains("AOA 预装包：6/6"), "{text}");
+        assert!(text.contains("再点一次「安装 USB 驱动」"), "{text}");
+    }
+
+    #[test]
+    fn install_text_reports_bound_interfaces_separately() {
+        let summary = InstallSummary {
+            seen: 2,
+            outcomes: vec![outcome("2d95:6012 MI_00", true), outcome("2d95:6012 MI_01", false)],
+            prestaged: vec![outcome("USB\\VID_18D1&PID_2D00", true)],
+        };
+        let text = install_text(&summary);
+        assert!(text.contains("1/2 个接口已绑定 WinUSB。"), "{text}");
+        assert!(text.contains("AOA 预装包：1/1"), "{text}");
+        assert!(text.contains("现在可以启用「USB 链路」了"), "{text}");
     }
 
     #[test]

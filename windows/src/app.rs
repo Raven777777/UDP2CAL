@@ -595,16 +595,23 @@ impl AppState {
         use usb::driver::Op;
         match report.op {
             Op::Install => {
+                // 没枚举到设备时只可能预装了 AOA 驱动包——那不能让手机接口可用，
+                // 绝不能报成功（否则用户插上手机启用链路只会看到「缺驱动」）
+                if report.seen == 0 {
+                    let key = if report.prestaged > 0 {
+                        "usb.driver_no_device_prestaged"
+                    } else {
+                        "usb.driver_none"
+                    };
+                    return (i18n::t(key), NoticeLevel::Error);
+                }
                 if report.ok == 0 && report.failed == 0 {
                     // 有设备但都已绑定 ≠ 没插手机：文案必须区分，否则用户会以为驱动没装上
-                    if report.seen > 0 {
-                        let seen = report.seen.to_string();
-                        return (
-                            i18n::tf("usb.driver_all_bound", &[("seen", &seen)]),
-                            NoticeLevel::Info,
-                        );
-                    }
-                    return (i18n::t("usb.driver_none"), NoticeLevel::Error);
+                    let seen = report.seen.to_string();
+                    return (
+                        i18n::tf("usb.driver_all_bound", &[("seen", &seen)]),
+                        NoticeLevel::Info,
+                    );
                 }
                 let ok = report.ok.to_string();
                 let total = (report.ok + report.failed).to_string();
@@ -751,6 +758,12 @@ impl AppState {
                 let text = usb_status_text(&state);
                 logf!("[USB] {text}");
                 tray::set_usb_status(&text);
+                if matches!(state, usb::aoa::LinkState::NoDriver) {
+                    // 缺驱动是唯一"点一下就能修好"的失败：提示里必须给出这一步，
+                    // 否则用户只会看到托盘一行「USB: 缺少 WinUSB 驱动」
+                    self.notice = i18n::t("usb.no_driver_notice");
+                    self.notice_level = NoticeLevel::Error;
+                }
                 // 链路就绪则起虚拟 UDP 隧道；链路失效则拆掉隧道（Drop 里 join 线程）
                 match &state {
                     usb::aoa::LinkState::Linked { .. } => {
