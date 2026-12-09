@@ -85,15 +85,22 @@ static TRAY_COMMANDS: OnceLock<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Tr
 /// 创建系统托盘。失败（explorer 未就绪、远程会话、资源不足）返回 None，
 /// 由调用方降级为"关窗即退出"，绝不能 panic：发布版没有控制台，
 /// panic 的表现就是"双击图标毫无反应"。
+/// 渲染菜单所需的全部状态。参数超过 7 个就打包——否则每个调用点都要
+/// 数一遍位置，加一个字段全得改。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MenuState<'a> {
+    pub water_target_ms: u32,
+    pub language: &'a str,
+    pub usb_link: bool,
+    pub driver_installed: bool,
+    pub driver_bound: bool,
+}
+
 pub(crate) fn install_tray(
     icon_rgba: Vec<u8>,
     width: u32,
     height: u32,
-    water_target_ms: u32,
-    language: &str,
-    usb_link: bool,
-    driver_installed: bool,
-    driver_bound: bool,
+    state: MenuState<'_>,
 ) -> Option<tray_icon::TrayIcon> {
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     let _ = TRAY_COMMANDS.set(tokio::sync::Mutex::new(receiver));
@@ -138,13 +145,7 @@ pub(crate) fn install_tray(
         },
     ));
 
-    let menu = build_menu(
-        water_target_ms,
-        language,
-        usb_link,
-        driver_installed,
-        driver_bound,
-    );
+    let menu = build_menu(state);
 
     let tray_icon_img = match tray_icon::Icon::from_rgba(icon_rgba, width, height) {
         Ok(icon) => icon,
@@ -171,13 +172,14 @@ pub(crate) fn install_tray(
     }
 }
 
-fn build_menu(
-    water_target_ms: u32,
-    language: &str,
-    usb_link: bool,
-    driver_installed: bool,
-    driver_bound: bool,
-) -> tray_icon::menu::Menu {
+fn build_menu(state: MenuState<'_>) -> tray_icon::menu::Menu {
+    let MenuState {
+        water_target_ms,
+        language,
+        usb_link,
+        driver_installed,
+        driver_bound,
+    } = state;
     let tray_menu = tray_icon::menu::Menu::new();
     let delay_menu = tray_icon::menu::Submenu::with_id(
         "water-target-menu",
@@ -262,7 +264,6 @@ fn build_menu(
             .enabled(true)
             .build();
         let _ = usb_menu.append(&usb_driver_uninstall_item);
-    } else {
     }
     let usb_status_item = tray_icon::menu::MenuItemBuilder::new()
         .id("usb-status".into())
@@ -298,20 +299,8 @@ fn build_menu(
 
 /// 语言切换后重建托盘菜单。托盘对象绑定在创建线程上；若当前线程没有它
 /// （理论上不会发生），主窗口仍会更新，菜单在下一次启动时使用新语言。
-pub(crate) fn refresh_menu(
-    water_target_ms: u32,
-    language: &str,
-    usb_link: bool,
-    driver_installed: bool,
-    driver_bound: bool,
-) {
-    let menu = build_menu(
-        water_target_ms,
-        language,
-        usb_link,
-        driver_installed,
-        driver_bound,
-    );
+pub(crate) fn refresh_menu(state: MenuState<'_>) {
+    let menu = build_menu(state);
     TRAY_ICON.with(|slot| match slot.try_borrow() {
         Ok(slot) => match slot.as_ref() {
             Some(tray) => tray.set_menu(Some(Box::new(menu))),

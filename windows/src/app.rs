@@ -46,6 +46,8 @@ pub(crate) enum Message {
     UninstallUsbDriver,
     /// 驱动操作的结论（安装 / 卸载共用；文案只描述"刚才发生了什么"）
     UsbDriverReport(Result<usb::driver::DriverReport, String>),
+    /// 驱动操作进行中的一句话进度（来自子进程写的进度文件）
+    UsbDriverProgress(String),
     /// 驱动库痕迹探测结果（None = 本轮不可信，保留上一次状态）
     DriverState(Option<usb::driver::DriverUi>),
     StatusUpdate(StatusInfo),
@@ -201,11 +203,13 @@ pub(crate) fn run() -> Result<(), iced::Error> {
         icon_rgba.clone(),
         w,
         h,
-        startup_cfg.resolved_water_target_ms(),
-        &startup_cfg.language,
-        startup_cfg.usb_link != 0,
-        driver_installed,
-        driver_bound,
+        tray::MenuState {
+            water_target_ms: startup_cfg.resolved_water_target_ms(),
+            language: &startup_cfg.language,
+            usb_link: startup_cfg.usb_link != 0,
+            driver_installed,
+            driver_bound,
+        },
     );
     let tray_ok = tray_icon.is_some();
     if !tray_ok {
@@ -342,32 +346,43 @@ fn usb_status_text(state: &usb::aoa::LinkState) -> String {
     }
 }
 
-/// 在后台线程执行一次驱动操作（已提权路径直接执行）。
-fn run_driver_op(op: usb::driver::Op) -> Result<usb::driver::DriverReport, String> {
-    match op {
-        usb::driver::Op::Install => usb::driver::Libwdi::load()
-            .map(|lib| lib.install_winusb_for_android(3, Duration::from_secs(4)).report()),
-        usb::driver::Op::Uninstall => usb::driver::uninstall().map(|summary| summary.report()),
-    }
-}
-
-/// 等提权子进程把结果写进结果文件。
+/// 等提权子进程干活：边等边把进度喂给托盘，最后交回结果。
 ///
-/// `ShellExecuteW` 拿不到子进程输出，结果只能靠文件回传；`requested_at`
-/// 保证读到的不是上一次留下的结果（重启前已清空文件，这里是双保险）。
-async fn wait_driver_result(requested_at: u64) -> Result<usb::driver::DriverReport, String> {
-    let deadline = Instant::now() + Duration::from_secs(300);
-    loop {
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        if let Some((ts, report)) = usb::driver::read_result()
-            && ts >= requested_at
-        {
-            return Ok(report);
-        }
-        if Instant::now() > deadline {
-            return Err(i18n::t("usb.driver_result_timeout"));
-        }
-    }
+/// `ShellExecuteW` 拿不到子进程输出，进度/结果只能靠文件回传；`requested_at`
+/// 保证读到的不是上一次留下的结果（启动前已清空文件，这里是双保险）。
+fn driver_wait_stream(requested_at: u64) -> impl iced::futures::Stream<Item = Message> + use<> {
+    iced::stream::channel(
+        8,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let mut last_progress = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if let Some(progress) = usb::driver::read_progress()
+                    && progress.text != last_progress
+                {
+                    last_progress = progress.text.clone();
+                    if output.send(Message::UsbDriverProgress(progress.text)).await.is_err() {
+                        return;
+                    }
+                }
+                if let Some((ts, report)) = usb::driver::read_result()
+                    && ts >= requested_at
+                {
+                    let _ = output.send(Message::UsbDriverReport(Ok(report))).await;
+                    return;
+                }
+                if Instant::now() > deadline {
+                    let _ = output
+                        .send(Message::UsbDriverReport(Err(i18n::t(
+                            "usb.driver_result_timeout",
+                        ))))
+                        .await;
+                    return;
+                }
+            }
+        },
+    )
 }
 
 /// 重新探测驱动库状态。放在后台线程：`pnputil /enum-drivers` 要一两百毫秒，
@@ -537,19 +552,12 @@ impl AppState {
         self.notice = running;
         self.notice_level = NoticeLevel::Info;
 
-        if usb::driver::is_elevated() {
-            logf!("[USB/Driver] 已提权，直接在本进程执行");
-            return Task::perform(tokio::task::spawn_blocking(move || run_driver_op(op)), |result| {
-                Message::UsbDriverReport(match result {
-                    Ok(result) => result,
-                    Err(e) => Err(format!("驱动线程异常: {e}")),
-                })
-            });
-        }
-
-        // 需要提权：以 runas 重启自身；ShellExecuteW 拿不到子进程输出，
-        // 结果只能靠落盘文件回传（重启前先清空，避免读到上一次的"成功"）。
+        // 驱动操作**永远**交给独立子进程执行（已提权时 runas 不再弹 UAC）：
+        // 这样进度窗与结果框一定跟着真正干活的那个进程出现，
+        // 而不是"主进程提权就静默跑完"。ShellExecuteW 拿不到子进程输出，
+        // 进度与结果只能靠落盘文件回传（启动前清空，避免读到上一次的）。
         usb::driver::clear_result();
+        usb::driver::clear_progress();
         let requested_at = usb::driver::now_secs();
         match usb::driver::relaunch_elevated(op.cli_arg()) {
             Ok(()) => {
@@ -561,7 +569,7 @@ impl AppState {
                 tray::set_usb_status(&text);
                 self.notice = text;
                 self.notice_level = NoticeLevel::Info;
-                Task::perform(wait_driver_result(requested_at), Message::UsbDriverReport)
+                Task::stream(driver_wait_stream(requested_at))
             }
             Err(e) => {
                 self.driver_busy = false;
@@ -592,13 +600,13 @@ impl AppState {
             let _ = self.update(Message::SetUsbLink(false));
         }
         if changed {
-            tray::refresh_menu(
-                self.config.resolved_water_target_ms(),
-                &self.config.language,
-                self.usb_link,
-                self.driver_installed,
-                self.driver_bound,
-            );
+            tray::refresh_menu(tray::MenuState {
+                water_target_ms: self.config.resolved_water_target_ms(),
+                language: &self.config.language,
+                usb_link: self.usb_link,
+                driver_installed: self.driver_installed,
+                driver_bound: self.driver_bound,
+            });
         }
     }
 
@@ -719,13 +727,13 @@ impl AppState {
                 if self.persist_config() {
                     self.clear_info_notice();
                 }
-                tray::refresh_menu(
-                    self.config.resolved_water_target_ms(),
-                    &self.config.language,
-                    self.usb_link,
-                    self.driver_installed,
-                    self.driver_bound,
-                );
+                tray::refresh_menu(tray::MenuState {
+                    water_target_ms: self.config.resolved_water_target_ms(),
+                    language: &self.config.language,
+                    usb_link: self.usb_link,
+                    driver_installed: self.driver_installed,
+                    driver_bound: self.driver_bound,
+                });
                 Task::none()
             }
             Message::ToggleUsbLink => {
@@ -824,6 +832,13 @@ impl AppState {
                 if !self.driver_busy && let Some(state) = state {
                     self.apply_driver_state(state);
                 }
+                Task::none()
+            }
+            Message::UsbDriverProgress(text) => {
+                logf!("[USB/Driver] {text}");
+                tray::set_usb_status(&text);
+                self.notice = text;
+                self.notice_level = NoticeLevel::Info;
                 Task::none()
             }
             Message::UsbDriverReport(result) => {

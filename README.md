@@ -38,6 +38,8 @@ Android phone ↔ bidirectional audio ↔ Windows PC
 > USB Bulk — no Wi-Fi at all. Toggle from the tray / Android settings; first use needs one
 > UAC confirmation via tray → USB → "Install USB driver" (a separate "Uninstall USB
 > driver" item appears next to it, removing only what this app installed).
+> Note: the driver takes over the phone's MTP interface — file transfer over the cable
+> stops working while it is installed; uninstall the driver to transfer files.
 > Architecture, port map and the 12 field-tested pitfalls: [docs/USB_LINK.md](docs/USB_LINK.md).
 
 ---

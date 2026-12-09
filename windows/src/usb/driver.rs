@@ -428,18 +428,21 @@ impl UninstallSummary {
 ///
 /// 需要管理员权限（`pnputil /delete-driver` 会拒绝非提升进程）。
 pub fn uninstall() -> Result<UninstallSummary, String> {
+    report(1, 3, "枚举驱动库…");
     let footprint = probe();
     if let Some(e) = footprint.error {
         return Err(e);
     }
     let mut summary = UninstallSummary::default();
     for package in &footprint.packages {
+        report(2, 3, &format!("删除 {}…", package.published));
         match delete_package(&package.published) {
             Ok(()) => summary.removed.push(package.published.clone()),
             Err(e) => summary.failures.push((package.published.clone(), e)),
         }
     }
     // 只有全部删除成功才清本程序的临时文件：失败时留着 INF/DLL 便于重试
+    report(3, 3, "清理本程序文件…");
     summary.cleaned_files = if summary.failures.is_empty() {
         cleanup_local_files()
     } else {
@@ -522,6 +525,86 @@ fn output_tail(out: &Output) -> String {
 
 fn result_path() -> PathBuf {
     local_app_dir().join("driver_result.txt")
+}
+
+fn progress_path() -> PathBuf {
+    local_app_dir().join("driver_progress.txt")
+}
+
+/// 当前进度（子进程写文件；弹窗与托盘文案共用同一句）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub done: usize,
+    pub total: usize,
+    pub text: String,
+}
+
+fn write_progress(done: usize, total: usize, text: &str) {
+    let path = progress_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let body = format!(
+        "ts={}\ndone={done}\ntotal={total}\ntext={}\n",
+        now_secs(),
+        text.replace(['\r', '\n'], " ")
+    );
+    let _ = std::fs::write(&path, body);
+}
+
+/// 主进程读进度（500 ms 轮询一次，用于托盘状态行）。
+pub fn read_progress() -> Option<Progress> {
+    let text = std::fs::read_to_string(progress_path()).ok()?;
+    let mut done = 0usize;
+    let mut total = 0usize;
+    let mut label = String::new();
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("done", value)) => done = value.parse().unwrap_or(0),
+            Some(("total", value)) => total = value.parse().unwrap_or(0),
+            Some(("text", value)) => label = value.to_string(),
+            _ => {}
+        }
+    }
+    if label.is_empty() {
+        return None;
+    }
+    Some(Progress {
+        done,
+        total,
+        text: label,
+    })
+}
+
+pub fn clear_progress() {
+    let _ = std::fs::remove_file(progress_path());
+}
+
+/// 进度窗回调（子进程里唯一的使用者）。
+type Sink = Box<dyn Fn(&Progress)>;
+
+thread_local! {
+    /// 子进程里的进度窗：report() 同时更新它和进度文件。
+    static PROGRESS_SINK: std::cell::RefCell<Option<Sink>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_progress_sink(sink: Option<Sink>) {
+    PROGRESS_SINK.with(|slot| *slot.borrow_mut() = sink);
+}
+
+/// 上报一步进度：写文件（给主进程）+ 通知弹窗（若在提权子进程里）。
+fn report(done: usize, total: usize, text: &str) {
+    let progress = Progress {
+        done,
+        total,
+        text: text.to_string(),
+    };
+    write_progress(done, total, text);
+    PROGRESS_SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink(&progress);
+        }
+    });
 }
 
 pub fn now_secs() -> u64 {
@@ -787,6 +870,7 @@ impl Libwdi {
             outcomes: Vec::new(),
             prestaged: Vec::new(),
         };
+        report(1, 4, "枚举手机与驱动库…");
         // 先给设备一点时间出现：常见顺序是"点安装 → 才把手机插上"，
         // 而真正需要绑定的正是刚插上来的这台。等不到也照常往下走。
         if !self.wait_for_device(DEVICE_WAIT) {
@@ -795,6 +879,7 @@ impl Libwdi {
                 DEVICE_WAIT.as_secs()
             );
         }
+        report(2, 4, "绑定手机接口…");
         for round in 0..rounds {
             let Some((seen, outcomes)) = self.install_once() else {
                 break;
@@ -812,9 +897,11 @@ impl Libwdi {
         }
         // 最后一件事：把 18D1:2D00..2D05 的驱动包预装进驱动库，
         // 这样手机被切到配件模式时 PnP 会自动绑定，不需要"再点一次安装"
+        report(3, 4, "预装 AOA 驱动包…");
         let work_dir = work_dir();
         let _ = std::fs::create_dir_all(&work_dir);
         summary.prestaged = self.prestage_aoa(&work_dir);
+        report(4, 4, "完成");
         summary
     }
 
@@ -1024,6 +1111,7 @@ impl Libwdi {
                 detail: format!("生成 INF 失败: {}", self.error_text(rc)),
             };
         }
+        report(2, 4, &format!("绑定 {target}…"));
         let inst = WdiOptionsInstallDriver {
             hwnd: std::ptr::null_mut(),
             install_filter_driver: 0,
@@ -1099,6 +1187,7 @@ pub fn relaunch_elevated(arg: &str) -> Result<(), String> {
 
 /// 提升后的子进程入口：装驱动 → 回传结果 → 弹框告知 → 退出。
 pub fn run_elevated_install_cli() {
+    begin_progress("UDP2CAL — USB 驱动安装", 4);
     let (text, report) = match Libwdi::load() {
         Ok(lib) => {
             let summary = lib.install_winusb_for_android(3, Duration::from_secs(4));
@@ -1109,11 +1198,13 @@ pub fn run_elevated_install_cli() {
             DriverReport::failed(Op::Install, &e),
         ),
     };
+    end_progress();
     finish_cli(&text, &report);
 }
 
 /// 提升后的子进程入口：卸载本程序安装的驱动 → 回传结果 → 弹框告知 → 退出。
 pub fn run_elevated_uninstall_cli() {
+    begin_progress("UDP2CAL — 卸载 USB 驱动", 3);
     let (text, report) = match uninstall() {
         Ok(summary) => (uninstall_text(&summary), summary.report()),
         Err(e) => (
@@ -1121,6 +1212,7 @@ pub fn run_elevated_uninstall_cli() {
             DriverReport::failed(Op::Uninstall, &e),
         ),
     };
+    end_progress();
     finish_cli(&text, &report);
 }
 
@@ -1193,6 +1285,25 @@ fn uninstall_text(summary: &UninstallSummary) -> String {
         summary.removed.len() + summary.failures.len(),
         summary.cleaned_files
     )
+}
+
+/// 显示进度窗并把它挂到 `report()` 上（`--quiet` 时不弹：脚本化场景）。
+fn begin_progress(title: &str, total: usize) {
+    if std::env::args().any(|a| a == "--quiet") {
+        return;
+    }
+    let Some(window) = crate::usb::progress::ProgressWindow::show(title, "准备中…", total) else {
+        return;
+    };
+    let cell = std::cell::RefCell::new(window);
+    set_progress_sink(Some(Box::new(move |progress: &Progress| {
+        cell.borrow_mut().update(progress.done, progress.total, &progress.text);
+    })));
+}
+
+/// 关掉进度窗（sink 里持有窗口，丢掉即销毁），随后由 `finish_cli` 弹结果框。
+fn end_progress() {
+    set_progress_sink(None);
 }
 
 /// 子进程收尾：stderr / 日志文件 / 结果回传 / 弹框。
