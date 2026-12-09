@@ -1332,8 +1332,9 @@ fn install_text(summary: &InstallSummary) -> String {
 
     if summary.seen == 0 {
         head.push_str("\n请插好手机（并关闭 USB 调试），再点一次「安装 USB 驱动」。");
-    } else if summary.bound_ok() > 0 {
-        head.push_str("\n现在可以启用「USB 链路」了。");
+    } else if summary.bound_ok() > 0 || summary.all_bound() {
+        // 这条必须写进结果框：用户装完看不到"MTP 没了"，只会以为手机坏了
+        head.push_str("\n⚠ 驱动已接管手机的 MTP 接口：要传文件请先在托盘「卸载 USB 驱动」。");
     }
     head
 }
@@ -1583,7 +1584,8 @@ Provider Name:      libwdi
         let text = install_text(&summary);
         assert!(text.contains("1/2 个接口已绑定 WinUSB。"), "{text}");
         assert!(text.contains("AOA 预装包：1/1"), "{text}");
-        assert!(text.contains("现在可以启用「USB 链路」了"), "{text}");
+        // 结果框必须写明"要传文件请先卸载驱动"：装完 MTP 就没了
+        assert!(text.contains("要传文件请先在托盘「卸载 USB 驱动」"), "{text}");
     }
 
     #[test]

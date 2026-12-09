@@ -95,28 +95,6 @@ impl AppState {
             Color::from_rgb(0.90, 0.55, 0.15)
         };
 
-        // USB 链路徽标：贴在「目标地址」卡片的标题行右侧。
-        // 只占标题行的高度，不改变卡片高度——主窗口是刻意设计的 322×322 正方形。
-        let usb_chip: Element<'_, Message> = match &self.usb_state {
-            usb::aoa::LinkState::Disabled => Space::new().into(),
-            // 就绪时把 pid 与端点一起显示：排查时一眼能确认走的是哪条配件通道
-            usb::aoa::LinkState::Linked { pid, ep_in, ep_out } => text(format!(
-                "{} · {pid:04x} {ep_in:02x}/{ep_out:02x}",
-                t("usb.chip_linked")
-            ))
-            .size(11)
-            .color(accent)
-            .into(),
-            state => {
-                let (label, color) = match state {
-                    usb::aoa::LinkState::Probing => (t("usb.chip_probing"), dim),
-                    usb::aoa::LinkState::NoDriver => (t("usb.chip_nodriver"), red),
-                    usb::aoa::LinkState::NoDevice => (t("usb.chip_nodevice"), dim),
-                    _ => (t("usb.chip_failed"), red),
-                };
-                text(label).size(11).color(color).into()
-            }
-        };
 
         // ── 底部状态行（永远只占一行，三种状态互斥）──
         //   未启动        → 广播地址
@@ -245,7 +223,6 @@ impl AppState {
                         .size(14)
                         .color(dim),
                         Space::new().width(Length::Fill),
-                        usb_chip,
                     ]
                     .align_y(Alignment::Center),
                     Space::new().height(4),
@@ -390,6 +367,35 @@ impl AppState {
                 row![
                     text(footer_left).size(10).color(grey),
                     Space::new().width(Length::Fill),
+                    // USB 指示（仿 VB-Cable 的小色块）：装了驱动才出现；
+                    // 链路通=绿，其余（未连手机 / 未握手 / 失败）=红。
+                    {
+                        let usb_badge: Element<'_, Message> = if self.driver_bound {
+                            let badge = if matches!(
+                                self.usb_state,
+                                usb::aoa::LinkState::Linked { .. }
+                            ) {
+                                accent
+                            } else {
+                                red
+                            };
+                            container(text("USB").size(10).color(Color::WHITE))
+                                .padding([1, 6])
+                                .style(move |_: &iced::Theme| container::Style {
+                                    background: Some(iced::Background::Color(badge)),
+                                    border: iced::Border {
+                                        radius: 3.0.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                })
+                                .into()
+                        } else {
+                            Space::new().into()
+                        };
+                        usb_badge
+                    },
+                    Space::new().width(8),
                     text(footer_right).size(10).color(footer_right_color),
                 ]
                 .align_y(Alignment::Center),

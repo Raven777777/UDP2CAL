@@ -87,7 +87,6 @@ pub(crate) struct MenuState<'a> {
     pub water_target_ms: u32,
     pub language: &'a str,
     pub driver_installed: bool,
-    pub driver_bound: bool,
 }
 
 pub(crate) fn install_tray(
@@ -165,7 +164,6 @@ fn build_menu(state: MenuState<'_>) -> tray_icon::menu::Menu {
         water_target_ms,
         language,
         driver_installed,
-        driver_bound,
     } = state;
     let tray_menu = tray_icon::menu::Menu::new();
     let delay_menu = tray_icon::menu::Submenu::with_id(
@@ -247,21 +245,7 @@ fn build_menu(state: MenuState<'_>) -> tray_icon::menu::Menu {
         .build();
     let _ = usb_menu.append(&usb_status_item);
     USB_STATUS_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_status_item));
-    // 最后一行常驻说明：驱动装没装、以及"装了驱动就不能传文件"这个硬事实，
-    // 否则用户只会觉得"数据线插着怎么找不到手机"。
-    let hint = if driver_bound {
-        i18n::t("usb.hint_bound")
-    } else if driver_installed {
-        i18n::t("usb.hint_unbound")
-    } else {
-        i18n::t("usb.hint_absent")
-    };
-    let usb_hint_item = tray_icon::menu::MenuItemBuilder::new()
-        .id("usb-hint".into())
-        .text(hint)
-        .enabled(false)
-        .build();
-    let _ = usb_menu.append(&usb_hint_item);
+    // 菜单保持简洁：不放常驻说明，细节都放在安装/卸载的结果弹窗里。
     // ⚠ 别漏：子菜单必须挂到托盘菜单上（漏过一次，整个 USB 菜单凭空消失）
     let _ = tray_menu.append(&usb_menu);
 
@@ -563,7 +547,6 @@ mod tests {
                 water_target_ms: 120,
                 language: "zh-CN",
                 driver_installed: installed,
-                driver_bound: bound,
             });
             let usb = menu
                 .items()
@@ -583,31 +566,18 @@ mod tests {
                 !ids.iter().any(|id| id == "usb-link"),
                 "不该再有 USB 链路开关: {ids:?}"
             );
-            // 说明行随"有没有绑定设备"变化
-            let hint = usb
-                .items()
-                .into_iter()
-                .find(|item| item.id().0 == "usb-hint")
-                .expect("说明行必须在");
-            let hint_text = match hint {
-                MenuItemKind::MenuItem(item) => item.text(),
-                other => panic!("说明行应是普通菜单项: {}", other.id().0),
-            };
-            let expected = if bound {
-                i18n::t("usb.hint_bound")
-            } else if installed {
-                i18n::t("usb.hint_unbound")
-            } else {
-                i18n::t("usb.hint_absent")
-            };
-            assert_eq!(hint_text, expected, "说明行文案");
+            // 菜单保持简洁：不再有常驻说明行
+            assert!(
+                !ids.iter().any(|id| id == "usb-hint"),
+                "不该再有常驻说明行: {ids:?}"
+            );
             assert_eq!(
                 ids.iter().any(|id| id == "usb-driver-uninstall"),
                 installed,
                 "卸载项只在有包时出现: {ids:?}"
             );
             assert!(ids.iter().any(|id| id == "usb-status"), "状态行: {ids:?}");
-            assert!(ids.iter().any(|id| id == "usb-hint"), "说明行: {ids:?}");
+            let _ = bound;
         }
     }
 }
