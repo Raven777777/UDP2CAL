@@ -16,7 +16,7 @@ use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
 const LIBWDI_DLL: &[u8] = include_bytes!("../../../vendor/libwdi/x86_64/libwdi.dll");
@@ -1430,28 +1430,19 @@ fn finish_cli(text: &str, report: &DriverReport) {
     }
     // --quiet：脚本化/自动化测试时不要弹框（结果已经落盘 + 进主进程日志）
     if !std::env::args().any(|a| a == "--quiet") {
-        // 装的时候没插手机也算"需要用户动手"，不能给个成功标记就完事
+        // 装的时候没插手机也算"需要用户动手"，不能用成功色
         let needs_action = report.failed > 0
             || report.prestage_failed > 0
             || (report.op == Op::Install && report.seen == 0);
-        show_message("UDP2CAL — USB 驱动", text, needs_action);
+        let title = match report.op {
+            Op::Install => "UDP2CAL — USB 驱动安装",
+            Op::Uninstall => "UDP2CAL — 卸载 USB 驱动",
+        };
+        crate::usb::progress::show_message(title, text, !needs_action);
     }
 }
 
-fn show_message(title: &str, text: &str, error: bool) {
-    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let icon = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
-    // SAFETY: 两个宽字符串都以 0 结尾且在本作用域内存活
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR::from_raw(text_w.as_ptr()),
-            PCWSTR::from_raw(title_w.as_ptr()),
-            MB_OK | icon,
-        );
-    }
-}
+
 
 #[cfg(test)]
 mod tests {
