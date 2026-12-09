@@ -69,6 +69,7 @@ Android Release 构建未配置发布密钥时只告警并回落到本机调试�
 | [docs/PERF_PROFILE.md](docs/PERF_PROFILE.md) | 性能剖析工具链与 PLC/Opus 基准实测 |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md)       | 版本历史                            |
 | [docs/BUGFIX.md](docs/BUGFIX.md)             | 现行代码的 Bug 根因档案                  |
+| [docs/USB_LINK.md](docs/USB_LINK.md)         | USB（AOA）链路：架构与端口约定、WinUSB/libusb 驱动安装、实测坑 |
 | [docs/LEGAL.md](docs/LEGAL.md)               | 版权声明、GPL-3.0 授权、第三方组件许可         |
 | [docs/archive/](docs/archive/)               | 历史存档：v2 协议、迁移计划、历次审查报告、旧修复记录   |
 

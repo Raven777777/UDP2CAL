@@ -71,6 +71,7 @@ All technical documentation lives in [`docs/`](docs/README.md). (Documents are i
 | [docs/PERF_PROFILE.md](docs/PERF_PROFILE.md) | CPU profiling tools and benchmark baselines |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md)         | Version history                                                       |
 | [docs/BUGFIX.md](docs/BUGFIX.md)               | Root-cause archive of bugs in the current code                        |
+| [docs/USB_LINK.md](docs/USB_LINK.md)           | USB (AOA) transport: architecture, port map, WinUSB/libusb driver install, field-tested pitfalls |
 | [docs/LEGAL.md](docs/LEGAL.md)                 | Copyright, GPL-3.0 licensing, third-party component licenses          |
 | [docs/archive/](docs/archive/)                 | Historical archive: v2 protocol, migration plans, past review reports, old fix notes |
 

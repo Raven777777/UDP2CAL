@@ -34,6 +34,7 @@
 | [PERF_PROFILE.md](PERF_PROFILE.md) | 性能剖析工具链（samply/hyperfine 本机踩坑）、CPU 剖析基线、PLC/缓冲基准 | 调优、性能回归 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本历史与重大变更（按版本倒序） | 全部 |
 | [BUGFIX.md](BUGFIX.md) | **现行代码**的 bug 根因档案 | 全部 |
+| [USB_LINK.md](USB_LINK.md) | USB（AOA）链路：架构与端口约定、libusb/libwdi 驱动安装、12 条实测坑 | 维护者、排障 |
 | [archive/CONTROL_PLANE_REMEDIATION.md](archive/CONTROL_PLANE_REMEDIATION.md) | 私有控制面 / 网络架构审查快照、首批整改记录与未完成风险 | 追溯 |
 | [archive/CODE_REVIEW_2026-10-28.md](archive/CODE_REVIEW_2026-10-28.md) | 2026-10-28 全流程审查：8 项修复、验证证据与保留风险 | 维护者、发布审查 |
 | [LEGAL.md](LEGAL.md) | 版权、GPL-3.0、第三方组件许可 | 分发者、合规审查 |
@@ -73,6 +74,7 @@ docs/
 ├─ PERF_PROFILE.md            # 性能剖析工具链与基线
 ├─ CHANGELOG.md               # 版本历史
 ├─ BUGFIX.md                  # 现行代码的根因档案
+├─ USB_LINK.md                # USB（AOA）链路：架构、端口、驱动安装与实测坑
 ├─ LEGAL.md                   # 许可证与合规
 ├─ archive/                   # 历史存档（不维护，不作为规范引用；见 archive/README.md）
 │  ├─ README.md                        # 存档索引

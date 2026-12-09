@@ -33,6 +33,9 @@
 | [**audiopus**](https://github.com/djg/audiopus-rs) (0.3.0-rc.0) | ISC | Rust Opus 编解码封装（`vendor/audiopus` 副本含本地扩展，见其 README） |
 | [**audiopus_sys**](https://github.com/serenity-rs/audiopus_sys) (0.2.2) | ISC | Opus 构建与 FFI 绑定（`vendor/audiopus_sys` 副本改读共享 `opus-src/`，见其 README） |
 | [**windows-rs**](https://github.com/microsoft/windows-rs) (0.62) | MIT OR Apache-2.0 | Windows Win32/COM API |
+| [**rusb**](https://github.com/a1ien/rusb) (0.9) / [**libusb1-sys**](https://github.com/a1ien/rusb) (0.7) | MIT | USB（AOA）链路的 libusb 安全绑定与构建脚本（`vendored` 特性，静态编译免运行期 DLL） |
+| [**libusb**](https://libusb.info/) (1.0.x，由 libusb1-sys vendored 编译) | LGPL-2.1-or-later | USB 底层传输：AOA 控制传输 51/52/53 与配件模式 Bulk 收发（见 [USB_LINK.md](USB_LINK.md)） |
+| [**libwdi**](https://github.com/pbatard/libwdi) (1.5.1) | LGPL-3.0-or-later | 内嵌 WinUSB 驱动安装库（`vendor/libwdi/x86_64/libwdi.dll`，运行期动态加载，可自行替换，见其 README） |
 | [**socket2**](https://crates.io/crates/socket2) / [**tray-icon**](https://crates.io/crates/tray-icon) / [**winreg**](https://crates.io/crates/winreg) / [**image**](https://crates.io/crates/image) / [**jni-sys**](https://crates.io/crates/jni-sys) | MIT OR Apache-2.0（winreg 为 MIT） | 套接字选项、托盘、注册表、图像解码、JNI 边界 |
 | **AndroidX**（activity-compose / lifecycle-runtime-compose / core-ktx） | Apache-2.0 | Android 生命周期与 Compose 运行时 |
 | [**Jetpack Compose**](https://developer.android.com/jetpack/compose) + **Material 3** | Apache-2.0 | Android 端现代 UI |
@@ -50,6 +53,8 @@
 | MIT | 兼容 | 保留原始版权与许可声明即可 |
 | ISC | 兼容 | audiopus / audiopus_sys（功能上等同 MIT 简化版），保留声明即可 |
 | Apache-2.0 | 兼容（GPL-3.0） | 需保留 NOTICE 与专利条款；不与 GPL-2.0 兼容 |
+| LGPL-2.1-or-later | 兼容 | libusb：静态链接（vendored）需提供重新链接手段——本项目入库存放 `windows/Cargo.lock` 与 `build.bat`，任何人可用 [docs/BUILD.md](BUILD.md) 重建替换 |
+| LGPL-3.0-or-later | 兼容 | libwdi：以**动态链接**方式使用（运行期释放 DLL 后 `LoadLibraryW`），用户可自行替换该 DLL；上游源码公开，重建脚本 `scripts/deps/build-libwdi.ps1` |
 
 > 分发二进制产物时，须一并提供本项目的 GPL-3.0 授权文本与对应源代码获取方式。
 
@@ -61,3 +66,4 @@
 2. Android 关于页显示 GPL v3 授权文字，不得出现「未经授权 禁止转载 修改 二次发布」等与 GPL 冲突的表述
 3. 保留第三方组件的版权声明与许可证文本
 4. 提供获取对应源代码的明确途径
+5. USB 链路额外的 LGPL 组件（libusb / libwdi）：随包附 `vendor/libwdi/COPYING-LGPL`，并提供重建/替换说明（见 [`vendor/libwdi/README.md`](../vendor/libwdi/README.md) 与 [USB_LINK.md](USB_LINK.md)）
