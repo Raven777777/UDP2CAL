@@ -748,13 +748,25 @@ impl Libwdi {
         let Ok(dir_c) = CString::new(dir.clone()) else {
             return outcomes;
         };
+        // 幂等：同名包已在驱动库里就跳过。
+        //
+        // libwdi 生成的 INF 把 `DriverVer` 打成当天日期，`pnputil /add-driver`
+        // 因此每次都当新包收下——实测同一 PID 堆了 3 份（本机 20 个包）。
+        // 预装是"驱动库里有没有覆盖这些硬件 ID 的包"，已经覆盖就没必要再加。
+        let footprint = probe();
+        let mut skipped = 0usize;
         for pid in crate::usb::aoa::AOA_PIDS {
+            let inf_file = format!("udp2cal_aoa_{pid:04x}.inf");
+            if footprint.has_original(&inf_file) {
+                skipped += 1;
+                continue;
+            }
             let hwid = format!("USB\\VID_{:04X}&PID_{:04X}", crate::usb::aoa::AOA_VID, pid);
             let Ok(hwid_c) = CString::new(hwid.clone()) else {
                 continue;
             };
             let desc_c = CString::new("UDP2CAL AOA accessory").unwrap();
-            let inf_name = match CString::new(format!("udp2cal_aoa_{pid:04x}.inf")) {
+            let inf_name = match CString::new(inf_file.clone()) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -813,6 +825,9 @@ impl Libwdi {
                 ok,
                 detail: if ok { format!("已预装（{detail}）") } else { detail },
             });
+        }
+        if skipped > 0 {
+            eprintln!("[USB/Driver] 已有同名驱动包，跳过预装: {skipped} 个");
         }
         outcomes
     }
