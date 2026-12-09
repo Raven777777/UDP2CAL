@@ -580,7 +580,12 @@ impl AppState {
 
     /// 应用一次探测结果：两件事都可能变，且都会改变菜单结构
     /// （「卸载」看 installed，「USB 链路」看 bound），所以要整份重建。
-    fn apply_driver_state(&mut self, state: usb::driver::DriverUi) {
+    /// 应用一次探测结果，并**把链路开关作为任务返回**。
+    ///
+    /// ⚠ 这里必须返回 `Task`：`self.update(Message::SetLink(true))` 返回的是
+    /// 真正的握手任务，用 `let _ =` 丢掉就等于"设了状态但从不握手"——
+    /// 表现是装完驱动后链路永远停在「正在枚举/握手…」，插拔手机也不识别。
+    fn apply_driver_state(&mut self, state: usb::driver::DriverUi) -> Task<Message> {
         let changed = state.installed != self.driver_installed || state.bound != self.driver_bound;
         logf!(
             "[USB/Driver] 状态: 有包 {} -> {}，已绑定 {} -> {}",
@@ -591,10 +596,15 @@ impl AppState {
         );
         self.driver_installed = state.installed;
         self.driver_bound = state.bound;
-        if !state.bound && self.usb_link {
-            // 没有绑定就没有链路：强制关掉，别让开关撒谎
+        let mut task = Task::none();
+        if state.bound && !self.usb_link {
+            // 装驱动 = 用链路：绑定好了立刻握手，不需要用户再点
+            logf!("[USB/Driver] 设备已绑定，自动启用 USB 链路");
+            task = self.update(Message::SetLink(true));
+        } else if !state.bound && self.usb_link {
+            // 卸载/解绑后链路必须停：设备已经回到 MTP
             logf!("[USB/Driver] 未绑定设备，停用 USB 链路");
-            let _ = self.update(Message::SetLink(false));
+            task = self.update(Message::SetLink(false));
         }
         if changed {
             tray::refresh_menu(tray::MenuState {
@@ -604,6 +614,7 @@ impl AppState {
                 driver_bound: self.driver_bound,
             });
         }
+        task
     }
 
     /// 操作结论 → 提示文案（描述"刚才发生了什么"；菜单文字另由真实状态决定）。
@@ -816,7 +827,8 @@ impl AppState {
             Message::DriverState(state) => {
                 // 驱动操作进行中不采信周期探测：删到一半会让菜单乱跳
                 if !self.driver_busy && let Some(state) = state {
-                    self.apply_driver_state(state);
+                    // 必须把任务返回出去，否则自动握手的那一步会被丢掉
+                    return self.apply_driver_state(state);
                 }
                 Task::none()
             }
