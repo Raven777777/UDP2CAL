@@ -325,16 +325,9 @@ fn usb_status_text(state: &usb::aoa::LinkState) -> String {
     match state {
         S::Disabled => i18n::t("usb.idle"),
         S::Probing => i18n::t("usb.probing"),
-        S::Linked { pid, ep_in, ep_out } => {
-            let (pid, ep_in, ep_out) = (
-                format!("{pid:04x}"),
-                format!("{ep_in:02x}"),
-                format!("{ep_out:02x}"),
-            );
-            i18n::tf(
-                "usb.linked",
-                &[("pid", &pid), ("ep_in", &ep_in), ("ep_out", &ep_out)],
-            )
+        S::Linked { pid, .. } => {
+            // 端点号只进日志：托盘菜单里带括号会把整行撑长（真机反馈）
+            i18n::tf("usb.linked", &[("pid", &format!("{pid:04x}"))])
         }
         S::NoDevice => i18n::t("usb.no_device"),
         S::NoDriver => i18n::t("usb.no_driver"),

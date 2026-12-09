@@ -14,6 +14,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    ScreenToClient,
     DT_CALCRECT, DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject,
     DrawTextW, EndPaint, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FillRect, FW_BOLD, FW_NORMAL,
     GetDC, GetStockObject, HBRUSH, HFONT, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode,
@@ -488,8 +489,14 @@ unsafe extern "system" fn msg_wndproc(
             LRESULT(0)
         }
         WM_NCHITTEST => {
-            let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            // ⚠ WM_NCHITTEST 的 lParam 是**屏幕坐标**，而 button 是客户区矩形。
+            // 不换算成客户区，按钮就永远命中不了，点击全被当成拖动 → 关不掉。
+            let mut point = windows::Win32::Foundation::POINT {
+                x: (lparam.0 & 0xFFFF) as u16 as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+            };
+            let _ = unsafe { ScreenToClient(hwnd, &mut point) };
+            let (x, y) = (point.x, point.y);
             let on_button = MSG.with(|slot| {
                 slot.borrow().as_ref().is_some_and(|state| {
                     x >= state.button.left
