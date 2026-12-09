@@ -77,12 +77,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static USB_STATUS_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
-    /// 「安装 USB 驱动」项：永远可用（新插的手机需要它来绑定接口）。
-    static USB_DRIVER_INSTALL_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
-        const { std::cell::RefCell::new(None) };
-    /// 「卸载 USB 驱动」项：驱动库里没有本程序的包时置灰。
-    static USB_DRIVER_UNINSTALL_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 static TRAY_COMMANDS: OnceLock<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<TrayCommand>>> =
@@ -99,6 +93,7 @@ pub(crate) fn install_tray(
     language: &str,
     usb_link: bool,
     driver_installed: bool,
+    driver_bound: bool,
 ) -> Option<tray_icon::TrayIcon> {
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     let _ = TRAY_COMMANDS.set(tokio::sync::Mutex::new(receiver));
@@ -143,7 +138,13 @@ pub(crate) fn install_tray(
         },
     ));
 
-    let menu = build_menu(water_target_ms, language, usb_link, driver_installed);
+    let menu = build_menu(
+        water_target_ms,
+        language,
+        usb_link,
+        driver_installed,
+        driver_bound,
+    );
 
     let tray_icon_img = match tray_icon::Icon::from_rgba(icon_rgba, width, height) {
         Ok(icon) => icon,
@@ -175,6 +176,7 @@ fn build_menu(
     language: &str,
     usb_link: bool,
     driver_installed: bool,
+    driver_bound: bool,
 ) -> tray_icon::menu::Menu {
     let tray_menu = tray_icon::menu::Menu::new();
     let delay_menu = tray_icon::menu::Submenu::with_id(
@@ -229,12 +231,20 @@ fn build_menu(
     let usb_menu = tray_icon::menu::Submenu::with_id("usb-menu", i18n::t("menu.usb"), true);
     // 不用 CheckMenuItem：勾选位既当显示又当状态，muda 点击时会自动翻转，
     // 极易与实际状态错相（实测"点两次才生效"）。改用普通菜单项，状态只写在文字里。
-    let usb_link_item = tray_icon::menu::MenuItemBuilder::new()
-        .id("usb-link".into())
-        .text(usb_link_label(usb_link))
-        .enabled(true)
-        .build();
-    let _ = usb_menu.append(&usb_link_item);
+    // 链路项只在"绑定过设备"时出现：没有驱动就没有链路，点了必然失败。
+    // 一次预装（装的时候没插手机）不构成"有驱动"——手机接口根本没绑上。
+    if driver_bound {
+        let usb_link_item = tray_icon::menu::MenuItemBuilder::new()
+            .id("usb-link".into())
+            .text(usb_link_label(usb_link))
+            .enabled(true)
+            .build();
+        let _ = usb_menu.append(&usb_link_item);
+        USB_LINK_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_link_item));
+    } else {
+        // 菜单重建时旧句柄必须清掉，否则 set_usb_link_state 会改到已移除的项
+        USB_LINK_ITEM.with(|slot| *slot.borrow_mut() = None);
+    }
     // 安装与卸载分成两项，不做「一个菜单项来回换文案」：
     // 换了文案就有死角——驱动库里有预装包、但新插的手机还没绑定接口时，
     // 菜单只剩「卸载」，用户没有任何入口能补绑定（真机踩到过）。
@@ -244,23 +254,38 @@ fn build_menu(
         .enabled(true)
         .build();
     let _ = usb_menu.append(&usb_driver_install_item);
-    let usb_driver_uninstall_item = tray_icon::menu::MenuItemBuilder::new()
-        .id("usb-driver-uninstall".into())
-        .text(i18n::t("menu.usb_driver_uninstall"))
-        .enabled(driver_installed)
-        .build();
-    let _ = usb_menu.append(&usb_driver_uninstall_item);
+    // 卸载项：库里没有任何本程序的包时不出现（没东西可删）
+    if driver_installed {
+        let usb_driver_uninstall_item = tray_icon::menu::MenuItemBuilder::new()
+            .id("usb-driver-uninstall".into())
+            .text(i18n::t("menu.usb_driver_uninstall"))
+            .enabled(true)
+            .build();
+        let _ = usb_menu.append(&usb_driver_uninstall_item);
+    } else {
+    }
     let usb_status_item = tray_icon::menu::MenuItemBuilder::new()
         .id("usb-status".into())
         .text(i18n::t("usb.idle"))
         .enabled(false)
         .build();
     let _ = usb_menu.append(&usb_status_item);
-    USB_LINK_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_link_item));
     USB_STATUS_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_status_item));
-    USB_DRIVER_INSTALL_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_driver_install_item));
-    USB_DRIVER_UNINSTALL_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_driver_uninstall_item));
-    let _ = tray_menu.append(&usb_menu);
+    // 最后一行常驻说明：驱动装没装、以及"装了驱动就不能传文件"这个硬事实，
+    // 否则用户只会觉得"数据线插着怎么找不到手机"。
+    let hint = if driver_bound {
+        i18n::t("usb.hint_bound")
+    } else if driver_installed {
+        i18n::t("usb.hint_unbound")
+    } else {
+        i18n::t("usb.hint_absent")
+    };
+    let usb_hint_item = tray_icon::menu::MenuItemBuilder::new()
+        .id("usb-hint".into())
+        .text(hint)
+        .enabled(false)
+        .build();
+    let _ = usb_menu.append(&usb_hint_item);
 
     let quit_item = tray_icon::menu::MenuItemBuilder::new()
         .id("quit".into())
@@ -278,8 +303,15 @@ pub(crate) fn refresh_menu(
     language: &str,
     usb_link: bool,
     driver_installed: bool,
+    driver_bound: bool,
 ) {
-    let menu = build_menu(water_target_ms, language, usb_link, driver_installed);
+    let menu = build_menu(
+        water_target_ms,
+        language,
+        usb_link,
+        driver_installed,
+        driver_bound,
+    );
     TRAY_ICON.with(|slot| match slot.try_borrow() {
         Ok(slot) => match slot.as_ref() {
             Some(tray) => tray.set_menu(Some(Box::new(menu))),
@@ -308,23 +340,6 @@ pub(crate) fn set_usb_link_state(enabled: bool) {
             None => logf!("[Tray] USB 开关项同步跳过：菜单尚未创建"),
         },
         Err(_) => logf!("[Tray] USB 开关项同步跳过：状态被占用"),
-    });
-}
-
-/// 同步驱动项可用性：没有本程序的包时「卸载」置灰，避免点出一个"无需卸载"。
-///
-/// 「安装」永远可用——它的职责是"把当前插着的手机接口绑上 WinUSB"，
-/// 与驱动库里有没有预装包无关。
-pub(crate) fn set_usb_driver_state(installed: bool) {
-    USB_DRIVER_UNINSTALL_ITEM.with(|slot| match slot.try_borrow() {
-        Ok(slot) => match slot.as_ref() {
-            Some(item) => {
-                item.set_enabled(installed);
-                logf!("[Tray] USB 卸载项可用性已同步: installed = {installed}");
-            }
-            None => logf!("[Tray] USB 卸载项同步跳过：菜单尚未创建"),
-        },
-        Err(_) => logf!("[Tray] USB 卸载项同步跳过：状态被占用"),
     });
 }
 

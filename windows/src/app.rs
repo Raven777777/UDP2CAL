@@ -47,7 +47,7 @@ pub(crate) enum Message {
     /// 驱动操作的结论（安装 / 卸载共用；文案只描述"刚才发生了什么"）
     UsbDriverReport(Result<usb::driver::DriverReport, String>),
     /// 驱动库痕迹探测结果（None = 本轮不可信，保留上一次状态）
-    DriverState(Option<bool>),
+    DriverState(Option<usb::driver::DriverUi>),
     StatusUpdate(StatusInfo),
     Disconnected,
     /// 引擎级失败（监听失败 / 音频初始化失败）：必须回到停止态并把原因显示出来
@@ -116,8 +116,10 @@ pub(crate) struct AppState {
     pub(crate) usb_state: usb::aoa::LinkState,
     /// USB 隧道（链路就绪时存在；Drop 会停线程）
     pub(crate) usb_tunnel: Option<usb::tunnel::TunnelHandle>,
-    /// 驱动库里是否还有本程序装的包——菜单「安装 / 卸载 USB 驱动」文案的唯一依据
+    /// 驱动库里是否还有本程序装的包（决定「卸载 USB 驱动」是否出现）
     pub(crate) driver_installed: bool,
+    /// 是否绑定过设备（决定「USB 链路」是否出现：没绑定就没有链路）
+    pub(crate) driver_bound: bool,
     /// 驱动操作进行中：此间忽略链路回报，避免刚释放的设备又被抢回去
     pub(crate) driver_busy: bool,
 }
@@ -183,15 +185,13 @@ pub(crate) fn run() -> Result<(), iced::Error> {
 
     // 驱动库痕迹：菜单「安装 / 卸载 USB 驱动」的文案由它决定。
     // 探测只读（非提升也能跑），失败按"未安装"处理——最坏情况是多弹一次 UAC。
-    let driver_footprint = usb::driver::probe();
-    match &driver_footprint.error {
-        Some(e) => logf!("[USB/Driver] 驱动库探测失败: {e}"),
-        None => logf!(
-            "[USB/Driver] 驱动库中本程序的包: {} 个",
-            driver_footprint.count()
-        ),
-    }
-    let driver_installed = driver_footprint.installed();
+    let driver_ui = usb::driver::ui_state();
+    logf!(
+        "[USB/Driver] 启动探测：驱动库有包 = {}，已绑定设备 = {}",
+        driver_ui.installed,
+        driver_ui.bound
+    );
+    let (driver_installed, driver_bound) = (driver_ui.installed, driver_ui.bound);
 
     // 初始化图标
     let (icon_rgba, w, h) = tray::load_icon_rgba();
@@ -205,6 +205,7 @@ pub(crate) fn run() -> Result<(), iced::Error> {
         &startup_cfg.language,
         startup_cfg.usb_link != 0,
         driver_installed,
+        driver_bound,
     );
     let tray_ok = tray_icon.is_some();
     if !tray_ok {
@@ -227,8 +228,10 @@ pub(crate) fn run() -> Result<(), iced::Error> {
             // 避免再读一次注册表（两次读取之间配置理论上可能被外部改写）。
             let cfg = startup_cfg.clone();
             let now = Instant::now();
-            // 先取出开关值：cfg 会被 move 进 AppState
-            let usb_link_enabled = cfg.usb_link != 0;
+            // 先取出开关值：cfg 会被 move 进 AppState。
+            // 没绑定过设备就没有链路可用，启动时强制关（不写回注册表：
+            // 驱装好后仍按用户原来的开关生效）
+            let usb_link_enabled = cfg.usb_link != 0 && driver_bound;
             let mut state = AppState {
                 footer_broadcast: i18n::tf(
                     "footer.broadcast_addr",
@@ -259,6 +262,7 @@ pub(crate) fn run() -> Result<(), iced::Error> {
                 usb_state: usb::aoa::LinkState::Disabled,
                 usb_tunnel: None,
                 driver_installed,
+                driver_bound,
                 driver_busy: false,
             };
             // 无人值守启动：UDP2CAL_AUTOSTART=1 时直接进入运行态（自动化测试 /
@@ -370,7 +374,7 @@ async fn wait_driver_result(requested_at: u64) -> Result<usb::driver::DriverRepo
 /// 不能让 UI 线程等它。
 fn probe_driver_state() -> Task<Message> {
     Task::perform(
-        tokio::task::spawn_blocking(|| usb::driver::probe().installed()),
+        tokio::task::spawn_blocking(usb::driver::ui_state),
         |result| Message::DriverState(result.ok()),
     )
 }
@@ -383,12 +387,9 @@ fn driver_watch_stream(_key: &&'static str) -> impl iced::futures::Stream<Item =
         |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
-                // 目录读不到就跳过本轮（权限收紧等），保留上一次状态
-                let Some(installed) = usb::driver::quick_installed() else {
-                    continue;
-                };
-                if let Err(e) = output.try_send(Message::DriverState(Some(installed)))
-                    && e.is_disconnected()
+                if let Err(e) = output.try_send(Message::DriverState(Some(
+                    usb::driver::ui_state(),
+                ))) && e.is_disconnected()
                 {
                     break;
                 }
@@ -572,17 +573,33 @@ impl AppState {
         }
     }
 
-    fn set_driver_installed(&mut self, installed: bool) {
-        if self.driver_installed == installed {
-            return;
-        }
+    /// 应用一次探测结果：两件事都可能变，且都会改变菜单结构
+    /// （「卸载」看 installed，「USB 链路」看 bound），所以要整份重建。
+    fn apply_driver_state(&mut self, state: usb::driver::DriverUi) {
+        let changed = state.installed != self.driver_installed || state.bound != self.driver_bound;
         logf!(
-            "[USB/Driver] 驱动库状态变化: {} -> {}",
+            "[USB/Driver] 状态: 有包 {} -> {}，已绑定 {} -> {}",
             self.driver_installed,
-            installed
+            state.installed,
+            self.driver_bound,
+            state.bound
         );
-        self.driver_installed = installed;
-        tray::set_usb_driver_state(installed);
+        self.driver_installed = state.installed;
+        self.driver_bound = state.bound;
+        if !state.bound && self.usb_link {
+            // 没有绑定就没有链路：强制关掉，别让开关撒谎
+            logf!("[USB/Driver] 未绑定设备，停用 USB 链路");
+            let _ = self.update(Message::SetUsbLink(false));
+        }
+        if changed {
+            tray::refresh_menu(
+                self.config.resolved_water_target_ms(),
+                &self.config.language,
+                self.usb_link,
+                self.driver_installed,
+                self.driver_bound,
+            );
+        }
     }
 
     /// 操作结论 → 提示文案（描述"刚才发生了什么"；菜单文字另由真实状态决定）。
@@ -707,6 +724,7 @@ impl AppState {
                     &self.config.language,
                     self.usb_link,
                     self.driver_installed,
+                    self.driver_bound,
                 );
                 Task::none()
             }
@@ -801,16 +819,17 @@ impl AppState {
             }
             Message::InstallUsbDriver => self.start_driver_op(usb::driver::Op::Install),
             Message::UninstallUsbDriver => self.start_driver_op(usb::driver::Op::Uninstall),
-            Message::DriverState(installed) => {
-                // 驱动操作进行中不采信周期探测：删到一半会让菜单文案乱跳
-                if !self.driver_busy && let Some(installed) = installed {
-                    self.set_driver_installed(installed);
+            Message::DriverState(state) => {
+                // 驱动操作进行中不采信周期探测：删到一半会让菜单乱跳
+                if !self.driver_busy && let Some(state) = state {
+                    self.apply_driver_state(state);
                 }
                 Task::none()
             }
-            Message::UsbDriverReport(report) => {
+            Message::UsbDriverReport(result) => {
                 self.driver_busy = false;
-                match report {
+                let mut auto_enable_link = false;
+                match result {
                     Ok(report) => {
                         for detail in &report.details {
                             logf!("[USB/Driver] {detail}");
@@ -825,6 +844,10 @@ impl AppState {
                         tray::set_usb_status(&text);
                         self.notice = text;
                         self.notice_level = level;
+                        // 装成功（真的绑上了设备）→ 链路默认开启，不用用户再点一次
+                        auto_enable_link = report.op == usb::driver::Op::Install
+                            && report.ok > 0
+                            && !self.usb_link;
                     }
                     Err(e) => {
                         logf!("[USB/Driver] 操作失败: {e}");
@@ -832,8 +855,13 @@ impl AppState {
                         self.notice_level = NoticeLevel::Error;
                     }
                 }
-                // 文案以驱动库的真实状态收尾，不记忆"刚才做了什么"
-                probe_driver_state()
+                // 菜单与文案都以驱动库的真实状态收尾，不记忆"刚才做了什么"
+                let mut tasks = vec![probe_driver_state()];
+                if auto_enable_link {
+                    logf!("[USB/Driver] 驱动已就绪，默认启用 USB 链路");
+                    tasks.push(self.update(Message::SetUsbLink(true)));
+                }
+                Task::batch(tasks)
             }
             Message::ToggleRunning => {
                 if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
