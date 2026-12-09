@@ -428,7 +428,7 @@ impl UninstallSummary {
 ///
 /// 需要管理员权限（`pnputil /delete-driver` 会拒绝非提升进程）。
 pub fn uninstall() -> Result<UninstallSummary, String> {
-    report(1, 3, "枚举驱动库…");
+    report(1, 3, &crate::i18n::t("drv.step_scan_store"));
     let started = Instant::now();
     let footprint = probe();
     record_timing("探测驱动库（pnputil /enum-drivers）", started);
@@ -437,7 +437,11 @@ pub fn uninstall() -> Result<UninstallSummary, String> {
     }
     let mut summary = UninstallSummary::default();
     for package in &footprint.packages {
-        report(2, 3, &format!("删除 {}…", package.published));
+        report(
+            2,
+            3,
+            &crate::i18n::tf("drv.step_delete", &[("name", &package.published)]),
+        );
         let started = Instant::now();
         let outcome = delete_package(&package.published);
         record_timing(format!("删除 {}", package.published), started);
@@ -447,7 +451,7 @@ pub fn uninstall() -> Result<UninstallSummary, String> {
         }
     }
     // 只有全部删除成功才清本程序的临时文件：失败时留着 INF/DLL 便于重试
-    report(3, 3, "清理本程序文件…");
+    report(3, 3, &crate::i18n::t("drv.step_cleanup"));
     let started = Instant::now();
     summary.cleaned_files = if summary.failures.is_empty() {
         cleanup_local_files()
@@ -900,7 +904,7 @@ impl Libwdi {
             outcomes: Vec::new(),
             prestaged: Vec::new(),
         };
-        report(1, 4, "枚举手机与驱动库…");
+        report(1, 4, &crate::i18n::t("drv.step_scan_phone"));
         // 先给设备一点时间出现：常见顺序是"点安装 → 才把手机插上"，
         // 而真正需要绑定的正是刚插上来的这台。等不到也照常往下走。
         if !self.wait_for_device(DEVICE_WAIT) {
@@ -909,7 +913,7 @@ impl Libwdi {
                 DEVICE_WAIT.as_secs()
             );
         }
-        report(2, 4, "绑定手机接口…");
+        report(2, 4, &crate::i18n::t("drv.step_bind"));
         // 已经绑定过的手机（vid, pid）：一台手机只要有一个接口绑上 WinUSB，
         // libusb 就能打开它（open_normal_mode 只取第一个能开的设备），
         // 再绑第二个接口纯属白等——实测每绑一个接口 39 s，全花在 Windows 的
@@ -947,11 +951,11 @@ impl Libwdi {
         }
         // 最后一件事：把 18D1:2D00..2D05 的驱动包预装进驱动库，
         // 这样手机被切到配件模式时 PnP 会自动绑定，不需要"再点一次安装"
-        report(3, 4, "预装 AOA 驱动包…");
+        report(3, 4, &crate::i18n::t("drv.step_stage"));
         let work_dir = work_dir();
         let _ = std::fs::create_dir_all(&work_dir);
         summary.prestaged = self.prestage_aoa(&work_dir);
-        report(4, 4, "完成");
+        report(4, 4, &crate::i18n::t("drv.step_done"));
         summary
     }
 
@@ -1181,7 +1185,7 @@ impl Libwdi {
                 detail: format!("生成 INF 失败: {}", self.error_text(rc)),
             };
         }
-        report(2, 4, &format!("绑定 {target}…"));
+        report(2, 4, &crate::i18n::tf("drv.step_bind_one", &[("target", &target)]));
         let inst = WdiOptionsInstallDriver {
             hwnd: std::ptr::null_mut(),
             install_filter_driver: 0,
@@ -1267,13 +1271,15 @@ pub fn relaunch_elevated(arg: &str) -> Result<(), String> {
 
 /// 提升后的子进程入口：装驱动 → 回传结果 → 弹框告知 → 退出。
 pub fn run_elevated_install_cli() {
-    let (text, report) = run_with_progress("UDP2CAL — USB 驱动安装", 4, || match Libwdi::load() {
+    init_cli_i18n();
+    let title = crate::i18n::t("drv.title_install");
+    let (text, report) = run_with_progress(&title, 4, || match Libwdi::load() {
         Ok(lib) => {
             let summary = lib.install_winusb_for_android(3, Duration::from_secs(4));
             (install_text(&summary), summary.report())
         }
         Err(e) => (
-            format!("libwdi 不可用：{e}"),
+            crate::i18n::tf("drv.libwdi_failed", &[("err", &e)]),
             DriverReport::failed(Op::Install, &e),
         ),
     });
@@ -1282,86 +1288,121 @@ pub fn run_elevated_install_cli() {
 
 /// 提升后的子进程入口：卸载本程序安装的驱动 → 回传结果 → 弹框告知 → 退出。
 pub fn run_elevated_uninstall_cli() {
-    let (text, report) = run_with_progress("UDP2CAL — 卸载 USB 驱动", 3, || match uninstall() {
+    init_cli_i18n();
+    let title = crate::i18n::t("drv.title_uninstall");
+    let (text, report) = run_with_progress(&title, 3, || match uninstall() {
         Ok(summary) => (uninstall_text(&summary), summary.report()),
         Err(e) => (
-            format!("卸载失败：{e}"),
+            crate::i18n::tf("drv.uninstall_failed", &[("err", &e)]),
             DriverReport::failed(Op::Uninstall, &e),
         ),
     });
     finish_cli(&text, &report);
 }
 
+/// 子进程入口的语言对齐。
+///
+/// 提权子进程不走 `app::run()`，没有那条初始化流程；不补这一步，
+/// 弹窗永远用**系统语言**，而不是用户在托盘里选的语言。
+fn init_cli_i18n() {
+    crate::i18n::init();
+    crate::i18n::set_active(&crate::config::load_language());
+}
+
 fn install_text(summary: &InstallSummary) -> String {
-    let mut text = String::new();
+    use crate::i18n;
+    let mut items = String::new();
     for outcome in &summary.outcomes {
-        text.push_str(&format!(
-            "  {} — {}: {}\n",
-            outcome.target,
-            if outcome.ok { "成功" } else { "失败" },
-            outcome.detail
+        let key = if outcome.ok {
+            "drv.item_ok"
+        } else {
+            "drv.item_failed"
+        };
+        items.push_str(&i18n::tf(
+            key,
+            &[("target", &outcome.target), ("detail", &outcome.detail)],
         ));
+        items.push('\n');
     }
     let mut head = if summary.seen == 0 {
         // 只有预装时**绝不能**说"已绑定"：手机接口没绑上，链路照样缺驱动
-        "未发现安卓设备：手机接口没有被绑定 WinUSB。\n".to_string()
+        i18n::t("drv.no_device")
     } else if summary.all_bound() {
-        format!(
-            "已枚举到 {} 个安卓接口，全部已绑定 WinUSB，无需安装。\n",
-            summary.seen
-        )
+        i18n::tf("drv.all_bound", &[("seen", &summary.seen)])
     } else {
-        format!(
-            "{}/{} 个接口已绑定 WinUSB。\n",
-            summary.bound_ok(),
-            summary.outcomes.len()
+        i18n::tf(
+            "drv.bound",
+            &[
+                ("ok", &summary.bound_ok()),
+                ("total", &summary.outcomes.len()),
+            ],
         )
     };
-    head.push_str(&text);
+    head.push('\n');
+    head.push_str(&items);
 
     if !summary.prestaged.is_empty() {
-        head.push_str(&format!(
-            "\nAOA 预装包：{}/{} 个已进入驱动库。\n",
-            summary.prestaged_ok(),
-            summary.prestaged.len()
+        head.push('\n');
+        head.push_str(&i18n::tf(
+            "drv.staged",
+            &[
+                ("ok", &summary.prestaged_ok()),
+                ("total", &summary.prestaged.len()),
+            ],
         ));
+        head.push('\n');
         for outcome in summary.prestaged.iter().filter(|o| !o.ok) {
-            head.push_str(&format!("  {} — 失败: {}\n", outcome.target, outcome.detail));
+            head.push_str(&i18n::tf(
+                "drv.item_failed",
+                &[("target", &outcome.target), ("detail", &outcome.detail)],
+            ));
+            head.push('\n');
         }
     }
 
     if summary.seen == 0 {
-        head.push_str("\n请插好手机（并关闭 USB 调试），再点一次「安装 USB 驱动」。");
+        head.push('\n');
+        head.push_str(&i18n::t("drv.ask_plug"));
     } else if summary.bound_ok() > 0 || summary.all_bound() {
         // 这条必须写进结果框：用户装完看不到"MTP 没了"，只会以为手机坏了
-        head.push_str("\n⚠ 驱动已接管手机的 MTP 接口：要传文件请先在托盘「卸载 USB 驱动」。");
+        head.push('\n');
+        head.push_str(&i18n::t("drv.mtp_warning"));
     }
     head
 }
 
 fn uninstall_text(summary: &UninstallSummary) -> String {
+    use crate::i18n;
     if summary.removed.is_empty() && summary.failures.is_empty() {
-        return "驱动库里没有本程序安装的驱动包，无需卸载。".to_string();
+        return i18n::t("drv.nothing_to_remove");
     }
-    let mut text = String::new();
+    let mut items = String::new();
     for name in &summary.removed {
-        text.push_str(&format!("{name} — 已删除\n"));
+        items.push_str(&i18n::tf("drv.removed_item", &[("name", name)]));
+        items.push('\n');
     }
     for (name, err) in &summary.failures {
-        text.push_str(&format!("{name} — 失败: {err}\n"));
+        items.push_str(&i18n::tf(
+            "drv.remove_failed_item",
+            &[("name", name), ("err", err)],
+        ));
+        items.push('\n');
     }
     let hint = if summary.removed.is_empty() {
         // 一个都没删掉：别去劝用户插拔手机，问题在权限/占用
-        "\n请以管理员身份重试；若驱动包正被占用，先拔掉手机再卸载。"
+        i18n::t("drv.try_admin")
     } else {
-        "\n请重新插拔手机：MTP/ADB 会自动恢复。"
+        i18n::t("drv.replug")
     };
-    format!(
-        "已删除 {}/{} 个驱动包，另清理 {} 处本程序文件。\n\n{text}{hint}",
-        summary.removed.len(),
-        summary.removed.len() + summary.failures.len(),
-        summary.cleaned_files
-    )
+    let summary_line = i18n::tf(
+        "drv.uninstall_summary",
+        &[
+            ("ok", &summary.removed.len()),
+            ("total", &(summary.removed.len() + summary.failures.len())),
+            ("files", &summary.cleaned_files),
+        ],
+    );
+    format!("{summary_line}\n\n{items}\n{hint}")
 }
 
 /// 在工作线程里跑 `work`，主线程只负责进度窗与消息泵。
@@ -1435,11 +1476,11 @@ fn finish_cli(text: &str, report: &DriverReport) {
         let needs_action = report.failed > 0
             || report.prestage_failed > 0
             || (report.op == Op::Install && report.seen == 0);
-        let title = match report.op {
-            Op::Install => "UDP2CAL — USB 驱动安装",
-            Op::Uninstall => "UDP2CAL — 卸载 USB 驱动",
-        };
-        crate::usb::progress::show_message(title, text, !needs_action);
+        let title = crate::i18n::t(match report.op {
+            Op::Install => "drv.title_install",
+            Op::Uninstall => "drv.title_uninstall",
+        });
+        crate::usb::progress::show_message(&title, text, !needs_action);
     }
 }
 
@@ -1448,6 +1489,11 @@ fn finish_cli(text: &str, report: &DriverReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 这些断言针对中文文案：固定语言，别跟着系统语言跑。
+    fn zh() {
+        crate::i18n::set_active("zh-CN");
+    }
 
     /// 真实 `pnputil /enum-drivers` 输出的节选（块之间空行分隔）。
     const SAMPLE: &str = r#"Microsoft PnP Utility
@@ -1473,6 +1519,7 @@ Provider Name:      libwdi
 
     #[test]
     fn parse_enum_keeps_published_and_original_names() {
+        zh();
         let all = parse_enum(SAMPLE);
         assert_eq!(all.len(), 3);
         assert_eq!(all[0].published, "oem118.inf");
@@ -1486,6 +1533,7 @@ Provider Name:      libwdi
     /// 标签随系统语言变化（中文 / 日文 / 英文都可能），解析只认 `*.inf` 值。
     #[test]
     fn parse_enum_ignores_localized_labels() {
+        zh();
         let text = "发布名称:     oem7.inf\r\n原始名称:      udp2cal_winusb.inf\r\n提供程序名称:      libwdi\r\n\r\n";
         let all = parse_enum(text);
         assert_eq!(all.len(), 1);
@@ -1495,6 +1543,7 @@ Provider Name:      libwdi
 
     #[test]
     fn is_inf_token_accepts_only_inf_names() {
+        zh();
         assert!(is_inf_token("oem118.inf"));
         assert!(is_inf_token("udp2cal_aoa_2d00.inf"));
         assert!(!is_inf_token("0.0.0.0"));
@@ -1505,6 +1554,7 @@ Provider Name:      libwdi
 
     #[test]
     fn footprint_matches_original_name_case_insensitively() {
+        zh();
         let footprint = Footprint {
             packages: parse_enum(SAMPLE)
                 .into_iter()
@@ -1519,6 +1569,7 @@ Provider Name:      libwdi
 
     #[test]
     fn result_file_round_trip() {
+        zh();
         let report = DriverReport {
             op: Op::Uninstall,
             seen: 3,
@@ -1543,6 +1594,7 @@ Provider Name:      libwdi
 
     #[test]
     fn garbage_result_is_rejected() {
+        zh();
         assert!(parse_result("").is_none());
         assert!(parse_result("ts=1\nok=2\n").is_none());
         assert!(parse_result("op=bogus\nts=1\n").is_none());
@@ -1560,6 +1612,7 @@ Provider Name:      libwdi
     /// 启用链路只会看到「USB 缺驱动」（真机踩到过）。
     #[test]
     fn install_text_without_device_never_claims_bound() {
+        zh();
         let summary = InstallSummary {
             seen: 0,
             outcomes: Vec::new(),
@@ -1576,6 +1629,7 @@ Provider Name:      libwdi
 
     #[test]
     fn install_text_reports_bound_interfaces_separately() {
+        zh();
         let summary = InstallSummary {
             seen: 2,
             outcomes: vec![outcome("2d95:6012 MI_00", true), outcome("2d95:6012 MI_01", false)],
@@ -1590,12 +1644,14 @@ Provider Name:      libwdi
 
     #[test]
     fn uninstall_text_says_nothing_to_remove() {
+        zh();
         let text = uninstall_text(&UninstallSummary::default());
         assert!(text.contains("无需卸载"), "{text}");
     }
 
     #[test]
     fn uninstall_text_does_not_suggest_replug_when_nothing_removed() {
+        zh();
         let summary = UninstallSummary {
             removed: Vec::new(),
             failures: vec![("oem1.inf".into(), "Access is denied.".into())],
@@ -1608,6 +1664,7 @@ Provider Name:      libwdi
 
     #[test]
     fn uninstall_text_lists_removed_and_failed() {
+        zh();
         let summary = UninstallSummary {
             removed: vec!["oem1.inf".into()],
             failures: vec![("oem2.inf".into(), "设备占用".into())],
@@ -1622,6 +1679,7 @@ Provider Name:      libwdi
 
     #[test]
     fn winusb_driver_name_detection() {
+        zh();
         assert!(is_winusb_driver("WinUSB"));
         assert!(is_winusb_driver("winusb.inf"));
         assert!(is_winusb_driver("libusbK"));

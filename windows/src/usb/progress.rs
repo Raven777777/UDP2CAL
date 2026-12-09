@@ -277,7 +277,12 @@ unsafe fn paint(hwnd: HWND) {
         // 当前步骤
         let _ = SelectObject(hdc, gdi.body_font.into());
         let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(TEXT));
-        let mut step_w = wide(if state.1.is_empty() { "准备中…" } else { &state.1 });
+        let step_text = if state.1.is_empty() {
+            crate::i18n::t("drv.preparing")
+        } else {
+            state.1.clone()
+        };
+        let mut step_w = wide(&step_text);
         let mut rect = RECT { left: 24, top: 58, right: client.right - 24, bottom: 58 + 22 };
         let _ = DrawTextW(hdc, &mut step_w, &mut rect, DT_LEFT | DT_SINGLELINE);
 
@@ -582,7 +587,7 @@ unsafe fn paint_msg(hwnd: HWND) {
         let _ = FillRect(hdc, &inner, tint_brush);
         let _ = DeleteObject(tint_brush.into());
         let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(tint));
-        let mut ok_w = wide("确定");
+        let mut ok_w = wide(&crate::i18n::t("drv.ok"));
         let mut rect = RECT { left: button.left, top: button.top, right: button.right, bottom: button.bottom };
         let _ = DrawTextW(hdc, &mut ok_w, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }

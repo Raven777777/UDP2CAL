@@ -7,6 +7,15 @@
 //! aoa_selftest --no-handshake --echo 5           # 手机已在配件模式，只测数据
 //! ```
 
+// usb/driver.rs 的弹窗文案走 i18n；这个 bin 只是复用 usb 子树，
+// 一并把 i18n/config 带进来（否则 `crate::i18n` 不存在）。
+#[path = "../i18n.rs"]
+#[allow(dead_code)]
+mod i18n;
+#[path = "../config.rs"]
+#[allow(dead_code)]
+mod config;
+
 #[path = "../usb/mod.rs"]
 mod usb;
 
