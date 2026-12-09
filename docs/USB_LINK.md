@@ -156,6 +156,21 @@ UDP 模式没有这条控制通道（对端可能是任意设备），仍然由�
   实现里先 `SetUsbLink(false)`（Drop 隧道）并置 `driver_busy` 门闩，
   操作期间丢弃链路回报，避免看门狗把刚释放的设备又抢回来。
 
+### 卸载后重新安装：**必须插着手机**
+
+卸载带走的是"手机接口 → WinUSB"的绑定，而 AOA 握手只能从**普通模式**的设备上发起，
+所以重新安装时如果手机没插，只能补齐 AOA 预装包、接口一个都绑不上，
+启用链路就会看到「USB 缺驱动」。
+
+现在的实现（`driver.rs`）：
+
+- 安装会先等设备最多 `DEVICE_WAIT`（8 s），等不到也继续（预装包照样有用）；
+- 报告里**逐设备绑定**与 **AOA 预装**分开计数，`seen == 0` 时绝不说"已绑定"，
+  文案直接要求"插好手机再点一次安装"；
+- 链路报 `NoDriver` 时窗口提示会给出这一步，而不是只留托盘一行「缺少驱动」。
+
+正确顺序：**插好手机（关闭 USB 调试）→ 托盘「安装 USB 驱动」→ 启用 USB 链路**。
+
 菜单文案随真实状态走：启动探测一次、操作完成后重探、另有 15 s 周期探测
 （只读 `DriverStore\FileRepository` 目录，几毫秒，不调 `pnputil`）。
 因此手动 `pnputil`、旧版本残留、别的工具增删都能如实反映——不记忆"上次点了什么"。
@@ -175,6 +190,7 @@ Get-PnpDevice -Class USBDevice | Where-Object InstanceId -match '18D1'         #
 ```text
 ① 托盘 → USB → 「卸载 USB 驱动」（等价于 pnputil /delete-driver <oem*.inf> /uninstall）
    验证：手机回到 wpdmtp / usbstor；aoa_selftest 退出码 4（NoDriver）
+   插好手机并关闭 USB 调试（这一步漏了，② 只能预装、绑不上接口）
 ② 托盘 → USB → 「安装 USB 驱动」→ 确认 UAC
    验证：pnputil /enum-drivers 出现 udp2cal_aoa_2d00..2d05（Provider=libwdi）
 ③ 托盘 → USB → 「USB 链路：已停用（点击启用）」
@@ -211,6 +227,7 @@ Get-PnpDevice -Class USBDevice | Where-Object InstanceId -match '18D1'         #
 | 13 | 装完驱动后提示/菜单文案不变 | 提权子进程的输出 ShellExecuteW 拿不到 | 子进程写 `driver_result.txt`，主进程按 ts 轮询（见第五节） |
 | 14 | 每点一次安装就多 6 个驱动包 | libwdi 的 `DriverVer` 打当天日期，pnputil 当新包收下 | 预装前 `probe()`，同名包已存在就跳过 |
 | 15 | 卸载报 "in use" / 删完设备又挂回 WinUSB | 隧道还持有 libusb 句柄；看门狗在操作期间重新握手 | 先 `SetUsbLink(false)` 释放设备 + `driver_busy` 门闩丢弃链路回报 |
+| 16 | 卸载后重装，插上手机启用链路却「USB 缺驱动」 | 装的时候手机没插：只预装了 AOA 包，手机接口一个都没绑 | 逐设备绑定与预装分开计数；`seen == 0` 时文案要求"插好手机再装"；安装前等设备 8 s |
 
 ## 七、带宽与延迟实测
 
