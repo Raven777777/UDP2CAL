@@ -34,10 +34,8 @@ pub(crate) enum Message {
     SetWaterTarget(u32),
     /// 托盘切换界面语言（空串 = 跟随系统）
     SetLanguage(String),
-    /// 托盘切换 USB（AOA）链路开关
-    SetUsbLink(bool),
-    /// 托盘点击「启用 USB 链路」：由应用决定新状态（托盘不维护状态）
-    ToggleUsbLink,
+    /// 链路开关（内部状态：装驱动即用链路，没有用户开关）
+    SetLink(bool),
     /// USB 链路的异步状态回报（握手在阻塞线程里跑）
     UsbState(usb::aoa::LinkState),
     /// 托盘点「安装 USB 驱动」：绑定当前插着的手机接口 + 预装 AOA 包
@@ -206,7 +204,6 @@ pub(crate) fn run() -> Result<(), iced::Error> {
         tray::MenuState {
             water_target_ms: startup_cfg.resolved_water_target_ms(),
             language: &startup_cfg.language,
-            usb_link: startup_cfg.usb_link != 0,
             driver_installed,
             driver_bound,
         },
@@ -233,9 +230,9 @@ pub(crate) fn run() -> Result<(), iced::Error> {
             let cfg = startup_cfg.clone();
             let now = Instant::now();
             // 先取出开关值：cfg 会被 move 进 AppState。
-            // 没绑定过设备就没有链路可用，启动时强制关（不写回注册表：
-            // 驱装好后仍按用户原来的开关生效）
-            let usb_link_enabled = cfg.usb_link != 0 && driver_bound;
+            // 先取出开关值：cfg 会被 move 进 AppState
+            // 装驱动 = 用 USB 链路：绑定过设备就直接起链路，没有开关可关。
+            let usb_link_enabled = driver_bound;
             let mut state = AppState {
                 footer_broadcast: i18n::tf(
                     "footer.broadcast_addr",
@@ -540,7 +537,7 @@ impl AppState {
         // 安装同理，设备被占着绑定会失败。关链路也顺手停掉看门狗。
         if self.usb_link {
             logf!("[USB/Driver] 先停用 USB 链路以释放设备");
-            let _ = self.update(Message::SetUsbLink(false));
+            let _ = self.update(Message::SetLink(false));
         }
         self.driver_busy = true;
         let running = i18n::t(match op {
@@ -597,13 +594,12 @@ impl AppState {
         if !state.bound && self.usb_link {
             // 没有绑定就没有链路：强制关掉，别让开关撒谎
             logf!("[USB/Driver] 未绑定设备，停用 USB 链路");
-            let _ = self.update(Message::SetUsbLink(false));
+            let _ = self.update(Message::SetLink(false));
         }
         if changed {
             tray::refresh_menu(tray::MenuState {
                 water_target_ms: self.config.resolved_water_target_ms(),
                 language: &self.config.language,
-                usb_link: self.usb_link,
                 driver_installed: self.driver_installed,
                 driver_bound: self.driver_bound,
             });
@@ -730,32 +726,22 @@ impl AppState {
                 tray::refresh_menu(tray::MenuState {
                     water_target_ms: self.config.resolved_water_target_ms(),
                     language: &self.config.language,
-                    usb_link: self.usb_link,
                     driver_installed: self.driver_installed,
                     driver_bound: self.driver_bound,
                 });
                 Task::none()
             }
-            Message::ToggleUsbLink => {
-                let next = !self.usb_link;
-                logf!("[USB] 托盘请求切换链路: {} -> {}", self.usb_link, next);
-                return self.update(Message::SetUsbLink(next));
-            }
-            Message::SetUsbLink(enabled) => {
-                self.usb_link = enabled;
-                self.config.usb_link = if enabled { 1 } else { 0 };
-                if !self.persist_config() {
-                    // 落盘失败不影响本次生效，错误提示已在 persist_config 里写好
-                    logf!("[USB] 链路开关状态未能写入注册表");
+            Message::SetLink(enabled) => {
+                if self.usb_link == enabled {
+                    return Task::none();
                 }
-                // 只同步开关项文字，不重建整份菜单（重建会让托盘对象换新）
-                tray::set_usb_link_state(self.usb_link);
+                self.usb_link = enabled;
                 if !enabled {
-                    // 必须真的拆掉隧道：只改状态会留下"显示未启用但音频还在走 USB"
+                    // 必须真的拆掉隧道：只改状态会留下"停了但音频还在走 USB"
                     self.usb_tunnel = None;
                     self.usb_state = usb::aoa::LinkState::Disabled;
                     tray::set_usb_status(&i18n::t("usb.idle"));
-                    logf!("[USB] 链路已关闭（隧道线程已停止）");
+                    logf!("[USB] 链路已停用（隧道线程已停止）");
                     return Task::none();
                 }
                 self.usb_state = usb::aoa::LinkState::Probing;
@@ -843,7 +829,6 @@ impl AppState {
             }
             Message::UsbDriverReport(result) => {
                 self.driver_busy = false;
-                let mut auto_enable_link = false;
                 match result {
                     Ok(report) => {
                         for detail in &report.details {
@@ -859,10 +844,6 @@ impl AppState {
                         tray::set_usb_status(&text);
                         self.notice = text;
                         self.notice_level = level;
-                        // 装成功（真的绑上了设备）→ 链路默认开启，不用用户再点一次
-                        auto_enable_link = report.op == usb::driver::Op::Install
-                            && report.ok > 0
-                            && !self.usb_link;
                     }
                     Err(e) => {
                         logf!("[USB/Driver] 操作失败: {e}");
@@ -871,12 +852,9 @@ impl AppState {
                     }
                 }
                 // 菜单与文案都以驱动库的真实状态收尾，不记忆"刚才做了什么"
-                let mut tasks = vec![probe_driver_state()];
-                if auto_enable_link {
-                    logf!("[USB/Driver] 驱动已就绪，默认启用 USB 链路");
-                    tasks.push(self.update(Message::SetUsbLink(true)));
-                }
-                Task::batch(tasks)
+                // 菜单、文案、链路开关都以驱动库的真实状态收尾：
+                // 探测结果回来时 apply_driver_state 会顺手把链路起/停
+                probe_driver_state()
             }
             Message::ToggleRunning => {
                 if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {

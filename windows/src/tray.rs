@@ -56,8 +56,6 @@ enum TrayCommand {
     Quit,
     SetWaterTarget(u32),
     SetLanguage(String),
-    /// 托盘请求切换 USB（AOA）链路开关（真正的状态由 app 决定）
-    ToggleUsbLink,
     /// 托盘请求安装 WinUSB 驱动（绑定当前手机 + 预装 AOA 包）
     InstallUsbDriver,
     /// 托盘请求卸载本程序装的驱动（只删 udp2cal_* 包与自己的释放物）
@@ -71,9 +69,6 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// 托盘对象同样只能在创建它的线程上操作；语言切换时用它重建菜单。
     static TRAY_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
-        const { std::cell::RefCell::new(None) };
-    /// USB 链路开关项（普通菜单项，状态写在文字里）与状态文案项。
-    static USB_LINK_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
     static USB_STATUS_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
@@ -91,7 +86,6 @@ static TRAY_COMMANDS: OnceLock<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Tr
 pub(crate) struct MenuState<'a> {
     pub water_target_ms: u32,
     pub language: &'a str,
-    pub usb_link: bool,
     pub driver_installed: bool,
     pub driver_bound: bool,
 }
@@ -131,12 +125,6 @@ pub(crate) fn install_tray(
                 let _ = sender.try_send(TrayCommand::InstallUsbDriver);
             } else if event.id.0 == "usb-driver-uninstall" {
                 let _ = sender.try_send(TrayCommand::UninstallUsbDriver);
-            } else if event.id.0 == "usb-link" {
-                // ⚠ 不要在这里读 is_checked() 再取反：muda 的 CheckMenuItem 被点击时
-                // 会**自己**翻转勾选态，我们再翻一次等于翻了两遍——结果是
-                // "点关闭 → 又变回勾选"。托盘只负责发出"请求切换"，真正的状态
-                // 由应用持有（app 处理完再 set_checked 同步显示）。
-                let _ = sender.try_send(TrayCommand::ToggleUsbLink);
             } else if event.id.0 == "lang-system" {
                 let _ = sender.try_send(TrayCommand::SetLanguage(String::new()));
             } else if let Some(code) = event.id.0.strip_prefix("lang-") {
@@ -176,7 +164,6 @@ fn build_menu(state: MenuState<'_>) -> tray_icon::menu::Menu {
     let MenuState {
         water_target_ms,
         language,
-        usb_link,
         driver_installed,
         driver_bound,
     } = state;
@@ -235,18 +222,6 @@ fn build_menu(state: MenuState<'_>) -> tray_icon::menu::Menu {
     // 极易与实际状态错相（实测"点两次才生效"）。改用普通菜单项，状态只写在文字里。
     // 链路项只在"绑定过设备"时出现：没有驱动就没有链路，点了必然失败。
     // 一次预装（装的时候没插手机）不构成"有驱动"——手机接口根本没绑上。
-    if driver_bound {
-        let usb_link_item = tray_icon::menu::MenuItemBuilder::new()
-            .id("usb-link".into())
-            .text(usb_link_label(usb_link))
-            .enabled(true)
-            .build();
-        let _ = usb_menu.append(&usb_link_item);
-        USB_LINK_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_link_item));
-    } else {
-        // 菜单重建时旧句柄必须清掉，否则 set_usb_link_state 会改到已移除的项
-        USB_LINK_ITEM.with(|slot| *slot.borrow_mut() = None);
-    }
     // 安装与卸载分成两项，不做「一个菜单项来回换文案」：
     // 换了文案就有死角——驱动库里有预装包、但新插的手机还没绑定接口时，
     // 菜单只剩「卸载」，用户没有任何入口能补绑定（真机踩到过）。
@@ -309,28 +284,6 @@ pub(crate) fn refresh_menu(state: MenuState<'_>) {
             None => logf!("[Tray] 语言菜单刷新跳过：托盘尚未创建"),
         },
         Err(_) => logf!("[Tray] 语言菜单刷新跳过：托盘状态被占用"),
-    });
-}
-
-/// 显式同步「启用 USB 链路」勾选态。
-///
-/// `refresh_menu` 重建菜单时若 thread_local 不可用会静默跳过，菜单就停在旧状态
-/// （表现为"开关不生效、永远显示勾选"）。这里直接改已有的 CheckMenuItem。
-/// 开关项文字：状态直接写在文案里，避免勾选位与实际状态错相。
-fn usb_link_label(enabled: bool) -> String {
-    i18n::t(if enabled { "menu.usb_link_on" } else { "menu.usb_link_off" })
-}
-
-pub(crate) fn set_usb_link_state(enabled: bool) {
-    USB_LINK_ITEM.with(|slot| match slot.try_borrow() {
-        Ok(slot) => match slot.as_ref() {
-            Some(item) => {
-                item.set_text(usb_link_label(enabled));
-                logf!("[Tray] USB 开关项已同步: enabled = {enabled}");
-            }
-            None => logf!("[Tray] USB 开关项同步跳过：菜单尚未创建"),
-        },
-        Err(_) => logf!("[Tray] USB 开关项同步跳过：状态被占用"),
     });
 }
 
@@ -560,7 +513,6 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
                     TrayCommand::Quit => Message::Quit,
                     TrayCommand::SetWaterTarget(ms) => Message::SetWaterTarget(ms),
                     TrayCommand::SetLanguage(code) => Message::SetLanguage(code),
-                    TrayCommand::ToggleUsbLink => Message::ToggleUsbLink,
                     TrayCommand::InstallUsbDriver => Message::InstallUsbDriver,
                     TrayCommand::UninstallUsbDriver => Message::UninstallUsbDriver,
                 };
@@ -610,7 +562,6 @@ mod tests {
             let menu = build_menu(MenuState {
                 water_target_ms: 120,
                 language: "zh-CN",
-                usb_link: false,
                 driver_installed: installed,
                 driver_bound: bound,
             });
@@ -627,11 +578,29 @@ mod tests {
                 ids.iter().any(|id| id == "usb-driver-install"),
                 "安装项必须一直在: {ids:?}"
             );
-            assert_eq!(
-                ids.iter().any(|id| id == "usb-link"),
-                bound,
-                "链路项只在绑定过设备时出现: {ids:?}"
+            // 没有链路开关：装驱动即用链路
+            assert!(
+                !ids.iter().any(|id| id == "usb-link"),
+                "不该再有 USB 链路开关: {ids:?}"
             );
+            // 说明行随"有没有绑定设备"变化
+            let hint = usb
+                .items()
+                .into_iter()
+                .find(|item| item.id().0 == "usb-hint")
+                .expect("说明行必须在");
+            let hint_text = match hint {
+                MenuItemKind::MenuItem(item) => item.text(),
+                other => panic!("说明行应是普通菜单项: {}", other.id().0),
+            };
+            let expected = if bound {
+                i18n::t("usb.hint_bound")
+            } else if installed {
+                i18n::t("usb.hint_unbound")
+            } else {
+                i18n::t("usb.hint_absent")
+            };
+            assert_eq!(hint_text, expected, "说明行文案");
             assert_eq!(
                 ids.iter().any(|id| id == "usb-driver-uninstall"),
                 installed,
