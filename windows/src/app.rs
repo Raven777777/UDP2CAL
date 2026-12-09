@@ -40,8 +40,10 @@ pub(crate) enum Message {
     ToggleUsbLink,
     /// USB 链路的异步状态回报（握手在阻塞线程里跑）
     UsbState(usb::aoa::LinkState),
-    /// 托盘点击「安装 / 卸载 USB 驱动」：动作由 app 按探测到的真实状态决定
-    UsbDriverAction,
+    /// 托盘点「安装 USB 驱动」：绑定当前插着的手机接口 + 预装 AOA 包
+    InstallUsbDriver,
+    /// 托盘点「卸载 USB 驱动」：只删本程序装的包与自己的释放物
+    UninstallUsbDriver,
     /// 驱动操作的结论（安装 / 卸载共用；文案只描述"刚才发生了什么"）
     UsbDriverReport(Result<usb::driver::DriverReport, String>),
     /// 驱动库痕迹探测结果（None = 本轮不可信，保留上一次状态）
@@ -504,9 +506,12 @@ impl AppState {
         self.last_level_db = -60.0;
     }
 
-    /// 托盘「安装 / 卸载 USB 驱动」：动作由探测到的真实状态决定。
-    /// 菜单文字只是显示，绝不反过来当状态用。
-    fn usb_driver_action(&mut self) -> Task<Message> {
+    /// 安装 / 卸载的公共前半段：先释放设备，再提权执行。
+    ///
+    /// 两个动作各自独立，不做"一个菜单项按状态切换"——那样在
+    /// 「已预装包、但新插的手机尚未绑定」的状态下只剩卸载入口，
+    /// 用户无法补绑定（真机踩到过）。
+    fn start_driver_op(&mut self, op: usb::driver::Op) -> Task<Message> {
         if self.driver_busy {
             logf!("[USB/Driver] 忽略点击：上一次驱动操作还在进行");
             let text = i18n::t("usb.driver_busy");
@@ -515,16 +520,6 @@ impl AppState {
             self.notice_level = NoticeLevel::Info;
             return Task::none();
         }
-        let op = if self.driver_installed {
-            usb::driver::Op::Uninstall
-        } else {
-            usb::driver::Op::Install
-        };
-        self.start_driver_op(op)
-    }
-
-    /// 安装 / 卸载的公共前半段：先释放设备，再提权执行。
-    fn start_driver_op(&mut self, op: usb::driver::Op) -> Task<Message> {
         // 必须先释放设备：libusb 句柄占着时 pnputil 会拒绝卸载；
         // 安装同理，设备被占着绑定会失败。关链路也顺手停掉看门狗。
         if self.usb_link {
@@ -804,7 +799,8 @@ impl AppState {
                 self.usb_state = state;
                 Task::none()
             }
-            Message::UsbDriverAction => self.usb_driver_action(),
+            Message::InstallUsbDriver => self.start_driver_op(usb::driver::Op::Install),
+            Message::UninstallUsbDriver => self.start_driver_op(usb::driver::Op::Uninstall),
             Message::DriverState(installed) => {
                 // 驱动操作进行中不采信周期探测：删到一半会让菜单文案乱跳
                 if !self.driver_busy && let Some(installed) = installed {

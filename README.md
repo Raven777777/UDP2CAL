@@ -36,8 +36,8 @@ Android phone ↔ bidirectional audio ↔ Windows PC
 
 > **USB (AOA) transport (optional)**: connect the phone with a cable and audio flows over
 > USB Bulk — no Wi-Fi at all. Toggle from the tray / Android settings; first use needs one
-> UAC confirmation via tray → USB → "Install USB driver" (that same item turns into
-> "Uninstall USB driver" afterwards, removing only what this app installed).
+> UAC confirmation via tray → USB → "Install USB driver" (a separate "Uninstall USB
+> driver" item appears next to it, removing only what this app installed).
 > Architecture, port map and the 12 field-tested pitfalls: [docs/USB_LINK.md](docs/USB_LINK.md).
 
 ---
