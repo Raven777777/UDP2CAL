@@ -34,7 +34,7 @@ Android 手机 ↔ 双向音频 ↔ Windows PC
 | `vendor/libwdi/`   | 内嵌的 WinUSB 驱动安装库（LGPL，见 [docs/USB_LINK.md](docs/USB_LINK.md)）                                  | —                           |
 
 > **USB（AOA）链路（可选）**：用数据线直连，音频走 USB Bulk，完全不需要 Wi-Fi。
-> 托盘 / 设置页各有开关；首次使用需在托盘「USB → 安装 USB 驱动」点一次 UAC（装过之后同一项变成「卸载 USB 驱动」，只删本程序装的驱动）。
+> 托盘 / 设置页各有开关；首次使用需在托盘「USB → 安装 USB 驱动」点一次 UAC（旁边另有「卸载 USB 驱动」，只删本程序装的驱动）。
 > 架构、端口约定与实测坑见 [docs/USB_LINK.md](docs/USB_LINK.md)。
 
 ---

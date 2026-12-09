@@ -58,8 +58,10 @@ enum TrayCommand {
     SetLanguage(String),
     /// 托盘请求切换 USB（AOA）链路开关（真正的状态由 app 决定）
     ToggleUsbLink,
-    /// 托盘请求「安装 / 卸载 USB 驱动」（动作由 app 按真实状态决定）
-    UsbDriverAction,
+    /// 托盘请求安装 WinUSB 驱动（绑定当前手机 + 预装 AOA 包）
+    InstallUsbDriver,
+    /// 托盘请求卸载本程序装的驱动（只删 udp2cal_* 包与自己的释放物）
+    UninstallUsbDriver,
 }
 
 // 勾选态需要菜单项句柄；muda 的 CheckMenuItem 内部是 Rc（非 Send/Sync），
@@ -75,8 +77,11 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static USB_STATUS_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
-    /// 「安装 / 卸载 USB 驱动」项：文案随驱动库真实状态切换。
-    static USB_DRIVER_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
+    /// 「安装 USB 驱动」项：永远可用（新插的手机需要它来绑定接口）。
+    static USB_DRIVER_INSTALL_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
+        const { std::cell::RefCell::new(None) };
+    /// 「卸载 USB 驱动」项：驱动库里没有本程序的包时置灰。
+    static USB_DRIVER_UNINSTALL_ITEM: std::cell::RefCell<Option<tray_icon::menu::MenuItem>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -120,8 +125,10 @@ pub(crate) fn install_tray(
                     }
                 });
                 let _ = sender.try_send(TrayCommand::SetWaterTarget(ms));
-            } else if event.id.0 == "usb-driver" {
-                let _ = sender.try_send(TrayCommand::UsbDriverAction);
+            } else if event.id.0 == "usb-driver-install" {
+                let _ = sender.try_send(TrayCommand::InstallUsbDriver);
+            } else if event.id.0 == "usb-driver-uninstall" {
+                let _ = sender.try_send(TrayCommand::UninstallUsbDriver);
             } else if event.id.0 == "usb-link" {
                 // ⚠ 不要在这里读 is_checked() 再取反：muda 的 CheckMenuItem 被点击时
                 // 会**自己**翻转勾选态，我们再翻一次等于翻了两遍——结果是
@@ -228,14 +235,21 @@ fn build_menu(
         .enabled(true)
         .build();
     let _ = usb_menu.append(&usb_link_item);
-    // 同一项两种文案：驱动库里没有本程序的包 → 安装；有 → 卸载。
-    // 文案只反映探测到的真实状态，不记「上次点了什么」。
-    let usb_driver_item = tray_icon::menu::MenuItemBuilder::new()
-        .id("usb-driver".into())
-        .text(usb_driver_label(driver_installed))
+    // 安装与卸载分成两项，不做「一个菜单项来回换文案」：
+    // 换了文案就有死角——驱动库里有预装包、但新插的手机还没绑定接口时，
+    // 菜单只剩「卸载」，用户没有任何入口能补绑定（真机踩到过）。
+    let usb_driver_install_item = tray_icon::menu::MenuItemBuilder::new()
+        .id("usb-driver-install".into())
+        .text(i18n::t("menu.usb_driver"))
         .enabled(true)
         .build();
-    let _ = usb_menu.append(&usb_driver_item);
+    let _ = usb_menu.append(&usb_driver_install_item);
+    let usb_driver_uninstall_item = tray_icon::menu::MenuItemBuilder::new()
+        .id("usb-driver-uninstall".into())
+        .text(i18n::t("menu.usb_driver_uninstall"))
+        .enabled(driver_installed)
+        .build();
+    let _ = usb_menu.append(&usb_driver_uninstall_item);
     let usb_status_item = tray_icon::menu::MenuItemBuilder::new()
         .id("usb-status".into())
         .text(i18n::t("usb.idle"))
@@ -244,7 +258,8 @@ fn build_menu(
     let _ = usb_menu.append(&usb_status_item);
     USB_LINK_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_link_item));
     USB_STATUS_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_status_item));
-    USB_DRIVER_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_driver_item));
+    USB_DRIVER_INSTALL_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_driver_install_item));
+    USB_DRIVER_UNINSTALL_ITEM.with(|slot| *slot.borrow_mut() = Some(usb_driver_uninstall_item));
     let _ = tray_menu.append(&usb_menu);
 
     let quit_item = tray_icon::menu::MenuItemBuilder::new()
@@ -296,26 +311,20 @@ pub(crate) fn set_usb_link_state(enabled: bool) {
     });
 }
 
-/// 「安装 / 卸载 USB 驱动」项文案：由驱动库真实状态决定。
-fn usb_driver_label(installed: bool) -> String {
-    i18n::t(if installed {
-        "menu.usb_driver_uninstall"
-    } else {
-        "menu.usb_driver"
-    })
-}
-
-/// 同步驱动项文案（安装 / 卸载完成后、周期探测发现外部改动时调用）。
+/// 同步驱动项可用性：没有本程序的包时「卸载」置灰，避免点出一个"无需卸载"。
+///
+/// 「安装」永远可用——它的职责是"把当前插着的手机接口绑上 WinUSB"，
+/// 与驱动库里有没有预装包无关。
 pub(crate) fn set_usb_driver_state(installed: bool) {
-    USB_DRIVER_ITEM.with(|slot| match slot.try_borrow() {
+    USB_DRIVER_UNINSTALL_ITEM.with(|slot| match slot.try_borrow() {
         Ok(slot) => match slot.as_ref() {
             Some(item) => {
-                item.set_text(usb_driver_label(installed));
-                logf!("[Tray] USB 驱动项已同步: installed = {installed}");
+                item.set_enabled(installed);
+                logf!("[Tray] USB 卸载项可用性已同步: installed = {installed}");
             }
-            None => logf!("[Tray] USB 驱动项同步跳过：菜单尚未创建"),
+            None => logf!("[Tray] USB 卸载项同步跳过：菜单尚未创建"),
         },
-        Err(_) => logf!("[Tray] USB 驱动项同步跳过：状态被占用"),
+        Err(_) => logf!("[Tray] USB 卸载项同步跳过：状态被占用"),
     });
 }
 
@@ -546,7 +555,8 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
                     TrayCommand::SetWaterTarget(ms) => Message::SetWaterTarget(ms),
                     TrayCommand::SetLanguage(code) => Message::SetLanguage(code),
                     TrayCommand::ToggleUsbLink => Message::ToggleUsbLink,
-                    TrayCommand::UsbDriverAction => Message::UsbDriverAction,
+                    TrayCommand::InstallUsbDriver => Message::InstallUsbDriver,
+                    TrayCommand::UninstallUsbDriver => Message::UninstallUsbDriver,
                 };
                 // 托盘事件是可重复的用户点击：UI 卡住时丢一次点击比阻塞托盘
                 // 线程好；仅接收端已退出才退出转发循环。
