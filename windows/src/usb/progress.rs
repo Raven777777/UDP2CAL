@@ -1,39 +1,97 @@
-//! 提权子进程的进度窗：一个原生窗口 + 一个进度条。
+//! 提权子进程的进度窗：深色自绘（对齐主窗口配色）+ 工作时间线。
 //!
-//! 为什么不用 MessageBox 序列：用户得连着点好几次"确定"，中途根本不知道在干什么。
-//! 为什么不用 iced 的窗口：驱动操作发生在**另一个提权进程**里，主进程的 UI
-//! 可能正被隐藏（托盘常驻），弹窗必须跟着真正干活的那个进程走。
-//!
-//! 纯 Win32，不引依赖；创建失败就返回 None，调用方退化成"只有结果弹框"。
+//! 三条硬要求：
+//! 1. **不能卡在"未响应"**：干活必须放在工作线程，UI 线程只泵消息 + 每秒刷新
+//!    已用时间。`wdi_install_driver` 一次就要 39 s，跑在 UI 线程上必然假死。
+//! 2. **样式要和主窗口一致**：主窗口是 iced 深色（背景 #14141A、卡片 #212129、
+//!    边框 #333340、强调色 #00CC73），这里用同一套色值 + 同款字体自绘。
+//! 3. 建窗失败不影响干活：返回 None，调用方退化成"只有结果弹框"。
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, UpdateWindow};
+use std::cell::RefCell;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_LEFT, DT_RIGHT, DT_SINGLELINE, DeleteObject, DrawTextW, EndPaint, FONT_CLIP_PRECISION,
+    FONT_OUTPUT_PRECISION, FillRect, FW_BOLD, FW_NORMAL, GetStockObject, HBRUSH, HFONT, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HMENU, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_SETFONT, WM_USER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
+    PeekMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, ShowWindow, TranslateMessage,
+    WM_CLOSE,
+    WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
-/// 进度条的 Win32 消息（commctrl.h 的稳定数值，避免依赖具体 crate 导出）
-const PBM_SETRANGE32: u32 = WM_USER + 6;
-const PBM_SETPOS: u32 = WM_USER + 2;
+// ── 主窗口配色（ui.rs 里同一套色值，改一处要同步）───────────────────
+const BG: u32 = rgb(20, 20, 26); // #14141A
+const BORDER: u32 = rgb(51, 51, 64); // #333340
+const TRACK: u32 = rgb(33, 33, 41); // #212129
+const ACCENT: u32 = rgb(0, 204, 115); // #00CC73
+const TEXT: u32 = rgb(235, 235, 240);
+const DIM: u32 = rgb(140, 140, 153);
 
-const WIDTH: i32 = 460;
-const HEIGHT: i32 = 132;
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+
+const WIDTH: i32 = 480;
+const HEIGHT: i32 = 148;
+
+struct Gdi {
+    title_font: HFONT,
+    body_font: HFONT,
+    bg: HBRUSH,
+    border: HBRUSH,
+    track: HBRUSH,
+    accent: HBRUSH,
+}
+
+impl Drop for Gdi {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.title_font.into());
+            let _ = DeleteObject(self.body_font.into());
+            for brush in [self.bg, self.border, self.track, self.accent] {
+                let _ = DeleteObject(brush.into());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PaintState {
+    title: String,
+    step: String,
+    done: usize,
+    total: usize,
+    elapsed: Duration,
+}
+
+thread_local! {
+    static PAINT: RefCell<PaintState> = RefCell::new(PaintState::default());
+    static GDI: RefCell<Option<Gdi>> = const { RefCell::new(None) };
+}
 
 pub(crate) struct ProgressWindow {
     hwnd: HWND,
-    label: HWND,
-    bar: HWND,
-    total: usize,
 }
 
 impl ProgressWindow {
-    /// 建窗并立即显示；任何一步失败都返回 None（调用方不再尝试第二次）。
-    pub(crate) fn show(title: &str, text: &str, total: usize) -> Option<Self> {
+    /// 建窗并立即显示。失败返回 None（调用方照常干活，只是没有进度窗）。
+    pub(crate) fn show(title: &str, total: usize) -> Option<Self> {
+        let gdi = Gdi::create()?;
+        PAINT.with(|state| {
+            let mut state = state.borrow_mut();
+            state.title = title.to_string();
+            state.total = total.max(1);
+        });
+        GDI.with(|slot| *slot.borrow_mut() = Some(gdi));
+
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
             let class = w!("UDP2CAL_DriverProgress");
@@ -41,23 +99,20 @@ impl ProgressWindow {
                 lpszClassName: class,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
-                hbrBackground: HBRUSH(std::ptr::without_provenance_mut(COLOR_WINDOW.0 as usize + 1)),
                 ..Default::default()
             };
-            // 已注册过就失败（第二次安装），无所谓：继续建窗即可
+            // 第二次安装会重复注册失败，无所谓
             RegisterClassW(&wc);
 
-            let title_w = wide(title);
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class,
-                PCWSTR::from_raw(title_w.as_ptr()),
-                // 有标题栏（可拖动、看得见是哪个程序），但不给关闭按钮：
-                // 工作没做完之前关掉只会留下半删状态
-                WS_POPUP | WS_CAPTION,
-                // 居中偏上：不要盖住 UAC 提示与设备管理器
-                (1280 - WIDTH) / 2,
-                220,
+                PCWSTR::null(),
+                WS_POPUP | WS_VISIBLE,
+                (screen_w - WIDTH) / 2,
+                (screen_h - HEIGHT) / 3,
                 WIDTH,
                 HEIGHT,
                 None,
@@ -66,97 +121,39 @@ impl ProgressWindow {
                 None,
             )
             .ok()?;
-
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            let text_w = wide(text);
-            let label = CreateWindowExW(
-                Default::default(),
-                w!("STATIC"),
-                PCWSTR::from_raw(text_w.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                16,
-                16,
-                WIDTH - 32,
-                56,
-                Some(hwnd),
-                None,
-                Some(instance.into()),
-                None,
-            )
-            .ok()?;
-            let bar = CreateWindowExW(
-                Default::default(),
-                w!("msctls_progress32"),
-                PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE,
-                16,
-                82,
-                WIDTH - 32,
-                22,
-                Some(hwnd),
-                Some(HMENU(std::ptr::without_provenance_mut(1))),
-                Some(instance.into()),
-                None,
-            )
-            .ok()?;
-            for control in [label, bar] {
-                SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            }
-
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = UpdateWindow(hwnd);
-            let window = Self {
-                hwnd,
-                label,
-                bar,
-                total: total.max(1),
-            };
-            SendMessageW(
-                window.bar,
-                PBM_SETRANGE32,
-                Some(WPARAM(0)),
-                Some(LPARAM((window.total as isize) << 16)),
-            );
-            window.pump();
-            Some(window)
+            Some(Self { hwnd })
         }
     }
 
-    /// 更新一行文字 + 进度；`total` 变大时重新设置范围。
-    pub(crate) fn update(&mut self, done: usize, total: usize, text: &str) {
-        let total = total.max(1);
-        if total != self.total {
-            self.total = total;
-            unsafe {
-                SendMessageW(
-                    self.bar,
-                    PBM_SETRANGE32,
-                    Some(WPARAM(0)),
-                    Some(LPARAM((total as isize) << 16)),
-                );
-            }
+    /// 泵消息 + 重绘。返回 false 表示窗口被外部销毁。
+    pub(crate) fn tick(&self, rx: &Receiver<crate::usb::driver::Progress>, elapsed: Duration) {
+        while let Ok(progress) = rx.try_recv() {
+            PAINT.with(|state| {
+                let mut state = state.borrow_mut();
+                state.step = progress.text;
+                state.done = progress.done;
+                state.total = progress.total.max(1);
+            });
         }
-        let text_w = wide(text);
-        unsafe {
-            let _ = SetWindowTextW(self.label, PCWSTR::from_raw(text_w.as_ptr()));
-            SendMessageW(
-                self.bar,
-                PBM_SETPOS,
-                Some(WPARAM(done.min(self.total))),
-                Some(LPARAM(0)),
-            );
-        }
-        self.pump();
-    }
-
-    /// 处理掉挂起的窗口消息：工作跑在本线程，不泵消息窗口就会"未响应"。
-    fn pump(&self) {
+        PAINT.with(|state| state.borrow_mut().elapsed = elapsed);
         unsafe {
             let mut msg = std::mem::zeroed();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(
+                &mut msg,
+                None,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+            )
+            .as_bool()
+            {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            // 直接重绘：进度变化不需要排队等 WM_PAINT
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(self.hwnd);
         }
     }
 }
@@ -166,36 +163,163 @@ impl Drop for ProgressWindow {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+        GDI.with(|slot| *slot.borrow_mut() = None);
     }
+}
+
+impl Gdi {
+    fn create() -> Option<Self> {
+        unsafe {
+            let face: Vec<u16> = "Microsoft YaHei".encode_utf16().chain([0]).collect();
+            let face = PCWSTR::from_raw(face.as_ptr());
+            let title_font = CreateFontW(
+                -17,
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                face,
+            );
+            let body_font = CreateFontW(
+                -14,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                face,
+            );
+            if title_font.0.is_null() || body_font.0.is_null() {
+                return None;
+            }
+            Some(Self {
+                title_font,
+                body_font,
+                bg: CreateSolidBrush(windows::Win32::Foundation::COLORREF(BG)),
+                border: CreateSolidBrush(windows::Win32::Foundation::COLORREF(BORDER)),
+                track: CreateSolidBrush(windows::Win32::Foundation::COLORREF(TRACK)),
+                accent: CreateSolidBrush(windows::Win32::Foundation::COLORREF(ACCENT)),
+            })
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE {
+        // 没有关闭按钮（无标题栏），Alt+F4 也要忽略：中途关掉会留下半删状态
+        return LRESULT(0);
+    }
+    if msg == WM_PAINT {
+        unsafe { paint(hwnd) };
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let mut client = RECT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+    }
+    let gdi = GDI.with(|slot| slot.borrow_mut().take());
+    let Some(gdi) = gdi else { return };
+    let state = PAINT.with(|state| {
+        let s = state.borrow();
+        (s.title.clone(), s.step.clone(), s.done, s.total, s.elapsed)
+    });
+    unsafe {
+        // 背景 + 1px 边框
+        let _ = FillRect(hdc, &client, gdi.bg);
+        let outer = RECT { left: 0, top: 0, right: client.right, bottom: 1 };
+        let _ = FillRect(hdc, &outer, gdi.border);
+        let _ = FillRect(hdc, &RECT { left: 0, top: client.bottom - 1, right: client.right, bottom: client.bottom }, gdi.border);
+        let _ = FillRect(hdc, &RECT { left: 0, top: 0, right: 1, bottom: client.bottom }, gdi.border);
+        let _ = FillRect(hdc, &RECT { left: client.right - 1, top: 0, right: client.right, bottom: client.bottom }, gdi.border);
+
+        let _ = SetBkMode(hdc, TRANSPARENT);
+
+        // 标题
+        let _ = SelectObject(hdc, gdi.title_font.into());
+        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(TEXT));
+        let mut title_w = wide(&state.0);
+        let mut rect = RECT { left: 24, top: 22, right: client.right - 24, bottom: 22 + 26 };
+        let _ = DrawTextW(hdc, &mut title_w, &mut rect, DT_LEFT | DT_SINGLELINE);
+
+        // 当前步骤
+        let _ = SelectObject(hdc, gdi.body_font.into());
+        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(TEXT));
+        let mut step_w = wide(if state.1.is_empty() { "准备中…" } else { &state.1 });
+        let mut rect = RECT { left: 24, top: 58, right: client.right - 24, bottom: 58 + 22 };
+        let _ = DrawTextW(hdc, &mut step_w, &mut rect, DT_LEFT | DT_SINGLELINE);
+
+        // 进度槽 + 进度
+        let track = RECT { left: 24, top: 92, right: client.right - 24, bottom: 92 + 8 };
+        let _ = FillRect(hdc, &track, gdi.track);
+        let ratio = if state.3 == 0 { 0.0 } else { (state.2 as f32 / state.3 as f32).clamp(0.0, 1.0) };
+        let filled = track.left + ((track.right - track.left) as f32 * ratio) as i32;
+        if filled > track.left {
+            let bar = RECT { left: track.left, top: track.top, right: filled, bottom: track.bottom };
+            let _ = FillRect(hdc, &bar, gdi.accent);
+        }
+
+        // 右下角已用时间：哪怕这一步要 39 s，数字也在动，不会看着像卡死
+        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(DIM));
+        let mut elapsed_w = wide(&format!("{:.0}s", state.4.as_secs_f32()));
+        let mut rect = RECT { left: client.right - 100, top: 108, right: client.right - 24, bottom: 108 + 20 };
+        let _ = DrawTextW(hdc, &mut elapsed_w, &mut rect, DT_RIGHT | DT_SINGLELINE);
+
+        let _ = SelectObject(hdc, GetStockObject(windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT));
+    }
+    GDI.with(|slot| *slot.borrow_mut() = Some(gdi));
+    let _ = unsafe { EndPaint(hwnd, &ps) };
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
-
-/// 只处理关闭请求：工作没做完之前不许关（没有关闭按钮，但 Alt+F4 仍在）。
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    const WM_CLOSE: u32 = 0x0010;
-    if msg == WM_CLOSE {
-        return LRESULT(0);
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
 #[cfg(test)]
 mod smoke {
-    /// 建窗 → 更新 → 销毁：只验证 Win32 调用序列不崩。
-    /// 测试进程没有桌面时 `show` 返回 None（不 panic），因此不强断言。
+    use super::*;
+
+    /// 建窗 → 喂进度 → 重绘 → 销毁：只验证 Win32/GDI 调用序列不崩。
+    /// 没有桌面时 `show` 返回 None（不 panic），因此不强断言。
     #[test]
     fn progress_window_lifecycle() {
-        let mut window = super::ProgressWindow::show("UDP2CAL — 测试", "准备中…", 4);
-        if let Some(window) = window.as_mut() {
-            window.update(2, 4, "绑定 2d95:6012 MI_00…");
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            window.update(4, 4, "完成");
-        } else {
-            println!("进度窗创建失败（无桌面？）——调用方会退化成只有结果弹框");
-        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let Some(window) = ProgressWindow::show("UDP2CAL — 测试", 4) else {
+            println!("进度窗创建失败（无桌面？）");
+            return;
+        };
+        let _ = tx.send(crate::usb::driver::Progress {
+            done: 1,
+            total: 4,
+            text: "绑定 2d95:6012 MI_00…".into(),
+        });
+        window.tick(&rx, std::time::Duration::from_millis(900));
+        let _ = tx.send(crate::usb::driver::Progress {
+            done: 3,
+            total: 4,
+            text: "预装 AOA 驱动包…".into(),
+        });
+        window.tick(&rx, std::time::Duration::from_millis(42_000));
+        std::thread::sleep(std::time::Duration::from_millis(150));
         drop(window);
-        println!("lifecycle ok");
     }
 }

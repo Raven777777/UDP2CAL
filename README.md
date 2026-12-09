@@ -35,9 +35,9 @@ Android phone ↔ bidirectional audio ↔ Windows PC
 | `vendor/libwdi/`   | Embedded WinUSB driver installer (LGPL, see [docs/USB_LINK.md](docs/USB_LINK.md))                              | —                                              |
 
 > **USB (AOA) transport (optional)**: connect the phone with a cable and audio flows over
-> USB Bulk — no Wi-Fi at all. Toggle from the tray / Android settings; first use needs one
-> UAC confirmation via tray → USB → "Install USB driver" (a separate "Uninstall USB
-> driver" item appears next to it, removing only what this app installed).
+> USB Bulk — no Wi-Fi at all. First use needs one UAC confirmation via tray → USB →
+> "Install USB driver"; the link starts automatically afterwards (no separate toggle).
+> A separate "Uninstall USB driver" item removes only what this app installed.
 > Note: the driver takes over the phone's MTP interface — file transfer over the cable
 > stops working while it is installed; uninstall the driver to transfer files.
 > Architecture, port map and the 12 field-tested pitfalls: [docs/USB_LINK.md](docs/USB_LINK.md).
