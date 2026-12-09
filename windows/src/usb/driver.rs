@@ -226,6 +226,34 @@ impl Footprint {
             .iter()
             .any(|p| p.original.eq_ignore_ascii_case(inf))
     }
+
+    /// 是否**绑定过设备**：逐设备绑定用的固定 INF 名在库里。
+    ///
+    /// 与 `installed()` 的区别：只预装过 AOA 包（装的时候没插手机）也算
+    /// "库里有包"，但手机接口一个都没绑过——此时不能给用户「USB 链路」入口，
+    /// 点了必然缺驱动。
+    pub fn has_device_binding(&self) -> bool {
+        self.has_original(WUSB_INF)
+    }
+}
+
+/// 托盘需要的最小状态：库里有没有包、有没有真正绑定过设备。
+///
+/// 两者分开是因为它们回答不同的问题：
+/// - `installed`：有没有东西可卸载
+/// - `bound`：能不能用 USB 链路（只预装过 AOA 包不算）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DriverUi {
+    pub installed: bool,
+    pub bound: bool,
+}
+
+pub fn ui_state() -> DriverUi {
+    let footprint = probe();
+    DriverUi {
+        installed: footprint.installed(),
+        bound: footprint.has_device_binding(),
+    }
 }
 
 /// 完整探测（`pnputil /enum-drivers`）：拿到发布名，可直接用于卸载。
