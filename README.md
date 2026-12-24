@@ -15,6 +15,12 @@ Android phone ↔ bidirectional audio ↔ Windows PC
 
 ---
 
+> ### AOA support
+>
+> AOA support currently lives on the **[AOA branch](https://github.com/Raven777777/UDP2CAL/tree/AOA)**.
+
+---
+
 > ### Legacy phone support
 >
 > This repository only maintains the Android 10+ `android/` client together with its matching `windows/` and `protocol/` code.

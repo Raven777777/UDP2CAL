@@ -14,6 +14,12 @@ Android 手机 ↔ 双向音频 ↔ Windows PC
 
 ---
 
+> ### AOA 支持
+>
+> AOA 支持目前位于 **[AOA 分支](https://github.com/Raven777777/UDP2CAL/tree/AOA)**。
+
+---
+
 > ### 旧手机支持
 >
 > 本仓库仅维护 Android 10+ 的 `android/` 客户端与配套的 `windows/`、`protocol/`。
