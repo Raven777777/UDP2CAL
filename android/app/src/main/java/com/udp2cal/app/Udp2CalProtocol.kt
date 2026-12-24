@@ -183,14 +183,6 @@ object Udp2CalProtocol {
                 opusFlags and OPUS_FLAGS_RESERVED_MASK == 0 &&
                 packetLoss in 0..100
 
-        val vbr: Boolean get() = opusFlags and OPUS_FLAG_VBR != 0
-        val dtx: Boolean get() = opusFlags and OPUS_FLAG_DTX != 0
-        val vbrConstraint: Boolean get() = opusFlags and OPUS_FLAG_VBR_CONSTRAINT != 0
-        val fec: Boolean get() = opusFlags and OPUS_FLAG_FEC != 0
-
-        /** 生效码率：`0`=自动→上限，超过上限钳制 */
-        fun effectiveBitrateKbps(): Int = clampBitrateKbps(bitrateKbps)
-
         companion object {
             fun decode(buf: ByteArray, offset: Int, len: Int): ConnectPayload? {
                 val a = ProtocolNative.connectDecode(buf, offset, len) ?: return null

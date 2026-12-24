@@ -11,17 +11,6 @@ from udp2cal import adb, runner
 FakeLogger = support.FakeLogger
 
 
-class _AdbLogger(FakeLogger):
-    def banner(self, message):
-        self._log("banner", message)
-
-    def step(self, index, total, message):
-        self._log("step", message)
-
-    def blank(self):
-        self._log("blank", "")
-
-
 class InstallFailurePolicyTest(unittest.TestCase):
     def _install_with_results(self, results):
         logger = FakeLogger()
@@ -95,7 +84,7 @@ class LogcatResultTest(unittest.TestCase):
             adb_winlog=False,
             adb_all=False,
         )
-        logger = _AdbLogger()
+        logger = FakeLogger()
         with patch.object(adb, "_resolve_adb", return_value=Path("adb")), \
                 patch.object(adb, "_ensure_device", return_value=True), \
                 patch.object(adb.runner, "run", return_value=runner.RunResult(code=1, lines=["error: device offline"])):

@@ -129,11 +129,6 @@ fn system_tag() -> String {
     "en-US".to_string()
 }
 
-/// 初始化（幂等）。启动时调用一次即可，其余接口也会按需惰性初始化。
-pub fn init() {
-    let _ = state();
-}
-
 /// 可选语言：(代码, 语言自称)，按代码排序。
 pub fn available() -> Vec<(String, String)> {
     read()

@@ -78,7 +78,6 @@ def serve_stun(sock: socket.socket) -> None:
 
 class Session:
     def __init__(self) -> None:
-        self.token = secrets.token_urlsafe(6)
         self.phone_online = False
         self.dscp = 0
         self.subscribers: dict[str, set[queue.Queue]] = {"pc": set(), "phone": set()}
@@ -106,7 +105,6 @@ class Tester:
     def __init__(self, port: int, stun_port: int) -> None:
         self.port = port
         self.ip = lan_ip()
-        self.stun_port = stun_port
         self.stun_url = f"stun:{self.ip}:{stun_port}"
         self.sessions: dict[str, Session] = {}
         self.lock = threading.Lock()

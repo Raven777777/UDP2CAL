@@ -146,46 +146,29 @@ fn rule_confirmed(same_name: usize, matched: bool, complete: bool) -> Option<boo
 /// 升级后若只看前者会把不适用的旧规则误判为匹配（公用网络下静默无声音）。
 fn rule_matches(rule: &INetFwRule, exe: &str, audio_port: u16) -> Option<bool> {
     unsafe {
-        if !rule.Enabled().ok()?.as_bool() {
-            return Some(false);
-        }
-        if rule.Action().ok()? != NET_FW_ACTION_ALLOW {
-            return Some(false);
-        }
-        if rule.Direction().ok()? != NET_FW_RULE_DIR_IN {
-            return Some(false);
-        }
-        if rule.Protocol().ok()? != PROTOCOL_UDP {
-            return Some(false);
-        }
-        // profile=any → 所有配置文件（实机规则为 2147483647）
-        if rule.Profiles().ok()? != NET_FW_PROFILE2_ALL.0 {
-            return Some(false);
-        }
-        // 程序路径：Windows 路径大小写不敏感
-        let app = rule.ApplicationName().ok()?.to_string();
-        if !program_matches(&app, exe) {
-            return Some(false);
-        }
-        // 端口集合：要求两个端口都精确存在且无多余（范围/乱序都算不匹配）
-        let ports = rule.LocalPorts().ok()?.to_string();
-        if !ports_match(&ports, [DISCOVERY_PORT, audio_port]) {
-            return Some(false);
-        }
-        // remoteip=localsubnet（COM 存 "LocalSubnet"）
-        if !rule
-            .RemoteAddresses()
-            .ok()?
-            .to_string()
-            .eq_ignore_ascii_case("LocalSubnet")
-        {
-            return Some(false);
-        }
-        // 未限定本地地址 → COM 存 "*"
-        if !rule.LocalAddresses().ok()?.to_string().eq_ignore_ascii_case("*") {
-            return Some(false);
-        }
-        Some(true)
+        Some(
+            rule.Enabled().ok()?.as_bool()
+                && rule.Action().ok()? == NET_FW_ACTION_ALLOW
+                && rule.Direction().ok()? == NET_FW_RULE_DIR_IN
+                && rule.Protocol().ok()? == PROTOCOL_UDP
+                // profile=any → 所有配置文件（实机规则为 2147483647）
+                && rule.Profiles().ok()? == NET_FW_PROFILE2_ALL.0
+                // 程序路径：Windows 路径大小写不敏感
+                && program_matches(&rule.ApplicationName().ok()?.to_string(), exe)
+                // 端口集合：要求两个端口都精确存在且无多余（范围/乱序都算不匹配）
+                && ports_match(
+                    &rule.LocalPorts().ok()?.to_string(),
+                    [DISCOVERY_PORT, audio_port],
+                )
+                // remoteip=localsubnet（COM 存 "LocalSubnet"）
+                && rule
+                    .RemoteAddresses()
+                    .ok()?
+                    .to_string()
+                    .eq_ignore_ascii_case("LocalSubnet")
+                // 未限定本地地址 → COM 存 "*"
+                && rule.LocalAddresses().ok()?.to_string().eq_ignore_ascii_case("*"),
+        )
     }
 }
 

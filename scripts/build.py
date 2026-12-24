@@ -46,7 +46,6 @@ def _apply_common(ctx, args) -> None:
     ctx.java_home = getattr(args, "java_home", None)
     ctx.sdk_dir = getattr(args, "sdk_dir", None)
     ctx.adb_path = getattr(args, "adb", None)
-    ctx.verbose = getattr(args, "verbose", False)
 
 
 class Ctx:
@@ -59,7 +58,6 @@ class Ctx:
         self.java_home = None
         self.sdk_dir = None
         self.adb_path = None
-        self.verbose = False
         self.__dict__.update(kwargs)
 
 
@@ -113,11 +111,8 @@ def doctor(args) -> int:
     javas = envmod.detect_javas()
     envmod.describe_javas(logger, javas)
     chosen = envmod.select_java(logger, preferred=getattr(args, "java_home", None), candidates=javas)
-    if chosen and chosen.supported:
+    if chosen:
         logger.info("将使用: {}".format(chosen.describe()))
-    elif chosen:
-        logger.warn("将降级使用: {}（不保证可构建）".format(chosen.describe()))
-        tool_problems += 1
     else:
         tool_problems += 1
 

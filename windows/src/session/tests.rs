@@ -59,7 +59,7 @@ fn control_header_rejects_all_zero_device_id() {
 fn v3_binding_requires_exact_source_endpoint() {
     let id = [7u8; protocol::DEVICE_ID_SIZE];
     let original: SocketAddr = "192.0.2.10:50000".parse().unwrap();
-    let mut peer = P2pState::new();
+    let mut peer = P2pState::default();
     peer.state = DEVICE_BUSY;
     peer.device_id = id;
     peer.addr = Some(original);
@@ -315,7 +315,7 @@ fn reverse_restart_is_rejected_after_stop_or_parameter_change() {
     // 回归：restart 在 spawn_blocking 里排队，期间可能已停止/释放绑定/换参数。
     // 旧任务拿到 restart 锁后不得再安装 ReverseSender。
     let addr: SocketAddr = "192.0.2.10:50001".parse().unwrap();
-    let mut peer = P2pState::new();
+    let mut peer = P2pState::default();
     peer.state = DEVICE_BUSY;
     peer.addr = Some("192.0.2.10:50000".parse().unwrap());
     peer.reverse_port = 50001;
@@ -342,7 +342,7 @@ fn reverse_restart_is_rejected_after_stop_or_parameter_change() {
     assert!(!should_start_reverse(true, &peer, addr, 0));
     // 未绑定
     let idle: SocketAddr = "192.0.2.10:50000".parse().unwrap();
-    let mut unbound = P2pState::new();
+    let mut unbound = P2pState::default();
     unbound.addr = Some(idle);
     unbound.reverse_port = 50001;
     unbound.reverse_ssrc = 0x5678;

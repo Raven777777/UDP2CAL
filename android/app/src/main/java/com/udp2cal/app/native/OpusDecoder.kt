@@ -23,10 +23,6 @@ class OpusDecoder(val sampleRateHz: Int = Udp2CalProtocol.OPUS_SAMPLE_RATE, val 
     /** stop() 之后置位：会话已收尾，reset() 不得再创建新句柄（否则无人 destroy）。 */
     @Volatile private var stopped: Boolean = false
 
-    /** 每通道帧采样数（10 ms = 480） */
-    val frameSize: Int
-        get() = Udp2CalProtocol.OPUS_FRAME_SAMPLES
-
     @Synchronized
     fun start(): Boolean {
         if (handle != 0L) return true
@@ -36,7 +32,7 @@ class OpusDecoder(val sampleRateHz: Int = Udp2CalProtocol.OPUS_SAMPLE_RATE, val 
             Log.e(TAG, "解码器创建失败")
             return false
         }
-        Log.i(TAG, "解码器已创建: sr=$sampleRateHz ch=$channels frame=$frameSize")
+        Log.i(TAG, "解码器已创建: sr=$sampleRateHz ch=$channels frame=${Udp2CalProtocol.OPUS_FRAME_SAMPLES}")
         return true
     }
 

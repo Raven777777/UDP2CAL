@@ -77,7 +77,7 @@ use crate::rtp::{
     RtpHeader, RtpPacket, StepAbsorber, extend_seq, extend_ts, water_target_ms,
 };
 use crate::{
-    BITRATE_AUTO_KBPS, BITRATE_MAX_KBPS, BITRATE_STEPS_KBPS, CONNECT_ACK_PAYLOAD_SIZE,
+    BITRATE_MAX_KBPS, BITRATE_STEPS_KBPS, CONNECT_ACK_PAYLOAD_SIZE,
     CONNECT_PAYLOAD_SIZE, CONTROL_HEADER_SIZE, CONTROL_MAX_PAYLOAD, CONTROL_VERSION,
     ConnectAckPayload, ConnectPayload, DEFAULT_LISTEN_PORT, DEVICE_ID_SIZE,
     DEVICE_NAME_MAX, DISCOVER_PORT, DiscoverReply, OPUS_FRAME_MS, OPUS_PAYLOAD_TYPE, TYPE_CONNECT,
@@ -152,13 +152,8 @@ unsafe fn read_bytes_head(env: Env, arr: jbyteArray, len: jint, out: &mut [u8]) 
 
 /// 解析 8 字节设备 ID；长度不符返回 None。
 unsafe fn read_device_id(env: Env, arr: jbyteArray) -> Option<[u8; DEVICE_ID_SIZE]> {
-    let mut buf = Vec::new();
-    if !read_bytes(env, arr, 0, DEVICE_ID_SIZE as jint, &mut buf) {
-        return None;
-    }
     let mut id = [0u8; DEVICE_ID_SIZE];
-    id.copy_from_slice(&buf);
-    Some(id)
+    read_bytes_head(env, arr, DEVICE_ID_SIZE as jint, &mut id).then_some(id)
 }
 
 /// 确保复用缓冲恰好 `OPUS_MAX_PAYLOAD` 字节、且不超额占用容量。

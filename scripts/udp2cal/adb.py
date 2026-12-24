@@ -68,17 +68,13 @@ def _failure_reason(output: str) -> str:
 def _install(adb: Path, apk: Path, logger) -> bool:
     logger.info("安装 {} ...".format(apk.name))
     result = runner.run([str(adb), "install", "-r", str(apk)], logger=logger, tail_lines=40)
+    # 版本降级可用 -d 保留数据；签名冲突手动卸载会清空应用私有数据，绝不自动 uninstall
+    if not result.ok and "INSTALL_FAILED_VERSION_DOWNGRADE" in result.tail.upper():
+        logger.warn("版本降级，使用 install -r -d 保留数据重试")
+        result = runner.run([str(adb), "install", "-r", "-d", str(apk)], logger=logger, tail_lines=40)
     if result.ok:
         logger.ok("安装成功")
         return True
-
-    # 版本降级可用 -d 保留数据；签名冲突手动卸载会清空应用私有数据，绝不自动 uninstall
-    if "INSTALL_FAILED_VERSION_DOWNGRADE" in result.tail.upper():
-        logger.warn("版本降级，使用 install -r -d 保留数据重试")
-        result = runner.run([str(adb), "install", "-r", "-d", str(apk)], logger=logger, tail_lines=40)
-        if result.ok:
-            logger.ok("安装成功")
-            return True
 
     reason = _failure_reason(result.tail)
     logger.error("安装失败（未卸载，已保留应用数据）: {}".format(reason or "原因见上方 adb 输出"))

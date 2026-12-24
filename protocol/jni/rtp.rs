@@ -46,9 +46,6 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_parseRt
     len: jint,
     out: jlongArray,
 ) -> jboolean {
-    if len < 0 || len as usize > RTP_MAX_PACKET {
-        return false;
-    }
     let mut data = [0u8; RTP_MAX_PACKET];
     if !read_bytes_head(env, buf, len, &mut data) {
         return false;

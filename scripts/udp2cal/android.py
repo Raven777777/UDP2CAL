@@ -70,13 +70,6 @@ def _gradle_env(java: envmod.JavaInfo, sdk: envmod.SdkInfo, proxy) -> dict:
     return runner.prepend_path(env, java.home / "bin", sdk.root / "platform-tools", sdk.root / "cmake" / config.ANDROID_CMAKE_VERSION / "bin")
 
 
-def _tool_env(base: dict, proxy) -> dict:
-    """给 sdkmanager 等 Java 工具注入代理（Gradle 自身用 GRADLE_OPTS）。"""
-    if proxy is not None:
-        base["JAVA_TOOL_OPTIONS"] = " ".join(proxymod.jvm_args(proxy))
-    return base
-
-
 def _auto_mirror_args(logger) -> Optional[List[str]]:
     """直连失败后生成镜像 init 脚本；写入失败时返回 None 表示放弃重试。"""
     init_script = _write_init_script(logger)
@@ -116,10 +109,7 @@ def preflight(ctx, logger) -> Optional[dict]:
     if java is None:
         logger.error("未找到可用的 JDK（需要 {}-{}）".format(config.JDK_MIN_MAJOR, config.JDK_MAX_MAJOR))
         return None
-    if java.supported:
-        logger.ok("Java: {}".format(java.describe()))
-    else:
-        logger.warn("Java: {} （超出支持区间，构建可能失败）".format(java.describe()))
+    logger.ok("Java: {}".format(java.describe()))
 
     roots = [Path(ctx.sdk_dir)] if getattr(ctx, "sdk_dir", None) else []
     sdks = envmod.detect_sdks(roots)
@@ -130,7 +120,7 @@ def preflight(ctx, logger) -> Optional[dict]:
     sdk = sdks[0]
     logger.ok("SDK: {}".format(sdk.root))
 
-    if java.supported and java.major < 21:
+    if java.major < 21:
         logger.detail("提示: Gradle 8.9 在 JDK 17/21 上均可运行")
     return {"java": java, "sdk": sdk}
 
@@ -168,7 +158,9 @@ def build(ctx, logger) -> int:
         return 1
 
     if getattr(ctx, "install_deps", True):
-        tool_env = _tool_env(_gradle_env(java, sdk, proxy), proxy)
+        tool_env = _gradle_env(java, sdk, proxy)
+        if proxy is not None:
+            tool_env["JAVA_TOOL_OPTIONS"] = " ".join(proxymod.jvm_args(proxy))
         if not deps.ensure_sdk_components(sdk, ctx.target, logger, env=tool_env):
             logger.warn("组件校验未通过，仍尝试构建（Gradle 可能自行下载）")
     else:

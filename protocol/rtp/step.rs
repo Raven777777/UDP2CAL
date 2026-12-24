@@ -158,9 +158,6 @@ impl StepAbsorber {
         // 只跳到目标：向上取整到整帧，且不超过 PLC 上限（避免一次跳掉半秒）
         let excess = total.saturating_sub(target_ms);
         let frames = excess.div_ceil(FRAME_MS).min(PLC_MAX_MS / FRAME_MS);
-        if frames == 0 {
-            return StepDecision::NONE;
-        }
         // 裁剪后必须重新积累一个完整的确认窗口，避免连续 tick 连跳
         self.over_since = None;
         if self.trims_in_window >= STEP_TRIM_MAX_PER_MIN {

@@ -247,10 +247,6 @@ def ensure_local_properties(project_dir: Path, sdk: envmod.SdkInfo, logger) -> b
 _REGISTRY_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\x00]*")
 
 
-def _java_exe_name() -> str:
-    return "java.exe" if os.name == "nt" else "java"
-
-
 def _strip_control_tail(text: str) -> str:
     end = len(text)
     while end and ord(text[end - 1]) < 0x20:
@@ -286,8 +282,7 @@ def heal_daemon_registry(gradle_home, logger) -> int:
     if not root.is_dir():
         return 0
 
-    exe = _java_exe_name()
-    registry_root = root
+    exe = "java.exe" if os.name == "nt" else "java"
     # 注册表里只存两个路径字段：javaHome 和 daemonRegistryDir（<gradle_home>/daemon）。
     # 后者本身也是个「有目录、没 bin/java」的目录，不排掉会被当成失效 JDK，
     # 导致每次构建都重清一次注册表；即使 GRADLE_USER_HOME 变了，名称也仍是 daemon。
@@ -308,7 +303,7 @@ def heal_daemon_registry(gradle_home, logger) -> int:
             home = _strip_control_tail(match.group(0)).strip()
             if not home or _norm_path(home) == home_itself:
                 continue
-            if _is_under(home, registry_root) or Path(home).name.lower() == "daemon":
+            if _is_under(home, root) or Path(home).name.lower() == "daemon":
                 continue
             path = Path(home)
             # 目录已彻底消失：Gradle 不会对这条记录调用 Jvm.forHome，无需处理。

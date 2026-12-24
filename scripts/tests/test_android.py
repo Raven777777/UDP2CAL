@@ -12,17 +12,6 @@ from udp2cal import android, env as envmod, runner
 FakeLogger = support.FakeLogger
 
 
-class _Logger(FakeLogger):
-    def banner(self, message):
-        self._log("banner", message)
-
-    def step(self, index, total, message):
-        self._log("step", message)
-
-    def blank(self):
-        self._log("blank", "")
-
-
 class FindApkTest(unittest.TestCase):
     def test_missing_build_type_returns_none(self):
         # 只有 Release APK 时，找 Debug 不应回退到任意最新 APK
@@ -55,7 +44,7 @@ class AndroidBuildTest(unittest.TestCase):
         self.java = envmod.JavaInfo(self.root / "jdk", version="21", major=21)
         self.sdk = envmod.SdkInfo(self.root / "sdk", source="test")
         self.target = {"dir": self.project, "prefix": "udp2cal", "label": "test"}
-        self.logger = _Logger()
+        self.logger = FakeLogger()
 
     def tearDown(self):
         self._tmp.cleanup()

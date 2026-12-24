@@ -106,18 +106,14 @@ impl DeviceRateEstimator {
             self.last_device = device_frames;
             return;
         };
-        if device_frames < self.last_device {
-            // 设备帧回退（AudioTrack flush / 音频路径重建）：旧窗口不可比，
-            // 必须从新基准重算，而不是永远忽略后续样本。
-            self.reset();
-            self.observe(device_frames, now);
-            return;
-        }
         if device_frames == self.last_device {
             return;
         }
-        // 设备进度跳变超过 2 s：说明音频路径被重建 / 长时间挂起，旧窗口不可比
-        if device_frames - self.last_device > RATE_JUMP_MAX_SAMPLES {
+        // 设备帧回退（AudioTrack flush / 音频路径重建）或进度跳变超过 2 s：
+        // 旧窗口不可比，必须从新基准重算。
+        if device_frames < self.last_device
+            || device_frames - self.last_device > RATE_JUMP_MAX_SAMPLES
+        {
             self.reset();
             self.observe(device_frames, now);
             return;

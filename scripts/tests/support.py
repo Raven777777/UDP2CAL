@@ -13,9 +13,25 @@ class FakeLogger:
 
     def __init__(self):
         self.messages = []
+        self.path = None
 
     def _log(self, level, message):
         self.messages.append((level, message))
+
+    def banner(self, message):
+        self._log("banner", message)
+
+    def section(self, message):
+        self._log("section", message)
+
+    def step(self, index, total, message):
+        self._log("step", message)
+
+    def blank(self):
+        self._log("blank", "")
+
+    def close(self):
+        pass
 
     def detail(self, message):
         self._log("detail", message)

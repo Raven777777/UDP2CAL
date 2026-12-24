@@ -51,7 +51,6 @@ mod tests;
 // 控制面状态（P2P 独占绑定）
 // ══════════════════════════════════════════════
 
-const DEVICE_READY: u8 = 0;
 const DEVICE_BUSY: u8 = 1;
 
 /// 绑定关系。
@@ -62,7 +61,7 @@ const DEVICE_BUSY: u8 = 1;
 ///
 /// 正向 RTP 的准入条件是 (源地址, SSRC, PT)，三者在绑定建立时一次性确定；
 /// 反向 RTP 由 Windows 发出，只需要 `reverse_ssrc` 与目标端口。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct P2pState {
     state: u8,
     device_id: [u8; protocol::DEVICE_ID_SIZE],
@@ -75,17 +74,6 @@ pub(crate) struct P2pState {
 }
 
 impl P2pState {
-    const fn new() -> Self {
-        Self {
-            state: DEVICE_READY,
-            device_id: [0u8; protocol::DEVICE_ID_SIZE],
-            addr: None,
-            forward_ssrc: 0,
-            reverse_ssrc: 0,
-            reverse_port: 0,
-            last_connect: None,
-        }
-    }
     pub(crate) fn is_busy(&self) -> bool {
         self.state == DEVICE_BUSY
     }
@@ -257,7 +245,7 @@ impl Session {
         water_target_ms: u32,
     ) -> Self {
         Self {
-            p2p: Mutex::new(P2pState::new()),
+            p2p: Mutex::new(P2pState::default()),
             reject_log: Mutex::new(None),
             event_log: Mutex::new(None),
             jitter: Mutex::new(protocol::rtp::JitterBuffer::new()),
@@ -396,7 +384,7 @@ impl Session {
     /// 释放绑定：回到 READY，停反向发送，清空抖动缓冲。
     /// 控制面唯一的状态回退路径（超时 / 停止 / 引擎错误都走这里）。
     pub(crate) fn reset_to_ready(&self) {
-        self.with_p2p(|st| *st = P2pState::new());
+        self.with_p2p(|st| *st = P2pState::default());
         self.stop_reverse_sender();
         self.reset_media_timeline();
     }
@@ -483,11 +471,6 @@ impl Session {
 
     // ── 反向配置 / 统计 ──
 
-    /// 由控制面调用；只有内容真正变化才落盘日志。
-    fn update_reverse_config(&self, cfg: capture::OpusReverseConfig) {
-        self.reverse_shared.update_config(cfg);
-    }
-
     pub(crate) fn take_reverse_stats(&self) -> capture::ReverseSnapshot {
         self.reverse_shared.take_stats()
     }
@@ -521,7 +504,12 @@ impl Session {
         if reverse_port == 0 || !self.reverse_enabled() {
             return 0;
         }
-        random_u32_nonzero()
+        loop {
+            let ssrc = capture::random_u32();
+            if ssrc != 0 {
+                return ssrc;
+            }
+        }
     }
 
     /// 启动/重启反向发送器：先停旧的，保证同一时刻只有一个线程持有环回端点。
@@ -804,7 +792,7 @@ impl Session {
         }
 
         // 反向编码器配置只描述 Windows → Android；内容相同则不下发（避免每秒重置编码器）
-        self.update_reverse_config(capture::OpusReverseConfig::from(&cfg));
+        self.reverse_shared.update_config(capture::OpusReverseConfig::from(&cfg));
 
         if !same_device {
             // ── 建立绑定 ──
@@ -931,27 +919,6 @@ fn should_log(gate: &Mutex<Option<Instant>>) -> bool {
         return true;
     }
     false
-}
-
-/// 生成非零随机 32 位值（反向 SSRC 用）
-fn random_u32_nonzero() -> u32 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        );
-        let v = hasher.finish() as u32;
-        if v != 0 {
-            return v;
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

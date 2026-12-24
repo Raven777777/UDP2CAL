@@ -168,7 +168,6 @@ fn rtt(c: &Cfg) {
     let mut buf = vec![0u8; c.size.max(HDR)];
     let mut rtts: Vec<f64> = Vec::new();
     let mut sent = 0u64;
-    let mut lost = 0u64;
     let count = if c.count > 0 { c.count } else { (c.dur * c.pps) as u64 };
     let mut pending: Vec<(u32, u64)> = Vec::new();
     let mut rbuf = [0u8; 2048];
@@ -188,7 +187,6 @@ fn rtt(c: &Cfg) {
                 Ok((n, _)) => {
                     if let Some((_, seq, sns)) = parse(&rbuf[..n]) {
                         let now = t0.elapsed().as_nanos() as u64;
-                        let _ = seq;
                         rtts.push((now - sns) as f64 / 1000.0);
                         pending.retain(|(q, _)| *q != seq);
                     }
@@ -211,7 +209,7 @@ fn rtt(c: &Cfg) {
             Err(_) => std::thread::sleep(Duration::from_micros(500)),
         }
     }
-    lost = pending.len() as u64;
+    let lost = pending.len() as u64;
     let mut sorted = rtts.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     println!("RESULT {{\"mode\":\"rtt\",\"label\":\"{}\",\"sent\":{},\"recv\":{},\"lost\":{},\"p50_us\":{:.1},\"p90_us\":{:.1},\"p99_us\":{:.1},\"min_us\":{:.1},\"max_us\":{:.1},\"notes\":{:?}}}",
@@ -249,7 +247,6 @@ fn recv(c: &Cfg) {
     let hard_end = t0 + Duration::from_secs_f64(c.dur);
     let mut buf = [0u8; 2048];
     let mut rows: Vec<(u32, u64, u64)> = Vec::new();
-    let mut early = 0u64;
     while Instant::now() < hard_end {
         match s.recv_from(&mut buf) {
             Ok((n, _)) => {
@@ -257,7 +254,6 @@ fn recv(c: &Cfg) {
                 if let Some((ty, seq, sns)) = parse(&buf[..n]) {
                     if ty == T_STREAM { rows.push((seq, sns, now)); }
                 }
-                let _ = early;
             }
             Err(_) => {}
         }
@@ -285,7 +281,7 @@ fn analyze(rows: &[(u32, u64, u64)], c: &Cfg, notes: &[String]) {
         if (*seq as i64) < max_seq { reorder += 1; } else { max_seq = *seq as i64; }
         delays.push(d as f64);
     }
-    let mut one_way: Vec<f64> = delays.iter().map(|d| (d - min_d as f64) / 1e6).collect();
+    let one_way: Vec<f64> = delays.iter().map(|d| (d - min_d as f64) / 1e6).collect();
     let mut sorted = one_way.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
@@ -331,8 +327,6 @@ fn analyze(rows: &[(u32, u64, u64)], c: &Cfg, notes: &[String]) {
     let min_seq = seen.first().copied().unwrap_or(0);
     let rx = rows.len() as u64;
     let loss = exp.saturating_sub(uniq);
-    one_way.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let _ = &mut one_way;
     println!("RESULT {{\"mode\":\"recv\",\"label\":\"{}\",\"exp\":{},\"rx\":{},\"uniq\":{},\"dup\":{},\"min_seq\":{},\"loss\":{},\"loss_pct\":{:.3},\"reorder\":{},\"ow_p50_ms\":{:.2},\"ow_p90_ms\":{:.2},\"ow_p99_ms\":{:.2},\"ow_max_ms\":{:.2},\"jit_ms\":{:.2},\"stalls\":{},\"stall_max_ms\":{:.1},\"stall_total_ms\":{:.1},\"loss_runs\":{},\"loss_run_max\":{},\"send_span_ms\":{:.1},\"recv_span_ms\":{:.1},\"first_off_ms\":{:.1},\"notes\":{:?}}}",
         c.label, exp, rx, uniq, dup, min_seq, loss, 100.0 * loss as f64 / exp.max(1) as f64, reorder,
         pct(&sorted, 0.50), pct(&sorted, 0.90), pct(&sorted, 0.99), sorted.last().copied().unwrap_or(0.0),

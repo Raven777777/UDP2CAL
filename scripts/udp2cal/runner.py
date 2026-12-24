@@ -24,7 +24,6 @@ class RunResult:
 
     code: int
     lines: List[str] = field(default_factory=list)
-    command: str = ""
 
     @property
     def ok(self) -> bool:
@@ -117,11 +116,6 @@ def _terminate(proc: subprocess.Popen) -> None:
             pass
 
 
-def _display(cmd: Sequence[str]) -> str:
-    """把命令还原成便于写日志的一行（不做 cmd 包装）。"""
-    return subprocess.list2cmdline([str(c) for c in cmd])
-
-
 def run(
     cmd: Sequence[str],
     logger=None,
@@ -143,7 +137,6 @@ def run(
         quiet: 为 True 时不回显输出（仅用于探测类命令）。
     """
     argv = build_command(cmd)
-    displayed = argv if isinstance(argv, str) else _display(cmd)
     try:
         proc = subprocess.Popen(
             argv,
@@ -157,12 +150,12 @@ def run(
         msg = "找不到可执行文件: {}".format(cmd[0])
         if logger:
             logger.error(msg)
-        return RunResult(code=127, lines=[msg], command=displayed)
+        return RunResult(code=127, lines=[msg])
     except OSError as exc:
         msg = "无法启动进程: {} ({})".format(cmd[0], exc)
         if logger:
             logger.error(msg)
-        return RunResult(code=126, lines=[msg], command=displayed)
+        return RunResult(code=126, lines=[msg])
 
     if stdin_text is not None and proc.stdin is not None:
         try:
@@ -192,7 +185,7 @@ def run(
         proc.stdout.close()
 
     code = proc.wait()
-    return RunResult(code=code, lines=collected[-tail_lines:], command=displayed)
+    return RunResult(code=code, lines=collected[-tail_lines:])
 
 
 def capture(cmd: Sequence[str], cwd: Path | str | None = None, env: dict | None = None, timeout: int = 30) -> RunResult:
@@ -208,10 +201,10 @@ def capture(cmd: Sequence[str], cwd: Path | str | None = None, env: dict | None 
             timeout=timeout,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        return RunResult(code=127, lines=[], command=_display(cmd))
+        return RunResult(code=127, lines=[])
 
     text = _decode(proc.stdout or b"")
-    return RunResult(code=proc.returncode, lines=text.splitlines(), command=_display(cmd))
+    return RunResult(code=proc.returncode, lines=text.splitlines())
 
 
 def clean_env(extra: dict | None = None, unset: Iterable[str] = ()) -> dict:

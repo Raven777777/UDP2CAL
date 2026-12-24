@@ -10,12 +10,8 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
 
 @Suppress("CheckReturnValue")
-val AutorenewIcon: ImageVector
-    get() {
-        if (_autorenew != null) {
-            return _autorenew!!
-        }
-        _autorenew = ImageVector.Builder(
+val AutorenewIcon: ImageVector by lazy {
+        ImageVector.Builder(
             name = "autorenew",
             defaultWidth = 40.dp,
             defaultHeight = 40.dp,
@@ -75,7 +71,4 @@ val AutorenewIcon: ImageVector
                 }
             }
             .build()
-        return _autorenew!!
-    }
-
-private var _autorenew: ImageVector? = null
+}

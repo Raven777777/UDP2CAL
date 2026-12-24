@@ -439,16 +439,10 @@ fn pick_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConf
             _ => 9,
         }
     }
-    let configs: Vec<_> = device
+    device
         .supported_output_configs()
         .map_err(|e| format!("枚举配置失败: {e}"))?
         .filter(|c| rank(c.sample_format()) < 9)
-        .collect();
-    if configs.is_empty() {
-        return Err("无可用输出格式（需要 f32/i16/u16/i32）".into());
-    }
-    configs
-        .into_iter()
         .min_by_key(|c| {
             output_config_sort_key(
                 c.min_sample_rate(),
@@ -457,7 +451,7 @@ fn pick_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConf
                 c.channels(),
             )
         })
-        .ok_or_else(|| "无有效输出配置".to_string())
+        .ok_or_else(|| "无可用输出格式（需要 f32/i16/u16/i32）".to_string())
 }
 
 /// `build_stream` 的共享观测点集合。

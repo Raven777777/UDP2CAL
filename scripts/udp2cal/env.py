@@ -29,10 +29,6 @@ class JavaInfo:
     source: str = ""
 
     @property
-    def java_exe(self) -> Path:
-        return self.home / "bin" / "java.exe"
-
-    @property
     def supported(self) -> bool:
         return config.JDK_MIN_MAJOR <= self.major <= config.JDK_MAX_MAJOR
 
@@ -48,9 +44,6 @@ class SdkInfo:
     @property
     def adb(self) -> Path:
         return self.root / "platform-tools" / "adb.exe"
-
-    def has_component(self, *parts: str) -> bool:
-        return (self.root.joinpath(*parts)).exists()
 
 
 @dataclass
@@ -236,8 +229,7 @@ def detect_sdks(extra_roots: Optional[List[Path]] = None) -> List[SdkInfo]:
     return result
 
 
-def required_components(target_key: str) -> List[tuple]:
-    """返回构建目标所需的 SDK 组件 (包名, 校验路径分段)。"""
+def missing_components(sdk: SdkInfo, target_key: str) -> List[str]:
     target = config.ANDROID_TARGETS[target_key]
     items = [
         ("platforms;{}".format(target["compile_sdk"]), ("platforms", target["compile_sdk"])),
@@ -247,13 +239,9 @@ def required_components(target_key: str) -> List[tuple]:
     ]
     if target["ndk"]:
         items.append(("ndk;{}".format(target["ndk"]), ("ndk", target["ndk"])))
-    return items
-
-
-def missing_components(sdk: SdkInfo, target_key: str) -> List[str]:
     missing = []
-    for package, parts in required_components(target_key):
-        if not sdk.has_component(*parts):
+    for package, parts in items:
+        if not sdk.root.joinpath(*parts).exists():
             missing.append(package)
     return missing
 

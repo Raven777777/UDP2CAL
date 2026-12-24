@@ -368,10 +368,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_clampBi
     _this: jobject,
     kbps: jint,
 ) -> jint {
-    if kbps <= 0 {
-        return BITRATE_AUTO_KBPS as jint;
-    }
-    clamp_bitrate_kbps(kbps.min(BITRATE_MAX_KBPS as jint) as u16) as jint
+    clamp_bitrate_kbps(kbps.clamp(0, BITRATE_MAX_KBPS as jint) as u16) as jint
 }
 
 #[unsafe(no_mangle)]
@@ -380,10 +377,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_snapBit
     _this: jobject,
     kbps: jint,
 ) -> jint {
-    if kbps <= 0 {
-        return 0;
-    }
-    snap_bitrate_kbps(kbps.min(BITRATE_MAX_KBPS as jint) as u16) as jint
+    snap_bitrate_kbps(kbps.clamp(0, BITRATE_MAX_KBPS as jint) as u16) as jint
 }
 
 #[cfg(test)]

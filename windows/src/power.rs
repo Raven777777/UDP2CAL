@@ -128,11 +128,6 @@ impl MmcssGuard {
             }
         }
     }
-
-    /// MMCSS 是否生效；false 时调用方应回退到普通线程优先级。
-    pub fn is_active(&self) -> bool {
-        self.handle.is_some()
-    }
 }
 
 impl Drop for MmcssGuard {
@@ -152,7 +147,7 @@ impl Drop for MmcssGuard {
 /// 返回的守卫必须在线程存活期间持有：Drop 时成对归还 MMCSS 句柄。
 pub(crate) fn boost_current_thread(label: &str, role: &str) -> MmcssGuard {
     let mmcss = MmcssGuard::acquire(label);
-    if !mmcss.is_active() {
+    if mmcss.handle.is_none() {
         // SAFETY: GetCurrentThread 返回伪句柄，不转移所有权、无需关闭。
         unsafe {
             if let Err(e) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) {

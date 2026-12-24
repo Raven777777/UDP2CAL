@@ -109,41 +109,28 @@ class AudioPlayer(private val context: Context) {
         headRaw = 0
         headFrames = 0
 
-        if (voiceMode) {
-            // 语音模式：VOICE_COMMUNICATION + 听筒路由（启用 AEC 管线）
-            Log.i(TAG, "AudioPlayer 语音模式")
-            routeToEarpiece(true)
-            if (!tryCreateTrack(
-                    AudioAttributes.USAGE_VOICE_COMMUNICATION, AudioAttributes.CONTENT_TYPE_SPEECH,
-                    audioSessionId, finalBufSize
-                )
-            ) {
-                Log.w(TAG, "VOICE_COMMUNICATION 不可用，回退到 MEDIA")
-                isVoiceCommActive = false
-                routeToEarpiece(false)
-                if (!tryCreateTrack(
-                        AudioAttributes.USAGE_MEDIA, AudioAttributes.CONTENT_TYPE_MUSIC,
-                        0, finalBufSize
-                    )
-                ) {
-                    Log.e(TAG, "AudioTrack 创建彻底失败")
-                    restoreAudioRoute()
-                    return false
-                }
-            }
-        } else {
-            // 音乐模式：MEDIA + 默认扬声器（不改变音频路由，避免干扰 AudioRecord）
-            Log.i(TAG, "AudioPlayer 音乐模式")
+        // 语音模式：VOICE_COMMUNICATION + 听筒路由（启用 AEC 管线）
+        // 音乐模式：MEDIA + 默认扬声器（不改变音频路由，避免干扰 AudioRecord）
+        Log.i(TAG, if (voiceMode) "AudioPlayer 语音模式" else "AudioPlayer 音乐模式")
+        if (voiceMode) routeToEarpiece(true) else isVoiceCommActive = false
+        var ok = tryCreateTrack(
+            if (voiceMode) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA,
+            if (voiceMode) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC,
+            if (voiceMode) audioSessionId else 0,
+            finalBufSize,
+        )
+        if (!ok && voiceMode) {
+            Log.w(TAG, "VOICE_COMMUNICATION 不可用，回退到 MEDIA")
             isVoiceCommActive = false
-            if (!tryCreateTrack(
-                    AudioAttributes.USAGE_MEDIA, AudioAttributes.CONTENT_TYPE_MUSIC,
-                    0, finalBufSize
-                )
-            ) {
-                Log.e(TAG, "AudioTrack 创建彻底失败")
-                restoreAudioRoute()
-                return false
-            }
+            routeToEarpiece(false)
+            ok = tryCreateTrack(
+                AudioAttributes.USAGE_MEDIA, AudioAttributes.CONTENT_TYPE_MUSIC, 0, finalBufSize
+            )
+        }
+        if (!ok) {
+            Log.e(TAG, "AudioTrack 创建彻底失败")
+            restoreAudioRoute()
+            return false
         }
 
         try {

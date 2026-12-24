@@ -131,7 +131,6 @@ struct DecodeCtx {
     underrun_at: Option<Instant>,
     idle_feedback: bool,
     last_pcm: Option<f32>,
-    adjust: f64,
 }
 
 impl DecodeCtx {
@@ -211,7 +210,6 @@ impl DecodeCtx {
             underrun_at: None,
             idle_feedback: false,
             last_pcm: None,
-            adjust: 0.0,
         })
     }
 
@@ -364,17 +362,14 @@ impl DecodeCtx {
                             protocol::rtp::Pull::Packet { len, .. } => {
                                 // 解码只为推进状态；PCM 不写环 = 裁掉
                                 let _ = self.dec.decode(&self.trim_payload[..len]);
-                                trimmed += 1;
                             }
                             protocol::rtp::Pull::Plc { .. } => {
                                 let _ = self.dec.conceal();
-                                trimmed += 1;
                             }
-                            protocol::rtp::Pull::Silence { .. } => {
-                                trimmed += 1;
-                            }
+                            protocol::rtp::Pull::Silence { .. } => {}
                             protocol::rtp::Pull::Wait => break,
                         }
+                        trimmed += 1;
                     }
                 }
                 hit = Some((before_total, decision.frames, trimmed, decision.limited));
@@ -457,7 +452,6 @@ impl DecodeCtx {
         // 被唤醒时的 `Instant::now()`。没有采样就不喂：设备重建后新流的
         // 首个采样时刻与后续样本同轴，混入 `Instant::now()` 会让 t0 落在
         // 真实时间轴而样本落在旧轴，`duration_since` 恒 0、桶数永不增长。
-        let played = self.aw.played_frames();
         if let Some((clock_frames, played_at)) = self.aw.device_clock_sample()
             && clock_frames > 0
         {
@@ -476,28 +470,24 @@ impl DecodeCtx {
         // 长达数分钟。现场日志指纹就在这里：开播瞬间 `反馈 -1100ppm`，
         // 之后 -457 → -294 → +21 → +65 缓慢爬升。
         let feedback_on = !rtp_idle && playing;
-        let du = if !feedback_on {
-            if !self.idle_feedback {
-                self.idle_feedback = true;
-                self.drift.reset();
-            }
-            0.0
+        let idle = !feedback_on;
+        if self.idle_feedback != idle {
+            self.idle_feedback = idle;
+            self.drift.reset();
+        }
+        let du = if feedback_on {
+            self.drift.update(water, self.aw.played_frames())
         } else {
-            if self.idle_feedback {
-                self.idle_feedback = false;
-                self.drift.reset();
-            }
-            self.drift.update(water, played)
+            0.0
         };
-        self.adjust = ff + du;
         // 两支路相合后仍须守比率钳位：前馈和反馈各自钳过了，乘积可能越界。
         // 在这里钳一次，诊断 CSV 里看到的才是真正下发给重采样器的数。
-        self.adjust = self.adjust.clamp(
+        let adjust = (ff + du).clamp(
             -protocol::rtp::RESAMPLE_MAX_ADJUST,
             protocol::rtp::RESAMPLE_MAX_ADJUST,
         );
-        self.aw.set_ratio_adjust(self.adjust);
-        DRIFT_ADJUST_BITS.store((self.adjust as f32).to_bits(), Ordering::Relaxed);
+        self.aw.set_ratio_adjust(adjust);
+        DRIFT_ADJUST_BITS.store((adjust as f32).to_bits(), Ordering::Relaxed);
         (ff, du)
     }
 
@@ -545,21 +535,19 @@ impl DecodeCtx {
             protocol::rtp::Pull::Packet { len, .. } => {
                 // 解码失败不能只“等水位到期”：`pull` 已推进 10 ms 时间线，
                 // 必须像丢包一样补一帧 PLC，否则播放环出现 10 ms 空洞。
-                match self.dec.decode(&self.payload[..len]) {
+                let decoded = self
+                    .dec
+                    .decode(&self.payload[..len])
+                    .or_else(|| self.dec.conceal());
+                match decoded {
                     Some(n) => {
                         let pcm = self.dec.pcm_mut(n);
                         out.write_pcm(pcm);
                     }
-                    None => match self.dec.conceal() {
-                        Some(n) => {
-                            let pcm = self.dec.pcm_mut(n);
-                            out.write_pcm(pcm);
-                        }
-                        None => {
-                            // 解码与 PLC 都失败：补零不走淡出（没有可接续的电平）
-                            out.write_silence();
-                        }
-                    },
+                    None => {
+                        // 解码与 PLC 都失败：补零不走淡出（没有可接续的电平）
+                        out.write_silence();
+                    }
                 }
             }
             protocol::rtp::Pull::Plc { .. } => {
