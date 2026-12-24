@@ -14,12 +14,12 @@ status.waiting = ● Waiting
 status.p2p_busy = ● In use
 status.p2p_idle = ● Idle
 status.vb_cable = ● VB-Cable
-status.vb_cable_missing = ● VB-Cable not installed
+status.vb_cable_missing = ● None VB-Cable
 
 footer.latency = Latency {ms}ms · Dropped {dropped} · Underruns {underrun}
 footer.broadcast_addr = Broadcast address: 255.255.255.255:{port}
-footer.reverse_on = ● Reverse stream enabled
-footer.reverse_off = ○ Reverse stream disabled
+footer.reverse_on = ● Reverse
+footer.reverse_off = ○ Reverse
 footer.broadcasting = ● Broadcasting
 footer.muted = ● Muted
 
@@ -33,7 +33,7 @@ ui.auto_start = Always
 ui.reverse_stream = Reverse
 ui.not_enabled = Disabled
 
-pair.title = New device connection request
+pair.title = New device
 pair.ip = IP  {ip}
 pair.device_id = ID  {id}
 pair.hint = Allow only if this is your phone
