@@ -374,7 +374,7 @@ internal class ReverseLink(
                 if (reverseIdleExpired(lastReversePacketAt, nowMono)) {
                     // 与 Windows 端一致：只有恢复包的时间戳真的落后于播放头
                     // 才重置。DTX 停顿后时间线连续时不应清缓冲，否则会白丢
-                    // 200 ms 起播预缓冲并 flush 掉已排队 PCM。
+                    // 目标水位的起播预缓冲并 flush 掉已排队 PCM。
                     if (jitter.resetIfBehind(timestamp)) {
                         Log.i(TAG, "反向 RTP 空闲 ${nowMono - lastReversePacketAt}ms，重置抖动缓冲")
                     }
@@ -525,7 +525,7 @@ internal class ReverseLink(
         var latencyMs = 0
         // 阶跃吸收（方案 C）：与 Windows 端同一套判据与限额
         val step = Udp2CalProtocol.StepAbsorber()
-        // 起播直接预缓冲到目标水位，避免"30ms 起播后用几分钟追到 200ms"。
+        // 起播直接预缓冲到目标水位，避免"30ms 起播后用几分钟追到目标水位"。
         jitter.setStartPrebufferMs(drift.targetMs())
         var adjust = 0.0
         // 冻结水位反馈（断流 / 预缓冲未出声）：这两种状态下 water 长期低于目标，
