@@ -72,7 +72,7 @@ object Prefs {
     var opusBitrateKbps: Int
         // 只有具体档位（64/128/256/384/512），自动档已移除。
         // 读出时吸附：历史配置里的 768/960/1000 归一到 512，
-        // 旧的"自动(0)"归一到默认 128 —— 否则五档滑块会停在非法位置。
+        // 旧的"自动(0)"归一到默认 384 —— 否则五档滑块会停在非法位置。
         get() = Udp2CalProtocol.snapBitrateKbps(prefs.getInt("opus_bitrate_kbps", DEFAULT_BITRATE_KBPS))
             .takeIf { it > 0 } ?: DEFAULT_BITRATE_KBPS
         set(v) = prefs.edit().putInt("opus_bitrate_kbps", v.coerceIn(0, Udp2CalProtocol.BITRATE_MAX_KBPS)).apply()

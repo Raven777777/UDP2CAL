@@ -494,7 +494,7 @@ Android                                   Windows
 - Windows 绑定成功后，才可以接受正向 RTP；未绑定状态下收到 RTP 一律丢弃。
 - Android 收到 `reverse_ssrc != 0` 的 ACK 后，才可以启动反向接收。
 - Windows 只有在 CONNECT 的 `reverse_port != 0` 且反向功能开启时，才启动反向发送。
-- 接收端在收到第一个 RTP 包后进入预缓冲；至少 3 帧可解码（30 ms）只是硬下限（基准包之后若出现终点已知的中段洞，可由 PLC 补齐，不阻塞起播），实际还要等媒体跨度水位达到 `start_ms`（§7.7，默认为本方向 `WATER_TARGET_MS` = 200 ms，可在两端 UI 现场调整）才开始播放。
+- 接收端在收到第一个 RTP 包后进入预缓冲；至少 3 帧可解码（30 ms）只是硬下限（基准包之后若出现终点已知的中段洞，可由 PLC 补齐，不阻塞起播），实际还要等媒体跨度水位达到 `start_ms`（§7.7，默认为本方向 `WATER_TARGET_MS` = 120 ms，可在两端 UI 现场调整）才开始播放。
 
 ### 6.4 保活与超时
 
@@ -571,7 +571,7 @@ Reconnecting ──(ACK)──> Connected
 | `FRAME_MS` | 10 ms | 固定 |
 | `FRAME_SAMPLES` | 480 | 48 kHz |
 | `JITTER_START_MS` | 30 ms | 预缓冲硬下限（3 帧可解码；基准包后已知终点的中段洞由 PLC 补齐）；实际启动还要求水位达到本方向的启动目标 |
-| `WATER_TARGET_MS` | 默认 200 ms（两方向各自） | 目标**总**水位（抖动缓冲 + PCM 环 + 声卡缓冲）。每个方向独立定值，**不要求两端同值**；运行时可在 Windows 托盘 / Android 高级设置调整，见 §7.10.1 |
+| `WATER_TARGET_MS` | 默认 120 ms（两方向各自） | 目标**总**水位（抖动缓冲 + PCM 环 + 声卡缓冲）。每个方向独立定值，**不要求两端同值**；运行时可在 Windows 托盘 / Android 高级设置调整，见 §7.10.1 |
 | `WATER_TARGET_MIN_MS` / `WATER_TARGET_MAX_MS` | 80 / 600 ms | 运行时设置与环境变量覆盖值的允许区间，越界钳位 |
 | `STEP_TRIM_GROWTH_MS` | 80 ms | 仅诊断：记录“单次 tick 增长超过该值”的次数，**不再作为裁剪判据** |
 | `STEP_TRIM_EXCESS_MS` | 100 ms | 阶跃判据：总水位 > `target + 100` ms 且持续 `STEP_TRIM_HOLD_MS` |
@@ -773,7 +773,7 @@ PREBUFFER ──(可解码 >= 3 帧且水位 >= start_ms；已知终点洞由 PL
 **启动**
 
 - 首包建立基准；不要求首包序列号是某个固定值。
-- 启动必须同时满足：连续可解码 ≥ 3 帧（30 ms）**且**媒体跨度水位 ≥ `start_ms`。两端都在会话开始时把 `start_ms` 设为本方向的当前目标（默认 200 ms，可现场调整），所以不存在“30 ms 先播、再用 24 秒慢慢爬到目标值”的过程；`JITTER_START_MS` 只是硬下限。
+- 启动必须同时满足：连续可解码 ≥ 3 帧（30 ms）**且**媒体跨度水位 ≥ `start_ms`。两端都在会话开始时把 `start_ms` 设为本方向的当前目标（默认 120 ms，可现场调整），所以不存在“30 ms 先播、再用 24 秒慢慢爬到目标值”的过程；`JITTER_START_MS` 只是硬下限。
 - `start_ms` 每个方向独立，可取 [30, 当前目标]；当前实现取目标值，以一次可闻的启动等待换取稳态不欠载。运行中调整目标时，`start_ms` 同步更新，供下次起流/重同步使用。
 - 若首包丢失，以第一个收到的包为基准；不得无限等待“第 0 帧”。
 - Windows cpal 回调在预缓冲完成前输出静音；播放进度由回调侧的 `played_frames` 表达，并通过 `OutputCallbackInfo::timestamp().playback`（WASAPI `IAudioClock::GetPosition` + QPC）建立设备进度映射。
@@ -937,7 +937,7 @@ total_latency = now − arrival_of(audible_ts)          # 不再额外加 device
 绝对精度仍需**实测校准一次**（见 [LATENCY_CALIBRATION.md](LATENCY_CALIBRATION.md)），
 校准值只作为日志/展示的修正量，不参与水位控制。
 
-### 7.10.1 为什么两端默认是 200 ms（历史 80/150，以及它为什么会被环境改变）
+### 7.10.1 为什么两端默认是 120 ms（历史 260/150/80/200，以及它为什么会被环境改变）
 
 这个数**不是算出来的**，而是由网络环境决定的：它要盖住「一次断供有多深」，而断供深度
 只取决于链路环境（Wi-Fi 省电、AP 缓冲、手机扫描），不是协议能拍的常数。换环境就要重新
@@ -1006,14 +1006,21 @@ NACK/WSOLA/双流同样受“数据必须在播放头前到”的约束，均不
 目标统一改为 **200 ms**，把“不断音”放在“低延迟”之前；100 ms 总延迟只在没有 100 ms 级
 扣包的干净链路上才可能。
 
-**运行时调整（两端都有 UI，互不影响）**：默认取 `WATER_TARGET_MS = 200`（每个方向独立）。
+**2026-12-08 2.4 GHz 复测：默认回到 120 ms**：在 vivo V2463A ↔ PC（MediaTek MT7925，2.4 GHz
+信道 10，空口干净）上每档 4 min 实测：目标 200 ms → 总延迟 227 ms（PLC 0）；**120 ms →
+128 ms（PLC 1.5 次/分）**；80 ms → 92 ms（PLC 5.0 次/分，缓冲已压在 `PLC_LEAD_MS` 上）。
+故两端默认改为 **120 ms**。同轮定下音频默认参数：384 kbps CBR + `complexity=10` + 带内 FEC
+（`packet_loss=5`）。完整数据、方法与 `tools/probe` 复现说明见
+[LATENCY_CALIBRATION.md](LATENCY_CALIBRATION.md) §5.3。
+
+**运行时调整（两端都有 UI，互不影响）**：默认取 `WATER_TARGET_MS = 120`（每个方向独立）。
 两端都提供 80 / 120 / 160 / 200 / 300 ms 五档，允许区间仍为
 `WATER_TARGET_MIN_MS = 80` ～ `WATER_TARGET_MAX_MS = 600`，越界钳位：
 
 - **Windows（PC 正向）**：托盘右键“预期延迟”子菜单，写入注册表
   `HKCU\Software\UDP2CAL\water_target_ms` 并立即生效（`Session` 原子值 → 解码线程
   `DriftController::set_target()`）。注册表值为 0（未设置）时回退环境变量
-  `UDP2CAL_WATER_TARGET_MS` / 默认 200；该环境变量仍保留作现场调试入口。
+  `UDP2CAL_WATER_TARGET_MS` / 默认 120；该环境变量仍保留作现场调试入口。
 - **Android（反向接收）**：高级设置“预期延迟”滑块，写入 SharedPreferences 并经
   `ProtocolNative.dcSetTargetMs` 立即生效；服务常驻时每次起流也会重新读取当前设置。
 - 目标经 `DriftController::with_target()` / `set_target()` 注入，PI 的 `err` 仍只对比这一个量；
@@ -1342,7 +1349,8 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 加定时器后为 `21/300/1000 µs`，`重锚` 只在空闲期无声或线程被抢占时 +1。目标水位 150 → 总延迟
 156–168 ms；目标 80 → 83–99 ms。v1.5.1 PC 正向默认 80、Android 反向 150；2026-11-13 抓包复测后两端默认改为
 **200 ms**（稳定性优先，见 §7.10.1 与 LATENCY_CALIBRATION.md §5.3）：同一链路上出现过
->100 ms 的到达停顿，目标 80 会把那次停顿放大成 7–10 帧 PLC。
+>100 ms 的到达停顿，目标 80 会把那次停顿放大成 7–10 帧 PLC。2026-12-08 2.4 GHz 复测后
+两端默认改为 **120 ms**（见 §7.10.1）。
 
 **刻意不做**（视频专属，或与“100 包/秒、每 10 ms 一包”的节拍无关）：
 
@@ -1374,7 +1382,7 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 | `DISCOVER_PORT` | `44043` | 发现广播端口 |
 | `DEFAULT_LISTEN_PORT` | `44044` | Windows 默认监听端口 |
 | `JITTER_START_MS` | `30` | 预缓冲（3 帧） |
-| `WATER_TARGET_MS` | `200` | 每方向默认可听总水位（抖动缓冲 + PCM 环 + 声卡）；运行时可在 Windows 托盘 / Android 高级设置调整 |
+| `WATER_TARGET_MS` | `120` | 每方向默认可听总水位（抖动缓冲 + PCM 环 + 声卡）；运行时可在 Windows 托盘 / Android 高级设置调整 |
 | `WATER_TARGET_ENV` | `"UDP2CAL_WATER_TARGET_MS"` | Windows 注册表未设置目标水位时的回退覆盖（现场调试） |
 | `WATER_TARGET_MIN_MS` / `WATER_TARGET_MAX_MS` | `80` / `600` | 运行时设置与环境变量覆盖值的允许区间，越界钳位 |
 | `STEP_TRIM_GROWTH_MS` | `80` | 仅诊断：不再单独触发裁剪 |
@@ -1568,9 +1576,9 @@ FEC 的超限保护（码率上限 512 kbps，最坏情况 640 + 冗余仍远低
    本版不为此提高目标水位（那会让有线用户白白多等），需要时由上层应用自行补偿。
 2. **AudioTrack 播放头精度**：不同厂商 `getPlaybackHeadPosition()` 的粒度不同（典型 5–20 ms，
    低延迟模式下更细）。协议侧只要求播放头单调，不假设其精度。
-3. **Wi-Fi 抖动**：正向 / 反向默认 200 ms 的目标水位覆盖关闭扫描后的常见家用/办公
-   环境（稳态空档 68–90 ms），偶发台阶由阶跃吸收（§7.10.2）兜住。若环境重新出现
-   数百毫秒级断供，
+3. **Wi-Fi 抖动**：正向 / 反向默认 120 ms 的目标水位（2.4 GHz 实测折中，见
+   LATENCY_CALIBRATION.md §5.3）在关闭扫描后的常见家用/办公环境（稳态空档 68–90 ms）可覆盖
+   常规抖动，偶发台阶由阶跃吸收（§7.10.2）兜住。若环境重新出现数百毫秒级断供，
    表现会转向 PLC 与阶跃裁剪，而不是自动抬水位——抬水位会把延迟永久留在链路上；
    此时在对应端的“预期延迟”里重定目标（§7.10.1）；Windows 也可用
    `UDP2CAL_WATER_TARGET_MS`（仅注册表未设置时生效）。

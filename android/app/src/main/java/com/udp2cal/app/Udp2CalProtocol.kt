@@ -81,7 +81,7 @@ object Udp2CalProtocol {
      * 扫描（每次 1.85 s 静默）会让链路停摆 600–1100 ms；关掉扫描后 150 ms 就够。
      * v1.5.1 曾把 PC 正向降到 80；2026-11-13 pktmon 复测发现 Wi-Fi/AP 会按
      * ~100 ms 把 10 个 10 ms 包攒批交付，80 下必然 7–9 帧 PLC，故两端统一回到
-     * 200 ms，稳定性优先（见 docs/LATENCY_CALIBRATION.md §5.3）。桌面端可用
+     * 200 ms；2026-12-08 2.4 GHz 实测后改为 120 ms（见 docs/LATENCY_CALIBRATION.md §5.3）。桌面端可用
      * `UDP2CAL_WATER_TARGET_MS` 环境变量覆盖；
      * Android 没有环境变量，
      * 但 [DriftController] 保留了可注入的 `targetMs` 通道。

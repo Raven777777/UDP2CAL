@@ -5,6 +5,18 @@
 
 ---
 
+## 未发布 — 2026-12-08 · 2.4 GHz 实测默认参数调整与探针工具
+
+- 基于 2.4 GHz 链路（vivo V2463A ↔ MediaTek MT7925，每档 4 min，收敛后窗口）实测调整双端默认：
+  - 接收目标水位 `WATER_TARGET_MS` 200 → **120 ms**：总延迟 227 → 128 ms，PLC 0 → 1.5 次/分
+    （80 ms 极限档为 92 ms / 5.0 次/分）；两方向各自独立定值，Windows/Android 均可运行时调整。
+  - Android 默认码率 128 → **384 kbps**（CBR），编码复杂度默认 3 → **10**，
+    默认开启带内 FEC（`opus_fec=2`）与预期丢包率 5%；实测编码 37–40 µs/帧、手机开销可忽略。
+- 新增 `tools/probe`：Rust 静态探针（aarch64 经 adb 推送，不经 Gradle），支持
+  `echo`/`rtt`/`send`/`recv` 四种模式，逐包单调时钟纳秒戳 + CSV 落盘，用于量化空口 RTT 与攒批。
+- Windows 支持 `UDP2CAL_AUTOSTART=1` 无人值守进入运行态（托盘常驻/自动化）。
+- 全部实测数据、方法与复现说明见 [LATENCY_CALIBRATION.md](LATENCY_CALIBRATION.md) §5.3。
+
 ## 未发布 — 2026-12-06 · Opus 源码移出版本库并自动拉取校验
 
 - `opus-src/` 不再入库（`.gitignore` 排除），仓库体积减少约 30 MB；
