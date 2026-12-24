@@ -310,12 +310,6 @@ impl ReverseShared {
     }
 }
 
-impl Default for ReverseShared {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn apply_config(encoder: &mut audiopus::coder::Encoder, cfg: &OpusReverseConfig) {
     let kbps = protocol::clamp_bitrate_kbps(cfg.bitrate_kbps) as i32;
     // BITRATE 必须在 BANDWIDTH 之后：OPUS_SET_BANDWIDTH 会重置内部码率
@@ -571,7 +565,7 @@ struct FrameSender {
 impl FrameSender {
     fn new() -> Self {
         Self {
-            seq: random_u16(),
+            seq: (random_u32() >> 8) as u16,
             timestamp: random_u32(),
             first_packet: true,
             last_sent: None,
@@ -1165,7 +1159,7 @@ impl PendingTsAdvances {
     }
 }
 
-fn random_u32() -> u32 {
+pub(crate) fn random_u32() -> u32 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -1179,10 +1173,6 @@ fn random_u32() -> u32 {
             .unwrap_or(0),
     );
     hasher.finish() as u32
-}
-
-fn random_u16() -> u16 {
-    (random_u32() >> 8) as u16
 }
 
 /// COM 初始化守卫：无论从哪条路径退出都会正确反初始化
@@ -1306,8 +1296,6 @@ fn write_stereo<T: Copy>(
     src: &[T],
     frames: usize,
     channels: usize,
-    c0: usize,
-    c1: usize,
     downmix: Option<&Downmix>,
     out: &mut Vec<f32>,
     to_f32: impl Fn(T) -> f32,
@@ -1328,9 +1316,10 @@ fn write_stereo<T: Copy>(
             }
         }
         None => {
+            let c1 = usize::from(channels > 1);
             for f in 0..frames {
                 let base = f * channels;
-                out.push(to_f32(src[base + c0]));
+                out.push(to_f32(src[base]));
                 out.push(to_f32(src[base + c1]));
             }
         }
@@ -1354,10 +1343,6 @@ struct CaptureFormat {
 struct OwnedHandle(Option<HANDLE>);
 
 impl OwnedHandle {
-    fn new(h: Option<HANDLE>) -> Self {
-        Self(h)
-    }
-
     /// 读取当前句柄值（`HANDLE` 是 `Copy`，不转移所有权），用于传给 Win32 调用。
     fn raw(&self) -> Option<HANDLE> {
         self.0
@@ -1429,7 +1414,7 @@ impl LoopbackCapture {
 
             // 事件驱动：WASAPI 事件 + 10 ms 逻辑帧。缓冲区取 20 ms（事件粒度）。
             // 句柄所有权交给 OwnedHandle：失败的提前返回不会泄漏。
-            let mut event = OwnedHandle::new(
+            let mut event = OwnedHandle(
                 CreateEventW(None, false, false, windows::core::PCWSTR::null()).ok(),
             );
             let mut flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
@@ -1525,7 +1510,7 @@ impl LoopbackCapture {
         // SAFETY: `GetBuffer` 成功时保证 `data_ptr` 指向连续 `frames * channels`
         // 个样本的内存，布局与混音格式一致（`self.format`），并且在 `ReleaseBuffer`
         // 之前不被释放；SILENT 标志或空指针时不读。切片长度严格取
-        // `frames * channels`，`c0/c1` 与下混声道索引都小于 `channels`。
+        // `frames * channels`，声道索引都小于 `channels`。
         unsafe {
             let mut data_ptr: *mut u8 = std::ptr::null_mut();
             let mut frames: u32 = 0;
@@ -1555,33 +1540,30 @@ impl LoopbackCapture {
             // 静音标志：缓冲内容未定义。按“没有真实媒体”处理，不向网络发送
             // 合成静音；接收端会在本地维持 AudioTrack。
             if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data_ptr.is_null() {
-                out.clear();
                 let _ = self.capture.ReleaseBuffer(frames);
                 return ReadOutcome::Empty;
             }
 
             let channels = self.format.channels;
-            let c0 = 0usize;
-            let c1 = if channels > 1 { 1 } else { 0 };
             let downmix = self.format.downmix.as_ref();
 
             match self.format.kind {
                 SampleKind::F32 => {
                     let src =
                         std::slice::from_raw_parts(data_ptr as *const f32, frame_count * channels);
-                    write_stereo(src, frame_count, channels, c0, c1, downmix, out, |s| s);
+                    write_stereo(src, frame_count, channels, downmix, out, |s| s);
                 }
                 SampleKind::I16 => {
                     let src =
                         std::slice::from_raw_parts(data_ptr as *const i16, frame_count * channels);
-                    write_stereo(src, frame_count, channels, c0, c1, downmix, out, |s| {
+                    write_stereo(src, frame_count, channels, downmix, out, |s| {
                         s as f32 / 32768.0
                     });
                 }
                 SampleKind::I32 => {
                     let src =
                         std::slice::from_raw_parts(data_ptr as *const i32, frame_count * channels);
-                    write_stereo(src, frame_count, channels, c0, c1, downmix, out, |s| {
+                    write_stereo(src, frame_count, channels, downmix, out, |s| {
                         s as f32 / 2_147_483_648.0
                     });
                 }
@@ -2026,7 +2008,7 @@ mod tests {
         let src = [0.8f32, 0.8, 0.8];
         let dm = build_downmix(3, 0x7).expect("3 声道需要下混");
         let mut out = Vec::new();
-        write_stereo(&src, 1, 3, 0, 1, Some(&dm), &mut out, |s| s);
+        write_stereo(&src, 1, 3, Some(&dm), &mut out, |s| s);
         assert_eq!(out, vec![1.0, 1.0]);
     }
 

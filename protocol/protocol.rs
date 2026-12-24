@@ -434,18 +434,11 @@ pub fn snap_bitrate_kbps(kbps: u16) -> u16 {
     if kbps == 0 {
         return 0;
     }
-    let k = kbps.min(BITRATE_MAX_KBPS);
-    let mut best = BITRATE_STEPS_KBPS[0];
-    let mut best_d = i32::MAX;
-    for s in BITRATE_STEPS_KBPS {
-        let d = (i32::from(s) - i32::from(k)).abs();
-        // 距离相等时取较小档：宁可少占带宽，也不悄悄把码率抬上去
-        if d < best_d {
-            best_d = d;
-            best = s;
-        }
-    }
-    best
+    let k = i32::from(kbps.min(BITRATE_MAX_KBPS));
+    BITRATE_STEPS_KBPS
+        .into_iter()
+        .min_by_key(|&s| (i32::from(s) - k).abs())
+        .unwrap_or(BITRATE_STEPS_KBPS[0])
 }
 
 // ═══════════════════════ CONNECT_ACK（类型 4） ═══════════════════════

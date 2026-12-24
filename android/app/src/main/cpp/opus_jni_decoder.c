@@ -1,8 +1,6 @@
 #include <jni.h>
 #include <opus.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <stdint.h>
 #include <android/log.h>
 
@@ -15,7 +13,6 @@
 
 typedef struct {
     OpusDecoder* decoder;
-    int sample_rate;
     int channels;
     int frame_size;  // 每通道采样数（10 ms = 480）
 } DecoderState;
@@ -41,7 +38,6 @@ Java_com_udp2cal_app_native_OpusDecodeNative_decoderCreate(
     DecoderState* state = (DecoderState*)malloc(sizeof(DecoderState));
     if (state == NULL) { opus_decoder_destroy(dec); return 0; }
     state->decoder     = dec;
-    state->sample_rate = sampleRate;
     state->channels    = ch;
     state->frame_size  = frame_size;
 

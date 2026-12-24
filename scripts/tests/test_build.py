@@ -12,24 +12,6 @@ import build
 from udp2cal import config, env as envmod
 
 
-class _DoctorLogger(support.FakeLogger):
-    def __init__(self):
-        super().__init__()
-        self.path = Path("doctor.log")
-
-    def banner(self, message):
-        self._log("banner", message)
-
-    def section(self, message):
-        self._log("section", message)
-
-    def blank(self):
-        self._log("blank", "")
-
-    def close(self):
-        pass
-
-
 class DoctorExitCodeTest(unittest.TestCase):
     def setUp(self):
         self.jdk = envmod.JavaInfo(Path("jdk"), version="21", major=21)
@@ -48,7 +30,7 @@ class DoctorExitCodeTest(unittest.TestCase):
         missing_components=(),
         installed_targets=None,
     ):
-        logger = _DoctorLogger()
+        logger = support.FakeLogger()
         with patch.object(build, "make_logger", return_value=logger), \
                 patch.object(build.proxymod, "report"), \
                 patch.object(build.envmod, "detect_javas", return_value=[self.jdk]), \
@@ -86,7 +68,7 @@ class DoctorExitCodeTest(unittest.TestCase):
             jdk_home = Path(tmp)
             (jdk_home / "bin").mkdir()
             jdk = envmod.JavaInfo(jdk_home, version="21", major=21)
-            logger = _DoctorLogger()
+            logger = support.FakeLogger()
             missing = ["ndk;27.0.12077973"]
             installed = []
 
@@ -125,7 +107,7 @@ class DoctorExitCodeTest(unittest.TestCase):
     def test_components_follow_local_properties_sdk(self):
         sdk_b = envmod.SdkInfo(Path("sdk-b"), source="local.properties")
         missing_for = lambda sdk, _key: ["ndk;27.0.12077973"] if sdk is sdk_b else []
-        logger = _DoctorLogger()
+        logger = support.FakeLogger()
 
         with patch.object(build, "make_logger", return_value=logger), \
                 patch.object(build.proxymod, "report"), \
@@ -164,7 +146,7 @@ class DoctorExitCodeTest(unittest.TestCase):
                 missing.clear()
                 return True
 
-            logger = _DoctorLogger()
+            logger = support.FakeLogger()
             with patch.object(build, "make_logger", return_value=logger), \
                     patch.object(build.proxymod, "report"), \
                     patch.object(build.envmod, "detect_javas", return_value=[jdk]), \

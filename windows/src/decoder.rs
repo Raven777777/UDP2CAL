@@ -45,9 +45,6 @@ impl OpusDecoder {
 
     /// 解码一个 10 ms Opus 包。返回 480（成功）或 `None`（解码失败，按丢包处理）。
     pub fn decode(&mut self, data: &[u8]) -> Option<usize> {
-        if data.is_empty() {
-            return None;
-        }
         let packet = Packet::try_from(data).ok()?;
         let signals = MutSignals::try_from(self.pcm_buf.as_mut_slice()).ok()?;
         match self.decoder.decode_float(Some(packet), signals, false) {
@@ -68,9 +65,6 @@ impl OpusDecoder {
     /// 所以这个调用不会比 [`conceal`](Self::conceal) 更差——但只有发送端开了
     /// FEC 才有真实收益。返回 `None` 表示连退化 PLC 都失败，调用方走静音。
     pub fn decode_fec(&mut self, data: &[u8]) -> Option<usize> {
-        if data.is_empty() {
-            return None;
-        }
         let packet = Packet::try_from(data).ok()?;
         // 只交出**恰好一帧**的输出缓冲：`opus_decode(fec = 1)` 会把调用方给的
         // `frame_size` 填满（第一帧是 LBRR 重建，后面都是补的 PLC），
@@ -110,7 +104,6 @@ impl OpusDecoder {
 
     /// 最近一次解码/补偿得到的 PCM（长度由上一次调用的返回值决定）
     pub fn pcm_mut(&mut self, n: usize) -> &mut [f32] {
-        let n = n.min(self.pcm_buf.len());
         &mut self.pcm_buf[..n]
     }
 }

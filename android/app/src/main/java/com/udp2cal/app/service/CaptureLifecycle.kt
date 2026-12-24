@@ -34,7 +34,7 @@ import kotlin.coroutines.cancellation.CancellationException
  * 正向与反向各自的运行时状态分别封装在 [ForwardLink] / [ReverseLink] 中。
  *
  * 前台通知与 `stopSelf` 由 [CaptureService] 统一负责，本类只回报会话状态：
- * 自然结束调用 `finishSession()`，链路硬失败调用 `requestStop()`。
+ * 自然结束调用 `finishSession()`，链路硬失败调用 `stopSelf()`。
  *
  * 线程/协程模型（规范第七、八章）：
  * ```
@@ -415,7 +415,7 @@ internal class CaptureLifecycle(
             )
         }
         hasNewCapture = false
-        service.requestStop()
+        service.stopSelf()
     }
 
     override fun onCaptureStalled() {

@@ -26,7 +26,7 @@ def find_upx() -> Optional[Path]:
     return Path(found) if found else None
 
 
-def _cargo_env(java: Optional[envmod.JavaInfo], proxy) -> dict:
+def _cargo_env(proxy) -> dict:
     env = runner.clean_env(
         {
             "CMAKE_POLICY_VERSION_MINIMUM": "3.5",
@@ -36,8 +36,6 @@ def _cargo_env(java: Optional[envmod.JavaInfo], proxy) -> dict:
         unset=("_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"),
     )
     proxymod.apply_env(env, proxy)
-    if java is not None:
-        runner.prepend_path(env, java.home / "bin")
     return env
 
 
@@ -96,7 +94,7 @@ def build(ctx, logger) -> int:
         return 1
 
     if getattr(ctx, "install_deps", True):
-        dep_env = _cargo_env(None, proxy)
+        dep_env = _cargo_env(proxy)
         if not deps.ensure_rust_target(rust, triple, logger, env=dep_env):
             return 1
     else:
@@ -112,7 +110,7 @@ def build(ctx, logger) -> int:
         except OSError:
             pass
 
-    env = _cargo_env(None, proxy)
+    env = _cargo_env(proxy)
 
     cmd = [str(rust.cargo), "build", "--target", triple]
     if build_type == "Release":
@@ -158,12 +156,9 @@ def build(ctx, logger) -> int:
     suffix = "_x64" if arch == "x64" else "_x86"
     tag = "-debug" if build_type == "Debug" else ""
     upx_tag = ""
-
-    use_upx = getattr(ctx, "upx", None)
-    upx_path = find_upx()
-    if use_upx is None:
-        use_upx = False
     release_like = build_type != "Debug"
+    use_upx = bool(getattr(ctx, "upx", False))
+    upx_path = find_upx() if use_upx and release_like else None
 
     if use_upx and release_like:
         if upx_path is None:

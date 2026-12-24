@@ -136,7 +136,6 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbInser
         let len = scratch.len();
         let pkt = RtpPacket {
             marker,
-            payload_type: OPUS_PAYLOAD_TYPE,
             seq: seq as u16,
             timestamp: ts as u32,
             ssrc: 0,

@@ -108,7 +108,6 @@ fn main() {
                 let payload = vec![0u8; lens[inserted]];
                 let pkt = RtpPacket {
                     marker: false,
-                    payload_type: 96,
                     seq: seq_i,
                     timestamp: ts_i,
                     ssrc: 1,

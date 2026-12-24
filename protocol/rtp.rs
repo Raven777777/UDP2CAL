@@ -59,12 +59,6 @@ pub const fn samples_to_ms(samples: u64) -> u64 {
     samples * 1000 / OPUS_SAMPLE_RATE as u64
 }
 
-/// 媒体样本数 → 秒（速率估计器与日志用，f64 精度）
-#[inline]
-pub fn samples_to_secs(samples: u64) -> f64 {
-    samples as f64 / OPUS_SAMPLE_RATE as f64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

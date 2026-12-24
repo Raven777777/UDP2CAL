@@ -25,15 +25,12 @@ pub enum RtpError {
     BadPayloadType,
     /// SSRC 为 0
     ZeroSsrc,
-    /// 负载为空或超过 1275
-    BadPayloadSize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpHeader {
     /// 标记位：会话首包 / DTX 结束 / 时间戳不连续后的首包
     pub marker: bool,
-    pub payload_type: u8,
     pub seq: u16,
     pub timestamp: u32,
     pub ssrc: u32,
@@ -43,7 +40,6 @@ impl RtpHeader {
     pub const fn new(marker: bool, seq: u16, timestamp: u32, ssrc: u32) -> Self {
         Self {
             marker,
-            payload_type: OPUS_PAYLOAD_TYPE,
             seq,
             timestamp,
             ssrc,
@@ -53,7 +49,7 @@ impl RtpHeader {
     /// 写入 12 字节固定头
     pub fn encode(&self, buf: &mut [u8; RTP_HEADER_SIZE]) {
         buf[0] = 0x80; // V=2, P=0, X=0, CC=0
-        buf[1] = (if self.marker { 0x80 } else { 0 }) | (self.payload_type & 0x7F);
+        buf[1] = (if self.marker { 0x80 } else { 0 }) | OPUS_PAYLOAD_TYPE;
         buf[2..4].copy_from_slice(&self.seq.to_be_bytes());
         buf[4..8].copy_from_slice(&self.timestamp.to_be_bytes());
         buf[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
@@ -63,7 +59,6 @@ impl RtpHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpPacket<'a> {
     pub marker: bool,
-    pub payload_type: u8,
     pub seq: u16,
     pub timestamp: u32,
     pub ssrc: u32,
@@ -78,15 +73,14 @@ pub fn parse(buf: &[u8]) -> Result<RtpPacket<'_>, RtpError> {
     if buf.len() > RTP_MAX_PACKET {
         return Err(RtpError::TooLong);
     }
+    if buf[0] >> 6 != RTP_VERSION {
+        return Err(RtpError::BadVersion);
+    }
     if buf[0] != 0x80 {
-        if buf[0] >> 6 != RTP_VERSION {
-            return Err(RtpError::BadVersion);
-        }
         return Err(RtpError::BadHeaderFlags);
     }
     let b1 = buf[1];
-    let payload_type = b1 & 0x7F;
-    if payload_type != OPUS_PAYLOAD_TYPE {
+    if b1 & 0x7F != OPUS_PAYLOAD_TYPE {
         return Err(RtpError::BadPayloadType);
     }
     let seq = u16::from_be_bytes([buf[2], buf[3]]);
@@ -95,17 +89,12 @@ pub fn parse(buf: &[u8]) -> Result<RtpPacket<'_>, RtpError> {
     if ssrc == 0 {
         return Err(RtpError::ZeroSsrc);
     }
-    let payload = &buf[RTP_HEADER_SIZE..];
-    if payload.is_empty() || payload.len() > OPUS_MAX_PAYLOAD {
-        return Err(RtpError::BadPayloadSize);
-    }
     Ok(RtpPacket {
         marker: b1 & 0x80 != 0,
-        payload_type,
         seq,
         timestamp,
         ssrc,
-        payload,
+        payload: &buf[RTP_HEADER_SIZE..],
     })
 }
 
@@ -179,7 +168,6 @@ mod tests {
         );
         let p = parse_owned(&buf);
         assert!(p.marker);
-        assert_eq!(p.payload_type, OPUS_PAYLOAD_TYPE);
         assert_eq!(p.seq, 0x1234);
         assert_eq!(p.timestamp, 0x4B0);
         assert_eq!(p.ssrc, 0xDEAD_BEEF);

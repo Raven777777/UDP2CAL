@@ -136,16 +136,6 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
         stopSelf()
     }
 
-    /**
-     * 链路硬失败路径：仅请求服务停止，不动前台通知。
-     *
-     * 与 [finishSession] 区分：这里会话可能仍在收尾，通知收集器由
-     * 后续的 [finishSession]（或 [onDestroy]）统一处理。
-     */
-    internal fun requestStop() {
-        stopSelf()
-    }
-
     /** 语言切换后立即重建前台通知（通知文本不随状态变化，需显式刷新）。 */
     fun refreshNotification() {
         if (notificationJob == null) return

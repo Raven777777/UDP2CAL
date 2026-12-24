@@ -34,7 +34,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.udp2cal.app.service.CaptureMode
 import com.udp2cal.app.service.CaptureService
-import com.udp2cal.app.service.VbrMode
+import com.udp2cal.app.service.CaptureStatus
 import com.udp2cal.app.service.labelRes
 import com.udp2cal.app.service.vbrModeOf
 import com.udp2cal.app.service.vbrRes
@@ -78,35 +78,13 @@ fun OpusSettingsScreen(
     var vbrConstraint by remember { mutableStateOf(Prefs.opusVbrConstraint == 1) }
 
     // ── 运行时状态 ──
-    var isRunning by remember { mutableStateOf(false) }
-    var mode by remember { mutableStateOf(CaptureMode.FULLBAND) }
-    var realtimeKbps by remember { mutableStateOf(0f) }
-    var sampleRateHz by remember { mutableStateOf(0) }
-    var targetKbps by remember { mutableStateOf(0) }
-    var vbrMode by remember { mutableStateOf(VbrMode.CBR) }
-    var connected by remember { mutableStateOf(false) }
-    var opusBandwidth by remember { mutableStateOf(0) }
-    var reverseAudio by remember { mutableStateOf(false) }
-    var reverseBitrateKbps by remember { mutableStateOf(0f) }
-    var reverseJitter by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf(CaptureStatus()) }
 
     // 1kHz 测试音
     var testToneMode by remember { mutableStateOf(Prefs.testToneMode) }
 
     LaunchedEffect(service) {
-        service?.status?.collect { status ->
-            isRunning = status.isRunning
-            mode = status.mode
-            realtimeKbps = status.bitrateKbps
-            sampleRateHz = status.sampleRateHz
-            targetKbps = status.bitrateTargetKbps
-            vbrMode = status.vbrMode
-            connected = status.connected
-            opusBandwidth = status.opusBandwidth
-            reverseAudio = status.reverseAudio
-            reverseBitrateKbps = status.reverseBitrateKbps
-            reverseJitter = status.reverseJitter
-        }
+        service?.status?.collect { status = it }
     }
 
     Scaffold(
@@ -153,41 +131,41 @@ fun OpusSettingsScreen(
             }
 
             // ═══ 运行时状态（仅采集运行时显示） ═══
-            if (isRunning) {
+            if (status.isRunning) {
                 item { SectionTitle(stringResource(R.string.opus_status_title)) }
                 item {
                     SettingsCard(spacing = 10.dp) {
                         StatusRow(
                             label = stringResource(R.string.opus_status_title),
                             value = stringResource(
-                                if (connected) R.string.opus_exclusive else R.string.opus_not_connected
+                                if (status.connected) R.string.opus_exclusive else R.string.opus_not_connected
                             ),
-                            valueColor = if (connected) MaterialTheme.colorScheme.primary
+                            valueColor = if (status.connected) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.error
                         )
                         StatusRow(
                             label = stringResource(R.string.opus_mode),
-                            value = stringResource(mode.labelRes),
-                            valueColor = if (mode == CaptureMode.VOICE) MaterialTheme.colorScheme.tertiary
+                            value = stringResource(status.mode.labelRes),
+                            valueColor = if (status.mode == CaptureMode.VOICE) MaterialTheme.colorScheme.tertiary
                             else MaterialTheme.colorScheme.secondary
                         )
                         // 运行时显示**已生效**值（编码器上报），未运行时显示**已配置**值
                         StatusRow(
                             label = stringResource(R.string.opus_bandwidth),
-                            value = bwDisplayName(if (isRunning) opusBandwidth else bandwidth).ifEmpty { "—" }
+                            value = bwDisplayName(if (status.isRunning) status.opusBandwidth else bandwidth).ifEmpty { "—" }
                         )
                         // 采集/编码输入固定 48 kHz；"带宽"指的是编码后保留的频率范围，
                         // 两者不是一回事，标签写清楚免得看起来自相矛盾
                         StatusRow(
                             label = stringResource(R.string.opus_input_sample_rate),
-                            value = if (sampleRateHz > 0) "${sampleRateHz / 1000}kHz" else "48kHz"
+                            value = if (status.sampleRateHz > 0) "${status.sampleRateHz / 1000}kHz" else "48kHz"
                         )
                         StatusRow(
                             label = stringResource(R.string.opus_realtime_bitrate),
-                            value = if (realtimeKbps > 0f) "%.1fkbps".format(realtimeKbps) else "—",
+                            value = if (status.bitrateKbps > 0f) "%.1fkbps".format(status.bitrateKbps) else "—",
                             valueColor = MaterialTheme.colorScheme.primary
                         )
-                        val shownKbps = if (isRunning && targetKbps > 0) targetKbps else bitrate
+                        val shownKbps = if (status.isRunning && status.bitrateTargetKbps > 0) status.bitrateTargetKbps else bitrate
                         StatusRow(
                             label = stringResource(R.string.opus_target_bitrate),
                             value = "${shownKbps}kbps"
@@ -196,13 +174,13 @@ fun OpusSettingsScreen(
                         val shownVbr = vbrModeOf(if (vbr || dtx) 1 else 0, if (vbrConstraint) 1 else 0)
                         StatusRow(
                             label = stringResource(R.string.opus_vbr_mode),
-                            value = stringResource((if (isRunning) vbrMode else shownVbr).vbrRes)
+                            value = stringResource((if (status.isRunning) status.vbrMode else shownVbr).vbrRes)
                         )
                     }
                 }
 
                 // ── 反向串流（仅反向活跃时显示，零值项不显示） ──
-                if (reverseAudio) {
+                if (status.reverseAudio) {
                     item { SectionTitle(stringResource(R.string.reverse_title)) }
                     item {
                         SettingsCard(spacing = 10.dp) {
@@ -211,17 +189,17 @@ fun OpusSettingsScreen(
                                 value = stringResource(R.string.reverse_active),
                                 valueColor = MaterialTheme.colorScheme.primary
                             )
-                            if (reverseBitrateKbps > 0f) {
+                            if (status.reverseBitrateKbps > 0f) {
                                 StatusRow(
                                     label = stringResource(R.string.reverse_bitrate),
-                                    value = "%.1fkbps".format(reverseBitrateKbps),
+                                    value = "%.1fkbps".format(status.reverseBitrateKbps),
                                     valueColor = MaterialTheme.colorScheme.primary
                                 )
                             }
-                            if (reverseJitter.isNotEmpty()) {
+                            if (status.reverseJitter.isNotEmpty()) {
                                 StatusRow(
                                     label = stringResource(R.string.reverse_jitter),
-                                    value = reverseJitter
+                                    value = status.reverseJitter
                                 )
                             }
                             StatusRow(

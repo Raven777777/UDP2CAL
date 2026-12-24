@@ -218,28 +218,17 @@ pub(crate) fn udp_receiver_stream(
                 retries -= 1;
             }
 
-            match session.audio_state() {
-                AudioInitState::DecoderFailed => {
-                    let _ = output
-                        .send(Message::EngineError(i18n::t("engine.decoder_failed")))
-                        .await;
-                    return;
-                }
-                AudioInitState::DeviceFailed => {
-                    let _ = output
-                        .send(Message::EngineError(i18n::t("engine.device_failed")))
-                        .await;
-                    return;
-                }
-                AudioInitState::Pending => {
-                    // start_audio 已有 2.5 s 上限；3 s 后仍 Pending 说明初始化线程
-                    // 卡在设备打开等路径，不能当作已连接放行。
-                    let _ = output
-                        .send(Message::EngineError(i18n::t("engine.audio_timeout")))
-                        .await;
-                    return;
-                }
-                AudioInitState::Ready => {}
+            let audio_error = match session.audio_state() {
+                AudioInitState::Ready => None,
+                AudioInitState::DecoderFailed => Some("engine.decoder_failed"),
+                AudioInitState::DeviceFailed => Some("engine.device_failed"),
+                // start_audio 已有 2.5 s 上限；3 s 后仍 Pending 说明初始化线程
+                // 卡在设备打开等路径，不能当作已连接放行。
+                AudioInitState::Pending => Some("engine.audio_timeout"),
+            };
+            if let Some(key) = audio_error {
+                let _ = output.send(Message::EngineError(i18n::t(key))).await;
+                return;
             }
 
             session.reset_to_ready();
@@ -348,11 +337,7 @@ pub(crate) fn udp_receiver_stream(
 
                 if last_stats.elapsed() > Duration::from_millis(500) {
                     let elapsed = last_stats.elapsed().as_secs_f32();
-                    let kbps = if elapsed > 0.0 {
-                        (byte_count * 8) as f32 / elapsed / 1000.0
-                    } else {
-                        0.0
-                    };
+                    let kbps = (byte_count * 8) as f32 / elapsed / 1000.0;
                     let level_db = f32::from_bits(AUDIO_LEVEL_DB.load(Ordering::Relaxed));
                     // 半秒统计窗口结束：窗口字节数无条件归零（没有 RTP 时下个窗口
                     // 从 0 重新累计，DTX 静音也走这里；包计数不需要单独保存，

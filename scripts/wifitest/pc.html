@@ -138,7 +138,7 @@
 <script>
 const TOKEN = "__TOKEN__";
 const $ = id => document.getElementById(id);
-let history = [], stopTimer = null, lastMetrics = null;
+let history = [], stopTimer = null;
 let chartData = [], chartScales = null, chartSeries = [];
 const SVGNS = 'http://www.w3.org/2000/svg', W = 900, H = 260;
 const PAD = { l: 52, r: 16, t: 18, b: 28 };
@@ -161,7 +161,6 @@ function command(name, cfg) {
     body: JSON.stringify({ token: TOKEN, command: name, config: cfg || {} }) });
 }
 function render(m) {
-  lastMetrics = m;
   history.push({ time: new Date().toISOString(), ...m });
   const cfgText = `${m.config.streams} 路 · 每路聚包 ${m.config.batch} · 共 ${m.summary.frames} 帧${m.config.dscp ? ` · DSCP ${m.config.dscp} EF` : ''}`;
   $('summary').textContent = m.running

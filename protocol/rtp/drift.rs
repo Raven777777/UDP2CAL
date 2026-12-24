@@ -1,6 +1,6 @@
 //! 漂移校正：目标水位定义与抗饱和 PI 反馈，统一以重采样比率输出。
 
-use super::{FRAME_MS, FRAME_SAMPLES, OPUS_SAMPLE_RATE};
+use super::{FRAME_MS, OPUS_SAMPLE_RATE};
 
 // ── 目标水位（规范 7.2）──
 
@@ -69,8 +69,6 @@ pub fn water_target_ms() -> u32 {
 
 /// 重采样比率的微调上限（±0.5%）
 pub const RESAMPLE_MAX_ADJUST: f64 = 0.005;
-/// 比率更新周期：每 10 ms（1 帧）更新一次
-pub const RATIO_UPDATE_SAMPLES: u64 = FRAME_SAMPLES as u64;
 /// 单次比率更新的最大步进。0.0001/10 ms = 1%/s，
 /// 到达 ±0.5% 满幅需要 0.5 s——既是变调不可闻的斜坡，也足够跟上真实漂移。
 pub const RATIO_SLEW_STEP: f64 = 0.0001;
@@ -156,11 +154,6 @@ impl DriftController {
     /// 当前比率微调量（供诊断/日志读取）
     pub fn adjust(&self) -> f64 {
         self.adjust
-    }
-
-    /// 低通后的水位（诊断：与瞬时水位对比可以看出控制器有多"钝"）
-    pub fn water(&self) -> f64 {
-        self.water
     }
 
     /// 积分项（诊断：长期顶满说明比率钳位不够用）

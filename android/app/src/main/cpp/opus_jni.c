@@ -1,6 +1,5 @@
 ﻿#include <jni.h>
 #include <opus.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -16,15 +15,7 @@
 
 typedef struct {
     OpusEncoder* encoder;
-    int sample_rate;
     int frame_size;
-    int bitrate_bps;
-    int complexity;
-    int signal_type;
-    int bandwidth;
-    int fec;
-    int packet_loss;
-    int vbr_constraint;
     int encode_count;
 } EncoderState;
 
@@ -61,15 +52,7 @@ Java_com_udp2cal_app_native_OpusNative_encoderCreate(
     EncoderState* state = (EncoderState*)malloc(sizeof(EncoderState));
     if (state == NULL) { opus_encoder_destroy(enc); return 0; }
     state->encoder     = enc;
-    state->sample_rate = sampleRate;
     state->frame_size  = frame_size;
-    state->bitrate_bps = bitrate * 1000;
-    state->complexity  = complexity;
-    state->signal_type = opusSignal;
-    state->bandwidth   = bandwidth;
-    state->fec         = fec;
-    state->packet_loss = packetLoss;
-    state->vbr_constraint = vbrConstraint;
     state->encode_count = 0;
 
     __android_log_print(ANDROID_LOG_INFO, TAG,
@@ -170,13 +153,6 @@ Java_com_udp2cal_app_native_OpusNative_encoderUpdate(
     // 防御：VBR=0 时 constraint 无意义，强制清零防止意外
     opus_encoder_ctl(state->encoder, OPUS_SET_VBR_CONSTRAINT(vbr ? vbrConstraint : 0));
     opus_encoder_ctl(state->encoder, OPUS_SET_BITRATE(bitrate * 1000));
-    state->complexity  = complexity;
-    state->signal_type = opusSignal;
-    state->bandwidth   = bandwidth;
-    state->bitrate_bps = bitrate * 1000;
-    state->fec         = fec;
-    state->packet_loss = packetLoss;
-    state->vbr_constraint = vbrConstraint;
 
     __android_log_print(ANDROID_LOG_DEBUG, TAG,
         "Update: cplx=%d sig=%d bw=%d dtx=%d vbr=%d br=%dk fec=%d pl=%d vbrc=%d",

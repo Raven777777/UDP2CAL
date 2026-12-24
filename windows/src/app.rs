@@ -101,7 +101,6 @@ pub(crate) fn run() -> Result<(), iced::Error> {
     logger::init();
     // 任何线程 panic 都要落盘：GUI 子系统下 stderr 会被丢弃
     logger::install_panic_hook();
-    i18n::init();
     logf!("[App] 启动 v{}", env!("CARGO_PKG_VERSION"));
     if let Some(p) = logger::path() {
         logf!("[App] 日志文件: {}", p.display());
@@ -506,13 +505,9 @@ impl AppState {
                         // 音频真正流动起来后清掉历史错误与断开标记。
                         // 只清 Info：配置保存失败等 Error 提示必须保留，
                         // 否则用户重启后发现端口/开关静默回退且无线索。
-                        if self.notice_level == NoticeLevel::Info {
-                            self.notice.clear();
-                        }
+                        self.clear_info_notice();
                         self.disconnected = false;
-                    } else if self.is_running {
-                        self.last_bitrate = 0.0;
-                        self.last_level_db = -60.0;
+                    } else {
                         self.disconnected = true;
                     }
                 }
@@ -527,10 +522,8 @@ impl AppState {
             }
             Message::Disconnected => {
                 if self.is_running && self.connected {
-                    self.connected = false;
-                    self.last_bitrate = 0.0;
-                    self.last_level_db = -60.0;
                     // 只更新顶部状态点（● 已断开），底部提示行不再重复同一信息
+                    self.reset_connection_stats();
                     self.disconnected = true;
                 }
                 Task::none()
@@ -627,16 +620,11 @@ impl AppState {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let close_events = iced::event::listen_with(|event, _status, _id| {
-            if let iced::Event::Window(window_event) = event {
-                if matches!(window_event, iced::window::Event::CloseRequested) {
-                    Some(Message::HideWindow)
-                } else {
-                    None
-                }
-            } else {
-                None
+        let close_events = iced::event::listen_with(|event, _status, _id| match event {
+            iced::Event::Window(iced::window::Event::CloseRequested) => {
+                Some(Message::HideWindow)
             }
+            _ => None,
         });
 
         let mut subs = vec![

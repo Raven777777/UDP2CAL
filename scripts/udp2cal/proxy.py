@@ -234,15 +234,14 @@ def jvm_args(proxy: Optional[ProxyInfo]) -> List[str]:
 
 def apply_env(env: dict, proxy: Optional[ProxyInfo]) -> dict:
     """为子进程设置代理环境变量；proxy 为 None 时主动清除，避免继承残留配置。"""
-    keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
     if proxy is None:
-        for key in keys:
+        for key in config.PROXY_ENV_KEYS:
             env.pop(key, None)
         env["NO_PROXY"] = "*"
         env["no_proxy"] = "*"
         return env
 
-    for key in keys:
+    for key in config.PROXY_ENV_KEYS:
         env[key] = proxy.url
     env["NO_PROXY"] = "localhost,127.0.0.1"
     env["no_proxy"] = "localhost,127.0.0.1"

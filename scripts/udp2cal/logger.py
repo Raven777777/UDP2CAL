@@ -67,11 +67,9 @@ class Logger:
         name: str = "udp2cal",
         log_dir: Path | None = None,
         verbose: bool = False,
-        echo: bool = True,
     ) -> None:
         _configure_stdio()
         self.verbose = verbose
-        self.echo = echo
         self._color = _enable_ansi() and self._isatty()
         self._fp = None
         self.path: Path | None = None
@@ -98,14 +96,13 @@ class Logger:
 
     def _emit(self, text: str = "", color: str | None = None, err: bool = False) -> None:
         plain = _strip_ansi(text)
-        if self.echo:
-            stream = sys.stderr if err else sys.stdout
-            shown = text if self._color else plain
-            try:
-                stream.write(self._paint(shown, color) + "\n")
-                stream.flush()
-            except Exception:
-                pass
+        stream = sys.stderr if err else sys.stdout
+        shown = text if self._color else plain
+        try:
+            stream.write(self._paint(shown, color) + "\n")
+            stream.flush()
+        except Exception:
+            pass
         if self._fp:
             self._fp.write(plain + "\n")
             self._fp.flush()
