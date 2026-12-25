@@ -5,6 +5,18 @@
 
 ---
 
+## 未发布 — 2026-12-25 · 移除首次连接确认与配对拒绝
+
+- Windows 端移除 P2P 首次连接确认弹窗、配对持久化（`paired_device` / `paired_device_ip` 读写）与拒绝名单/提示；
+  合法 CONNECT 在 Ready 状态直接绑定并回复 ACK。旧注册表中的 `paired_device` / `paired_device_ip` 值不再读写，也不主动删除。
+- 保留单设备占用模型：占用中异设备 CONNECT 静默忽略；同设备仅接受已绑定源端点，拒绝未认证的端点迁移；
+  4.5 s 无 CONNECT 释放绑定；占用中停止广播与发现应答；CONNECT 载荷/device_id 校验与媒体侧校验不变。
+- 清理三语言配对文案、配对模态 UI 与对应测试；协议/架构/特性文档同步更新安全边界：`device_id` 为明文非凭据，
+  Ready 时任何能发送合法 CONNECT 的局域网主机都可直接建立绑定。
+- 验证：`windows/` `cargo check --all-targets --offline` 无警告；`cargo test --offline` 81 单测（含新增
+  `handle_control` 正常绑定/异设备忽略/同设备端点迁移拒绝回归测试）+ 2 集成通过；
+  `protocol/` `cargo test --offline` 112 通过。
+
 ## 未发布 — 2026-12-08 · 2.4 GHz 实测默认参数调整与探针工具
 
 - 基于 2.4 GHz 链路（vivo V2463A ↔ MediaTek MT7925，每档 4 min，收敛后窗口）实测调整双端默认：

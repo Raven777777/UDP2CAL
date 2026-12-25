@@ -4,7 +4,7 @@ use crate::app::{AppState, Message, NoticeLevel};
 use crate::diag::LATENCY_MS;
 use crate::i18n::{t, tf};
 use iced::widget::{
-    Space, button, column, container, opaque, progress_bar, row, stack, text, text_input,
+    Space, button, column, container, progress_bar, row, text, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Task};
 use std::sync::atomic::Ordering;
@@ -73,7 +73,7 @@ impl AppState {
         };
 
         // P2P 状态: TYPE_CONNECT 独占绑定 / 空闲
-        // 已占用后不再拼接 8 位设备识别码：对用户没有意义，还会把顶部一行挤满。
+        // 已占用后不再拼接设备识别码：对用户没有意义，还会把顶部一行挤满。
         let p2p = self.session.p2p();
         let (p2p_state, p2p_color) = if !self.is_running {
             (String::new(), dim)
@@ -374,48 +374,7 @@ impl AppState {
             ..Default::default()
         });
 
-        let base: Element<'_, Message> = base.into();
-        let Some(req) = self.pending_pair else {
-            return base;
-        };
-        let card = container(
-            column![
-                text(t("pair.title")).size(14).color(Color::WHITE),
-                text(tf("pair.ip", &[("ip", &req.addr.ip())]))
-                    .size(11)
-                    .color(dim),
-                text(tf(
-                    "pair.device_id",
-                    &[("id", &format!("{:016x}", req.device_id))],
-                ))
-                .size(10)
-                .color(grey),
-                text(t("pair.hint")).size(10).color(grey),
-                Space::new().height(2),
-                row![
-                    mk(t("pair.allow"), accent, Message::AllowPairing)
-                        .width(Length::FillPortion(1)),
-                    Space::new().width(8),
-                    mk(t("pair.deny"), red, Message::DenyPairing).width(Length::FillPortion(1)),
-                ],
-            ]
-            .spacing(6),
-        )
-        .padding(14)
-        .width(Length::Fixed(272.0))
-        .style(card_style(card_bg, border_color));
-        let modal = opaque(
-            container(card)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(iced::Background::Color(Color { a: 0.72, ..bg })),
-                    ..Default::default()
-                }),
-        );
-        stack(vec![base, modal]).into()
+        base.into()
     }
 }
 

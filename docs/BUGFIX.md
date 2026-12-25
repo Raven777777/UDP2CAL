@@ -39,7 +39,7 @@
 |---|---|---|---|
 | RTP 抖动缓冲 | 非整帧时间戳重同步后，旧时间线迟到包会再次触发重同步并清空新缓冲 | 相位检查先于 `ext_ts < next_ts` 迟到检查 | 迟到包优先丢弃；新增旧迟到包不改变 epoch/水位的回归测试 |
 | Windows / Android 接收 | 同 SSRC 发送线程重启并回退时间戳后，持续收到包仍永久静音 | 被 jitter 丢弃的包也刷新空闲计时，1 s reset 永不触发 | 仅被接纳的 RTP 包刷新 idle 时间；超时后的首包先 reset 再入队 |
-| Windows 配对 | 已配对设备断开超时后，同 device_id 的另一来源 IP 可自动接管会话并收到回传音频 | 持久配对只存公开 device_id，忙状态重置时源端点也被清空 | 批准时保存来源 IP；同 IP 自动重连，新 IP/旧配置缺 IP 时重新确认 |
+| Windows 配对 | 已配对设备断开超时后，同 device_id 的另一来源 IP 可自动接管会话并收到回传音频 | 持久配对只存公开 device_id，忙状态重置时源端点也被清空 | 批准时保存来源 IP；同 IP 自动重连，新 IP/旧配置缺 IP 时重新确认（**该配对确认与配对持久化机制已于 2026-12-25 移除**；现行仅保留单设备占用模型，见 CHANGELOG.md） |
 | Windows / Android FEC | 尾部洞 hold 期间包刚到时，可能把当前包当作前一帧的 FEC 载体 | PLC 与 `peek_current` 分两次加锁；hold 不推进播放头 | 仅当本次 PLC 在 pull 时已推进播放头才执行 FEC 前瞻；尾部 hold 退回正常 PLC |
 | 构建脚本 | 手工代理认证信息可能写入日志；安装失败可能自动卸载清除设置；doctor 可能使用错误 JDK/SDK | 日志回显原代理参数、失败后无提示卸载、JDK/SDK 选择与 Gradle 实际环境不一致 | 拒绝带凭证 URL、日志脱敏；降级使用保数据安装且不自动卸载；doctor 遵循显式 JDK 与各项目 local.properties |
 | Android 采集生命周期 | 自终止后 Wi-Fi 低延迟锁未释放；正常停止可能显示麦克风读取错误 | 失败清理只释放 WakeLock；取消的阻塞 read 返回负值仍报告硬件故障 | 无待重启链路时释放 Wi-Fi 锁；仅活动协程的负读才上报 stall |
@@ -130,6 +130,8 @@
 | 5 | Android | ACK 新鲜度受系统墙钟跳变影响；换 SSRC 与 ACK 提交有竞态 | `System.currentTimeMillis` + 无会话锁 | 改用 `elapsedRealtime`，ACK 提交与 `regenerateForwardSsrc` 同锁 |
 
 > 已于 v1.5.3 缓解：本机批准时持久保存来源 IP；已配对 ID 只有从同一 IP 到达才自动放行，IP 变化或旧配置缺少来源 IP 时会重新请求本机确认。`device_id` 仍是明文公开标识，且源 IP 可伪造；需抗主动伪造仍须一次性 nonce 或预共享密钥 HMAC。
+>
+> 注（2026-12-25，现行代码）：上述配对确认与来源 IP 持久化已整体移除。现行 Windows 端无本机确认，Ready 时任何能发送合法 CONNECT 的局域网主机均可直接建立绑定；只保留占用期异设备静默忽略、同设备端点迁移拒绝、4.5 s 超时释放等占用模型。`device_id` 仍为明文非凭据，剩余风险见 [PROTOCOL_V3_RTP.md](PROTOCOL_V3_RTP.md) §12 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -172,7 +174,7 @@
 | # | 模块 | 问题 | 根因 | 修复 |
 |---|------|------|------|------|
 | 3 | Windows | 解码线程可能永久停产（静音、无日志） | `Ring::clear()` 由生产者写消费者索引 `tail`，破坏 SPSC 不变量；`len()` 的 head/tail 两次读取之间若插入 flush，相减回绕成 `usize::MAX` → `filled_frames() >= max_depth` 恒真 | 生产者改为投递 `flush_to` 请求、由音频回调落地；`len()` 增加"读 tail→读 head→再读 tail"快照校验 + `saturating_sub` 兜底；新增并发回归测试 |
-| 4 | Windows | 手机换 IP 后反向音频静音 | `reverse_stale` 未纳入源 IP，只有 `DeviceID/SSRC/reverse_port` 变化才重启反向发送器（该实现已被端点钉住校验取代，见 `windows/src/session/mod.rs:94-100`） | 改为校验完整源端点 `is_bound_peer_source()`：已绑定设备换 IP/端口直接拒绝，超时后由新 CONNECT 重建会话 |
+| 4 | Windows | 手机换 IP 后反向音频静音 | `reverse_stale` 未纳入源 IP，只有 `DeviceID/SSRC/reverse_port` 变化才重启反向发送器（该实现已被端点钉住校验取代，见 `windows/src/session/mod.rs` 的 `is_bound_peer_source()`） | 改为校验完整源端点 `is_bound_peer_source()`：已绑定设备换 IP/端口直接拒绝，超时后由新 CONNECT 重建会话 |
 
 ### P2（中等）
 

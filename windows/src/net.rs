@@ -283,7 +283,7 @@ pub(crate) fn udp_receiver_stream(
                     protocol::Datagram::Control(data) => {
                         if let Some((hdr, payload)) = protocol::parse_control(data) {
                             session
-                                .handle_control(&hdr, payload, &src, &socket, &mut output)
+                                .handle_control(&hdr, payload, &src, &socket)
                                 .await;
                         }
                     }

@@ -377,7 +377,7 @@ ACK 负载固定 10 字节：
 
 规则：
 
-- Windows 收到每个合法 CONNECT 后立即回复 ACK（未配对设备的首个 CONNECT 除外，须本机确认后才 ACK，见 §6.4）。
+- Windows 收到每个合法 CONNECT 后立即回复 ACK（见 §6.4）。
 - ACK 必须回显 CONNECT 的 `forward_ssrc`；Android 只接受与当前会话一致的 ACK。
   旧会话/重复 ACK 不得刷新 `lastAckTime`，也不得覆盖 `reverse_ssrc`。
   这是一次不兼容的负载扩展：Android 与 Windows 必须同步升级到本版。
@@ -501,7 +501,7 @@ Android                                   Windows
 | 项目 | 值 |
 |------|----|
 | Android CONNECT 间隔 | 1 s |
-| Windows ACK 延迟 | 立即回复（未配对设备的首个 CONNECT 除外，待本机确认后才 ACK，见本节下述规则） |
+| Windows ACK 延迟 | 立即回复 |
 | Android ACK 超时 | 3 s |
 | Windows CONNECT 超时 | 4.5 s（给 Android 3 s ACK 窗口留一次重传余量） |
 
@@ -510,7 +510,7 @@ Android                                   Windows
 - 保活只看控制面，**不得**用“是否收到 RTP”判断连接存活；DTX 静音期间可能长时间没有 RTP。
 - Android 3 s 未收到新 ACK：标记断连，停止正向 RTP，保留 CONNECT 重试。
 - Windows 4.5 s 未收到绑定设备的 CONNECT：释放绑定，停止反向发送，回到 Ready。
-- Windows 首次收到**未配对**设备的合法 CONNECT 时先请本机用户确认：确认前不回 ACK、不绑定、不启动反向发送；用户拒绝或已有待确认弹窗时静默忽略。
+- Windows 在 Ready 时收到任何合法 CONNECT 即直接建立绑定并回复 ACK，没有本机确认环节；绑定后来源端点固定，同设备从其它端点发来的 CONNECT 被拒绝，异设备 CONNECT 在占用期间被静默忽略。
 - ACK 丢失但 CONNECT 正常时，以最近一次 ACK 时间为准；下一次 CONNECT 会重新触发 ACK。
 - 重连必须使用新 SSRC；旧 SSRC 包丢弃，抖动缓冲清空。
 
@@ -527,14 +527,14 @@ Android                                   Windows
 **Windows 绑定状态**
 
 ```
-Ready ──(合法 CONNECT，未配对需本机确认)──> Busy
+Ready ──(合法 CONNECT)──> Busy
 Busy  ──(4.5s 无 CONNECT)──> Ready
 Busy  ──(异设备 CONNECT)──> Busy（静默忽略，不回 ACK）
 ```
 
 | 状态 | 行为 |
 |------|------|
-| Ready | 每秒广播 DISCOVER_REPLY；接受 CONNECT（未配对设备的 CONNECT 需本机确认后才 ACK）；丢弃所有 RTP |
+| Ready | 每秒广播 DISCOVER_REPLY；接受 CONNECT（合法即绑定并 ACK）；丢弃所有 RTP |
 | Busy | 停止广播；只接受绑定设备的 CONNECT；只接受绑定源地址 + SSRC 的 RTP；异设备 CONNECT 静默丢弃 |
 
 **Android 连接状态**
@@ -1593,6 +1593,8 @@ v3 的安全模型与 v2 相同，仅适用于可信局域网：
 - 控制包和 RTP 均为明文；
 - `device_id` 和 SSRC 不是密码学凭据；
 - 源地址/SSRC 校验只能降低误连和普通串流风险；
+- Windows 端没有本机确认或配对机制：Ready 时任何能发送合法 CONNECT 的局域网主机都可直接建立绑定，成为绑定设备并可收到反向音频；`device_id` 在发现与连接中明文传输，**不是凭据**；
+- 占用期间对异设备 CONNECT 的静默忽略只防抢占现有会话，不验证对方身份；同设备端点迁移校验只比较 `(device_id, 源端点)`，源地址可被伪造；
 - 不防御同网段主动注入、窃听、重放、DoS；
 - 不实现 SRTP、DTLS、认证或密钥交换。
 

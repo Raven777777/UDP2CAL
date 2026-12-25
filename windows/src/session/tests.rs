@@ -118,50 +118,6 @@ fn reverse_restart_is_immediate_when_stale_but_dead_retries_are_limited() {
 }
 
 #[test]
-fn pairing_prompts_only_until_approved_or_denied() {
-    let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
-    let other: std::net::IpAddr = "192.0.2.11".parse().unwrap();
-    assert_eq!(
-        pairing_action(0, None, 0xAA, ip, false, 0, false),
-        PairingAction::Prompt
-    );
-    assert_eq!(
-        pairing_action(0xAA, Some(ip), 0xAA, ip, false, 0, false),
-        PairingAction::Allow
-    );
-    assert_eq!(
-        pairing_action(0xAA, Some(ip), 0xAA, other, false, 0, false),
-        PairingAction::Prompt
-    );
-    assert_eq!(
-        pairing_action(0xAA, None, 0xAA, ip, false, 0, false),
-        PairingAction::Prompt,
-        "旧配置缺少配对 IP 时必须重新确认"
-    );
-    assert_eq!(
-        pairing_action(0xAA, Some(ip), 0xBB, ip, false, 0, false),
-        PairingAction::Prompt
-    );
-    assert_eq!(
-        pairing_action(0, None, 0xAA, ip, true, 0, false),
-        PairingAction::Ignore
-    );
-    assert_eq!(
-        pairing_action(0, None, 0xAA, ip, false, 0xAA, false),
-        PairingAction::Ignore
-    );
-    assert_eq!(
-        pairing_action(0, None, 0xAA, ip, false, 0xBB, false),
-        PairingAction::Ignore
-    );
-    // 已绑定的设备已由精确 endpoint 校验，拒绝表/旧弹窗不能将其踢回 Prompt。
-    assert_eq!(
-        pairing_action(0xAA, Some(ip), 0xBB, other, true, 0xCC, true),
-        PairingAction::Allow
-    );
-}
-
-#[test]
 fn ui_stop_does_not_wait_for_the_restart_lock() {
     // 回归：restart 持锁同步 join 旧线程时（驱动挂起可达数秒），UI 停止
     // 若阻塞等锁会整窗冻结。它必须置停止请求后立即返回。
@@ -213,70 +169,6 @@ fn session_reset_clears_binding_and_bumps_jitter_epoch() {
         session.jitter().epoch,
         epoch + 1,
         "复位必须让解码线程重建状态"
-    );
-}
-
-#[test]
-fn session_pairing_state_is_instance_scoped_and_bounded() {
-    let a = Session::for_test();
-    let b = Session::for_test();
-    let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
-    let other: std::net::IpAddr = "192.0.2.11".parse().unwrap();
-    assert_eq!(a.paired_device(), 0);
-
-    a.set_paired_device(0xAA, ip);
-    assert_eq!(a.paired_device(), 0xAA);
-    assert_eq!(a.pairing_action_for(0xAA, ip, false), PairingAction::Allow);
-    assert_eq!(
-        a.pairing_action_for(0xAA, other, false),
-        PairingAction::Prompt,
-        "已配对 ID 从新 IP 来时必须重新确认"
-    );
-    a.set_paired_device(0xAA, other);
-    assert_eq!(a.pairing_action_for(0xAA, other, false), PairingAction::Allow);
-    assert_eq!(a.pairing_action_for(0xAA, ip, false), PairingAction::Prompt);
-
-    // 同一 ID 在另一个会话里仍是未配对状态：不再有进程级串扰。
-    assert_eq!(b.pairing_action_for(0xAA, ip, false), PairingAction::Prompt);
-
-    assert!(a.claim_pairing_prompt(0xBB));
-    assert!(!a.claim_pairing_prompt(0xCC), "单槽只允许一个待确认设备");
-    assert_eq!(
-        a.pairing_action_for(0xCC, ip, false),
-        PairingAction::Ignore
-    );
-    a.clear_pairing_prompt();
-    assert_eq!(
-        a.pairing_action_for(0xCC, ip, false),
-        PairingAction::Prompt
-    );
-
-    // 拒绝表有上限，避免故障设备反复重连把内存撑大；满时淘汰最早一条，
-    // 否则 UI 已提示“已拒绝”的第 17 个设备下次 CONNECT 会再次弹窗。
-    for id in 0..20u64 {
-        a.deny_pairing(id);
-    }
-    let denied_len = a
-        .pairing_denied
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len();
-    assert_eq!(denied_len, 16);
-    assert!(!a.is_denied(0), "最早的拒绝记录必须被淘汰");
-    assert!(a.is_denied(19), "最新的拒绝记录必须保留");
-    assert_eq!(
-        a.pairing_action_for(3, ip, false),
-        PairingAction::Prompt,
-        "已被淘汰的 ID 应重新允许弹窗"
-    );
-    assert_eq!(
-        a.pairing_action_for(19, ip, false),
-        PairingAction::Ignore,
-        "仍在拒绝表中的 ID 必须被忽略"
-    );
-    assert_eq!(
-        b.pairing_action_for(3, ip, false),
-        PairingAction::Prompt
     );
 }
 
@@ -369,4 +261,152 @@ fn reverse_target_preserves_ipv6_scope_id() {
         reverse_target(&v4, 50001),
         "192.0.2.10:50001".parse().unwrap()
     );
+}
+
+/// 构造一条 CONNECT 数据报并返回解析后的头与负载，供 `handle_control` 直接调用。
+fn connect_parts(
+    device_id: [u8; protocol::DEVICE_ID_SIZE],
+    cfg: &protocol::ConnectPayload,
+) -> (protocol::ControlHeader, Vec<u8>) {
+    assert!(cfg.validate().is_ok(), "测试 CONNECT 负载必须合法");
+    let packet = protocol::build_control(protocol::TYPE_CONNECT, &device_id, &cfg.encode());
+    let (hdr, payload) = protocol::parse_control(&packet).expect("合法 CONNECT 数据报");
+    (hdr, payload.to_vec())
+}
+
+fn busy_with(id: [u8; protocol::DEVICE_ID_SIZE], addr: SocketAddr) -> Arc<Session> {
+    let session = Session::for_test();
+    session.set_running(true);
+    session.with_p2p(|st| {
+        st.state = DEVICE_BUSY;
+        st.device_id = id;
+        st.addr = Some(addr);
+        st.forward_ssrc = 0xAAAA_AAAA;
+        st.reverse_ssrc = 0;
+        st.reverse_port = 0;
+        st.last_connect = Some(Instant::now());
+    });
+    session
+}
+
+async fn assert_no_ack(client: &tokio::net::UdpSocket, ctx: &str) {
+    let mut buf = [0u8; 256];
+    if let Ok(got) =
+        tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut buf)).await
+    {
+        panic!("{ctx}: 不应收到任何应答，实际 {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn handle_control_ready_binds_valid_connect_and_acks() {
+    let session = Session::for_test();
+    session.set_running(true);
+    let server = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let client = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let src = client.local_addr().unwrap();
+    let peer_id = [7u8; protocol::DEVICE_ID_SIZE];
+    let cfg = protocol::ConnectPayload {
+        // 关闭反向，避免触发真实音频设备初始化
+        reverse_port: 0,
+        forward_ssrc: 0x1122_3344,
+        ..Default::default()
+    };
+    let (hdr, payload) = connect_parts(peer_id, &cfg);
+    session.handle_control(&hdr, &payload, &src, &server).await;
+
+    let mut buf = [0u8; 256];
+    let (len, _) = tokio::time::timeout(Duration::from_millis(500), client.recv_from(&mut buf))
+        .await
+        .expect("Ready 下的合法 CONNECT 必须立即 ACK")
+        .unwrap();
+    let (ack_hdr, ack_payload) = protocol::parse_control(&buf[..len]).unwrap();
+    assert_eq!(ack_hdr.msg_type, protocol::TYPE_CONNECT_ACK);
+    assert_eq!(ack_hdr.device_id, session.device_id());
+    let ack = protocol::ConnectAckPayload::decode(ack_payload).unwrap();
+    assert_eq!(ack.forward_ssrc, cfg.forward_ssrc);
+    assert_eq!(ack.reverse_ssrc, 0);
+    assert_eq!(ack.payload_type, protocol::OPUS_PAYLOAD_TYPE);
+    assert_eq!(ack.frame_ms, protocol::OPUS_FRAME_MS);
+
+    let peer = session.p2p();
+    assert!(peer.is_busy());
+    assert_eq!(peer.device_id, peer_id);
+    assert_eq!(peer.addr, Some(src));
+    assert_eq!(peer.forward_ssrc, cfg.forward_ssrc);
+    assert_eq!(peer.reverse_port, 0);
+}
+
+#[tokio::test]
+async fn handle_control_busy_ignores_other_device_without_touching_state() {
+    let peer_id = [7u8; protocol::DEVICE_ID_SIZE];
+    let other_id = [8u8; protocol::DEVICE_ID_SIZE];
+    let original_addr: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    let session = busy_with(peer_id, original_addr);
+    let before_peer = session.p2p();
+    let before_cfg = session.reverse_shared.config_for_test();
+    let server = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let client = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let src = client.local_addr().unwrap();
+    // 参数与当前配置明显不同：若未被占用门禁拦截，会改写 reverse_shared
+    let cfg = protocol::ConnectPayload {
+        reverse_port: 0,
+        forward_ssrc: 0x5566_7788,
+        complexity: 3,
+        signal: 2,
+        bitrate_kbps: 128,
+        opus_flags: protocol::OPUS_FLAG_VBR | protocol::OPUS_FLAG_DTX,
+        ..Default::default()
+    };
+    let (hdr, payload) = connect_parts(other_id, &cfg);
+    session.handle_control(&hdr, &payload, &src, &server).await;
+
+    assert_no_ack(&client, "Busy 异设备 CONNECT").await;
+    let after_peer = session.p2p();
+    assert!(after_peer.is_busy());
+    assert_eq!(after_peer.device_id, before_peer.device_id);
+    assert_eq!(after_peer.addr, before_peer.addr);
+    assert_eq!(after_peer.forward_ssrc, before_peer.forward_ssrc);
+    assert_eq!(after_peer.reverse_ssrc, before_peer.reverse_ssrc);
+    assert_eq!(after_peer.reverse_port, before_peer.reverse_port);
+    assert_eq!(after_peer.last_connect, before_peer.last_connect);
+    assert_eq!(session.reverse_shared.config_for_test(), before_cfg);
+}
+
+#[tokio::test]
+async fn handle_control_busy_rejects_same_device_from_new_endpoint() {
+    let peer_id = [7u8; protocol::DEVICE_ID_SIZE];
+    let original = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_addr = original.local_addr().unwrap();
+    let session = busy_with(peer_id, original_addr);
+    let before_peer = session.p2p();
+    let before_cfg = session.reverse_shared.config_for_test();
+    let server = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    // 同 device_id，但源端口不同（未认证的端点迁移）
+    let migrated = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let src = migrated.local_addr().unwrap();
+    assert_ne!(src, original_addr);
+    let cfg = protocol::ConnectPayload {
+        reverse_port: 0,
+        forward_ssrc: 0x5566_7788,
+        complexity: 3,
+        signal: 2,
+        bitrate_kbps: 128,
+        opus_flags: protocol::OPUS_FLAG_VBR | protocol::OPUS_FLAG_DTX,
+        ..Default::default()
+    };
+    let (hdr, payload) = connect_parts(peer_id, &cfg);
+    session.handle_control(&hdr, &payload, &src, &server).await;
+
+    assert_no_ack(&migrated, "Busy 同设备新端点 CONNECT").await;
+    assert_no_ack(&original, "原端点不应收到 ACK").await;
+    let after_peer = session.p2p();
+    assert!(after_peer.is_busy());
+    assert_eq!(after_peer.device_id, before_peer.device_id);
+    assert_eq!(after_peer.addr, before_peer.addr);
+    assert_eq!(after_peer.forward_ssrc, before_peer.forward_ssrc);
+    assert_eq!(after_peer.reverse_ssrc, before_peer.reverse_ssrc);
+    assert_eq!(after_peer.reverse_port, before_peer.reverse_port);
+    assert_eq!(after_peer.last_connect, before_peer.last_connect);
+    assert_eq!(session.reverse_shared.config_for_test(), before_cfg);
 }

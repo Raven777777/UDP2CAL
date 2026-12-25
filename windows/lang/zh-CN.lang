@@ -33,13 +33,6 @@ ui.auto_start = 开机自启
 ui.reverse_stream = 反向串流
 ui.not_enabled = 未启用
 
-pair.title = 新设备请求连接
-pair.ip = IP  {ip}
-pair.device_id = 标识  {id}
-pair.hint = 只在确认这是你的手机时允许
-pair.allow = 允许
-pair.deny = 拒绝
-
 unit.kbps = kbps
 unit.db = dB
 unit.ms = ms
@@ -55,8 +48,6 @@ notice.ip_empty = 监听地址不能为空
 notice.ip_invalid = 监听地址「{ip}」不是合法的 IP
 notice.firewall_restore_failed = 无法为端口 {port} 添加防火墙规则，仍使用原端口 {old_port}；原端口规则恢复也失败（{re}）。请以管理员身份运行后重试
 notice.firewall_failed = 无法为端口 {port} 添加防火墙规则，仍使用原端口 {old_port}：{err}。请以管理员身份运行后重试
-notice.pair_allowed = 已允许 {ip}（{id}）连接，等待手机重连
-notice.pair_denied = 已拒绝 {ip}（{id}）的连接请求
 
 engine.audio_stream_failed = 音频输出流失效，重建失败：请检查 VB-Cable/音频服务后重新开始
 engine.listen_failed = 监听 {addr} 失败：{kind}（端口被占用或地址不可用）
