@@ -287,18 +287,14 @@ impl AppState {
         let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
 
         // 提示浮层：不占基础布局，有提示时盖在统计卡区域（见下方 stack）。
-        // 文案在渲染时按当前语言取词。pending 的应用状态从 `pending_start`
-        // 派生，不占通用 notice 槽；若 pending 期间出现局部 Error（如自启保存失败），
-        // 优先显示该错误，但 Start 按钮仍按 pending 禁用。
+        // 文案在渲染时按当前语言取词。后台应用防火墙规则期间保持静默：成功不弹浮层，
+        // 失败后由结果处理写入 Error 再显示；仅当 pending 期间已有局部 Error（如自启
+        // 保存失败）才显示该错误，Start 按钮仍按 pending 禁用。
         let notice_view: Option<(String, NoticeLevel)> = if pending {
-            match self
-                .notice
+            self.notice
                 .as_ref()
                 .filter(|notice| notice.level() == NoticeLevel::Error)
-            {
-                Some(notice) => Some((notice.render(), notice.level())),
-                None => Some((t("notice.applying_firewall"), NoticeLevel::Info)),
-            }
+                .map(|notice| (notice.render(), notice.level()))
         } else {
             self.active_notice()
                 .map(|notice| (notice.render(), notice.level()))
