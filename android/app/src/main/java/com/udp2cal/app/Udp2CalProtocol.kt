@@ -2,6 +2,7 @@ package com.udp2cal.app
 
 import com.udp2cal.app.native.ProtocolNative
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * UDP2CAL 协议 v3 的 Kotlin 门面。
@@ -159,8 +160,13 @@ object Udp2CalProtocol {
         val bitrateKbps: Int = 0,
         val packetLoss: Int = 0,
     ) {
-        fun encode(): ByteArray =
-            ProtocolNative.connectEncode(
+        /**
+         * 编码为 15 字节 CONNECT 负载；参数非法（`!isValid()`）或 native 拒绝时
+         * 返回 `null`（不再伪造全零数组——那会被对端按非法参数丢弃）。
+         */
+        fun encode(): ByteArray? {
+            if (!isValid()) return null
+            return ProtocolNative.connectEncode(
                 reversePort,
                 forwardSsrc,
                 payloadType,
@@ -171,7 +177,8 @@ object Udp2CalProtocol {
                 opusFlags,
                 bitrateKbps,
                 packetLoss,
-            ) ?: ByteArray(CONNECT_PAYLOAD_SIZE)
+            )
+        }
 
         fun isValid(): Boolean =
             payloadType == OPUS_PAYLOAD_TYPE &&
@@ -212,9 +219,11 @@ object Udp2CalProtocol {
     ) {
         fun isValid(): Boolean = payloadType == OPUS_PAYLOAD_TYPE && frameMs == OPUS_FRAME_MS
 
-        fun encode(): ByteArray =
-            ProtocolNative.ackEncode(reverseSsrc, payloadType, frameMs, forwardSsrc)
-                ?: ByteArray(CONNECT_ACK_PAYLOAD_SIZE)
+        /** 编码为 10 字节 ACK 负载；参数非法（`!isValid()`）或 native 拒绝时返回 `null`。 */
+        fun encode(): ByteArray? {
+            if (!isValid()) return null
+            return ProtocolNative.ackEncode(reverseSsrc, payloadType, frameMs, forwardSsrc)
+        }
 
         companion object {
             fun decode(buf: ByteArray, offset: Int, len: Int): ConnectAckPayload? {
@@ -331,76 +340,84 @@ object Udp2CalProtocol {
      * 串行化（纯 Kotlin 版本是数据竞争，锁上之后语义更严格）。
      */
     class JitterBuffer : AutoCloseable {
-        private var handle: Long = ProtocolNative.jbCreate()
+        private val handle = AtomicLong(ProtocolNative.jbCreate())
+        private val h: Long get() = handle.get()
 
-        val nextSeq: Long get() = ProtocolNative.jbNextSeq(handle)
-        val nextTs: Long get() = ProtocolNative.jbNextTs(handle)
-        fun highestTsValue(): Long = ProtocolNative.jbHighestTs(handle)
-        val playing: Boolean get() = ProtocolNative.jbPlaying(handle)
-        val epoch: Long get() = ProtocolNative.jbEpoch(handle)
-        val lastRebaseReason: String get() = ProtocolNative.jbLastRebaseReason(handle) ?: ""
-        val pulledLength: Int get() = ProtocolNative.jbPulledLength(handle)
-        val late: Long get() = ProtocolNative.jbLate(handle)
-        val resyncs: Long get() = ProtocolNative.jbResyncs(handle)
-        val seqRealign: Long get() = ProtocolNative.jbSeqRealign(handle)
-        val overflow: Long get() = ProtocolNative.jbOverflow(handle)
-        val plcFrames: Long get() = ProtocolNative.jbPlcFrames(handle)
+        val nextSeq: Long get() = ProtocolNative.jbNextSeq(h)
+        val nextTs: Long get() = ProtocolNative.jbNextTs(h)
+        fun highestTsValue(): Long = ProtocolNative.jbHighestTs(h)
+        val playing: Boolean get() = ProtocolNative.jbPlaying(h)
+        val epoch: Long get() = ProtocolNative.jbEpoch(h)
+        val lastRebaseReason: String get() = ProtocolNative.jbLastRebaseReason(h) ?: ""
+        val pulledLength: Int get() = ProtocolNative.jbPulledLength(h)
+        val late: Long get() = ProtocolNative.jbLate(h)
+        val resyncs: Long get() = ProtocolNative.jbResyncs(h)
+        val seqRealign: Long get() = ProtocolNative.jbSeqRealign(h)
+        val overflow: Long get() = ProtocolNative.jbOverflow(h)
+        val plcFrames: Long get() = ProtocolNative.jbPlcFrames(h)
         /** 中段洞连续 PLC 帧数（尾部洞 hold 不计入）。 */
-        val plcRun: Int get() = ProtocolNative.jbPlcRun(handle)
-        val maxPlcRun: Int get() = ProtocolNative.jbMaxPlcRun(handle)
+        val plcRun: Int get() = ProtocolNative.jbPlcRun(h)
+        val maxPlcRun: Int get() = ProtocolNative.jbMaxPlcRun(h)
         /** PLC 总数中尾部洞 hold 的部分（不推进播放头）。 */
-        val holdFrames: Long get() = ProtocolNative.jbHoldFrames(handle)
-        val stepTrims: Long get() = ProtocolNative.jbStepTrims(handle)
+        val holdFrames: Long get() = ProtocolNative.jbHoldFrames(h)
+        val stepTrims: Long get() = ProtocolNative.jbStepTrims(h)
 
         fun reset() {
-            ProtocolNative.jbReset(handle)
+            ProtocolNative.jbReset(h)
         }
 
         /** 空闲恢复：仅当该时间戳落后于播放头时重置，避免 DTX 恢复误清时间线。 */
-        fun resetIfBehind(ts: Long): Boolean = ProtocolNative.jbResetIfBehind(handle, ts)
+        fun resetIfBehind(ts: Long): Boolean = ProtocolNative.jbResetIfBehind(h, ts)
 
         /** 起播所需的连续媒体水位；默认 30 ms，可提到目标水位避免起播后追。 */
         fun setStartPrebufferMs(ms: Int) {
-            ProtocolNative.jbSetStartPrebufferMs(handle, ms)
+            ProtocolNative.jbSetStartPrebufferMs(h, ms)
         }
 
         /** 该时间戳样本的到达时刻（`System.nanoTime()` 口径）；查不到返回 -1。 */
-        fun arrivalNanosAt(ts: Long): Long = ProtocolNative.jbArrivalNanosAt(handle, ts)
+        fun arrivalNanosAt(ts: Long): Long = ProtocolNative.jbArrivalNanosAt(h, ts)
 
         /** 抖动缓冲里还有多少毫秒可播。 */
-        fun waterMs(): Int = ProtocolNative.jbWaterMs(handle)
+        fun waterMs(): Int = ProtocolNative.jbWaterMs(h)
 
         /** 实际占用的毫秒数（不含空洞）——比 waterMs 更接近“能播多久”。 */
-        fun occupancyMs(): Int = ProtocolNative.jbOccupancyMs(handle)
+        fun occupancyMs(): Int = ProtocolNative.jbOccupancyMs(h)
 
+        /** 插入一包（负载长度须在 1..=OPUS_MAX_PAYLOAD）。 */
         fun insert(seq: Int, ts: Long, marker: Boolean, buf: ByteArray, offset: Int, length: Int): Boolean =
-            ProtocolNative.jbInsert(handle, seq, ts, marker, buf, offset, length)
+            ProtocolNative.jbInsert(h, seq, ts, marker, buf, offset, length)
 
         /**
          * 取一帧到 [out]（返回 [Pull.PACKET] 时有效），或给出 PLC/静音/等待。
          * [ringMs] 是 PCM 环占用、[pipeMs] 是"环 + 声卡"的播放管线延迟。
+         *
+         * [out] 必须至少 [OPUS_MAX_PAYLOAD] 字节；容量不足时返回 [Pull.WAIT]
+         * 且**不消费任何帧**（播放头、`pulledLength` 都不变，换足够大的缓冲后
+         * 仍能取到同一帧）。[out] 为 null 同样按容量不足处理。
          */
         fun pull(ringMs: Int, pipeMs: Int, out: ByteArray): Int =
-            ProtocolNative.jbPull(handle, ringMs, pipeMs, out)
+            ProtocolNative.jbPull(h, ringMs, pipeMs, out)
 
         /**
          * 阶跃裁剪：按播放顺序取一帧。调用方必须把它交给解码器并丢弃 PCM，
          * 以保持有状态 Opus 解码器与发送端同步（不能只推进缓冲游标）。
+         *
+         * [out] 至少 [OPUS_MAX_PAYLOAD] 字节；容量不足返回 [Pull.WAIT] 且不消费。
          */
-        fun pullTrim(out: ByteArray): Int = ProtocolNative.jbPullTrim(handle, out)
+        fun pullTrim(out: ByteArray): Int = ProtocolNative.jbPullTrim(h, out)
 
         /**
          * 前瞻播放位上的包而**不消费**它：Opus 的带内 FEC（LBRR）把丢帧的冗余
          * 放在下一个包里，所以补洞前必须先看到下一个包。返回负载长度，
          * 0 表示播放位的包还没到。之后 [pull] 仍会正常取出同一个包。
+         *
+         * [out] 至少 [OPUS_MAX_PAYLOAD] 字节；容量不足返回 0（不消费）。
          */
-        fun peek(out: ByteArray): Int = ProtocolNative.jbPeek(handle, out)
+        fun peek(out: ByteArray): Int = ProtocolNative.jbPeek(h, out)
 
         override fun close() {
-            if (handle != 0L) {
-                ProtocolNative.jbDestroy(handle)
-                handle = 0L
-            }
+            val old = handle.getAndSet(0L)
+            if (old != 0L) ProtocolNative.jbDestroy(old)
         }
 
         @Suppress("deprecation")
@@ -424,22 +441,23 @@ object Udp2CalProtocol {
      * 单次涨幅 [STEP_TRIM_GROWTH_MS] 只做诊断；每分钟最多 [STEP_TRIM_MAX_PER_MIN] 次。
      */
     class StepAbsorber : AutoCloseable {
-        private var handle: Long = ProtocolNative.saCreate()
+        private val handle = AtomicLong(ProtocolNative.saCreate())
+        private val h: Long get() = handle.get()
 
-        val hits: Long get() = ProtocolNative.saHits(handle)
+        val hits: Long get() = ProtocolNative.saHits(h)
 
         fun reset() {
-            ProtocolNative.saReset(handle)
+            ProtocolNative.saReset(h)
         }
 
         /** 当前 60 s 窗口内已执行的裁剪次数。 */
-        fun trimsInWindow(): Int = ProtocolNative.saTrimsInWindow(handle)
+        fun trimsInWindow(): Int = ProtocolNative.saTrimsInWindow(h)
 
         /** 限额日志节流：每个 60 s 窗口只放行一次。 */
-        fun takeLimitedLog(): Boolean = ProtocolNative.saTakeLimitedLog(handle)
+        fun takeLimitedLog(): Boolean = ProtocolNative.saTakeLimitedLog(h)
 
         fun decide(jbWaterMs: Int, pipeMs: Int, canTrim: Boolean, targetMs: Int): StepDecision {
-            val packed = ProtocolNative.saDecide(handle, jbWaterMs, pipeMs, canTrim, targetMs)
+            val packed = ProtocolNative.saDecide(h, jbWaterMs, pipeMs, canTrim, targetMs)
             val frames = (packed ushr 32).toInt()
             val limited = (packed and 1L) != 0L
             return if (frames == 0 && !limited) StepDecision.NONE else StepDecision(frames, limited)
@@ -454,7 +472,7 @@ object Udp2CalProtocol {
             nowNanos: Long,
         ): StepDecision {
             val packed = ProtocolNative.saDecideAt(
-                handle, jbWaterMs, pipeMs, canTrim, targetMs, nowNanos
+                h, jbWaterMs, pipeMs, canTrim, targetMs, nowNanos
             )
             val frames = (packed ushr 32).toInt()
             val limited = (packed and 1L) != 0L
@@ -462,10 +480,8 @@ object Udp2CalProtocol {
         }
 
         override fun close() {
-            if (handle != 0L) {
-                ProtocolNative.saDestroy(handle)
-                handle = 0L
-            }
+            val old = handle.getAndSet(0L)
+            if (old != 0L) ProtocolNative.saDestroy(old)
         }
 
         @Suppress("deprecation")
@@ -481,28 +497,27 @@ object Udp2CalProtocol {
      * 这是唯一允许进入重采样比率的前馈：网络到达抖动不参与。
      */
     class DeviceRateEstimator : AutoCloseable {
-        private var handle: Long = ProtocolNative.deCreate()
+        private val handle = AtomicLong(ProtocolNative.deCreate())
+        private val h: Long get() = handle.get()
 
         fun reset() {
-            ProtocolNative.deReset(handle)
+            ProtocolNative.deReset(h)
         }
 
         fun observe(deviceFrames: Long, playedNanos: Long) {
-            ProtocolNative.deObserve(handle, deviceFrames, playedNanos)
+            ProtocolNative.deObserve(h, deviceFrames, playedNanos)
         }
 
         fun feedforward(): Double? =
-            ProtocolNative.deFeedforward(handle).let { if (it.isNaN()) null else it }
+            ProtocolNative.deFeedforward(h).let { if (it.isNaN()) null else it }
 
-        fun sigmaPpm(): Double = ProtocolNative.deSigmaPpm(handle)
+        fun sigmaPpm(): Double = ProtocolNative.deSigmaPpm(h)
 
-        fun buckets(): Int = ProtocolNative.deBuckets(handle)
+        fun buckets(): Int = ProtocolNative.deBuckets(h)
 
         override fun close() {
-            if (handle != 0L) {
-                ProtocolNative.deDestroy(handle)
-                handle = 0L
-            }
+            val old = handle.getAndSet(0L)
+            if (old != 0L) ProtocolNative.deDestroy(old)
         }
 
         @Suppress("deprecation")
@@ -523,33 +538,32 @@ object Udp2CalProtocol {
         private val deviceRate: Int = OPUS_SAMPLE_RATE,
         targetMs: Int = WATER_TARGET_MS,
     ) : AutoCloseable {
-        private var handle: Long = ProtocolNative.dcCreate(deviceRate, targetMs)
+        private val handle = AtomicLong(ProtocolNative.dcCreate(deviceRate, targetMs))
+        private val h: Long get() = handle.get()
 
-        val ratioUpdates: Long get() = ProtocolNative.dcRatioUpdates(handle)
+        val ratioUpdates: Long get() = ProtocolNative.dcRatioUpdates(h)
 
         fun reset() {
-            ProtocolNative.dcReset(handle)
+            ProtocolNative.dcReset(h)
         }
 
-        fun adjust(): Double = ProtocolNative.dcAdjust(handle)
+        fun adjust(): Double = ProtocolNative.dcAdjust(h)
 
-        fun targetMs(): Int = ProtocolNative.dcTargetMs(handle)
+        fun targetMs(): Int = ProtocolNative.dcTargetMs(h)
 
-        /** 运行时重定目标（高级设置滑块），不影响已积累的积分/水位。 */
+        /** 运行时重定目标（首页 → 采集设置滑块），不影响已积累的积分/水位。 */
         fun setTargetMs(ms: Int) {
-            ProtocolNative.dcSetTargetMs(handle, ms)
+            ProtocolNative.dcSetTargetMs(h, ms)
         }
 
-        fun integral(): Double = ProtocolNative.dcIntegral(handle)
+        fun integral(): Double = ProtocolNative.dcIntegral(h)
 
         fun update(waterMs: Int, deviceFrames: Long): Double =
-            ProtocolNative.dcUpdate(handle, waterMs, deviceFrames)
+            ProtocolNative.dcUpdate(h, waterMs, deviceFrames)
 
         override fun close() {
-            if (handle != 0L) {
-                ProtocolNative.dcDestroy(handle)
-                handle = 0L
-            }
+            val old = handle.getAndSet(0L)
+            if (old != 0L) ProtocolNative.dcDestroy(old)
         }
 
         @Suppress("deprecation")

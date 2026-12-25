@@ -26,41 +26,71 @@ def _placeholders(text: str):
 
 class AndroidLocaleTest(unittest.TestCase):
     def setUp(self):
-        self.en_strings, self.en_plurals = _read(RES / "values" / "strings.xml")
-        self.zh_strings, self.zh_plurals = _read(RES / "values-zh" / "strings.xml")
+        root = ET.parse(RES / "values" / "arrays.xml").getroot()
+        self.tags = [
+            item.text.strip()
+            for item in root.find("string-array").findall("item")
+            if item.text and item.text.strip()
+        ]
+        self.locales = {}
+        for tag in self.tags:
+            folder = RES / "values" if tag == "en" else RES / "values-{}".format(tag)
+            self.locales[tag] = _read(folder / "strings.xml")
+        self.en_strings, self.en_plurals = self.locales["en"]
 
     def test_locales_have_same_keys(self):
-        self.assertEqual(set(self.en_strings), set(self.zh_strings))
-        self.assertEqual(set(self.en_plurals), set(self.zh_plurals))
+        for tag in self.tags:
+            strings, plurals = self.locales[tag]
+            self.assertEqual(set(self.en_strings), set(strings), "{} strings key 不一致".format(tag))
+            self.assertEqual(set(self.en_plurals), set(plurals), "{} plurals key 不一致".format(tag))
 
     def test_placeholders_match(self):
-        for name in self.en_strings:
-            self.assertEqual(
-                _placeholders(self.en_strings[name]),
-                _placeholders(self.zh_strings[name]),
-                "占位符不一致: {}".format(name),
-            )
-        for name in self.en_plurals:
-            self.assertEqual(
-                {p for text in self.en_plurals[name] for p in _placeholders(text)},
-                {p for text in self.zh_plurals[name] for p in _placeholders(text)},
-                "复数占位符不一致: {}".format(name),
-            )
+        for tag in self.tags:
+            strings, plurals = self.locales[tag]
+            for name in self.en_strings:
+                self.assertEqual(
+                    _placeholders(self.en_strings[name]),
+                    _placeholders(strings[name]),
+                    "{} 占位符不一致: {}".format(tag, name),
+                )
+            for name in self.en_plurals:
+                expected = {p for text in self.en_plurals[name] for p in _placeholders(text)}
+                actual = {p for text in plurals[name] for p in _placeholders(text)}
+                self.assertEqual(
+                    expected,
+                    actual,
+                    "{} 复数占位符不一致: {}".format(tag, name),
+                )
+                for item_text in plurals[name]:
+                    self.assertLessEqual(
+                        set(_placeholders(item_text)),
+                        expected,
+                        "{} 复数条目占位符超出默认语言: {}".format(tag, name),
+                    )
 
     def test_language_tags_have_resources(self):
-        root = ET.parse(RES / "values" / "arrays.xml").getroot()
-        tags = [item.text for item in root.find("string-array").findall("item")]
-        self.assertIn("en", tags)
-        self.assertIn("zh", tags)
-        for tag in tags:
+        self.assertIn("en", self.tags)
+        self.assertIn("zh", self.tags)
+        for tag in self.tags:
             folder = RES / "values" if tag == "en" else RES / "values-{}".format(tag)
             self.assertTrue(folder.is_dir(), "缺少资源目录: {}".format(folder))
             strings, _ = _read(folder / "strings.xml")
             self.assertIn("language_name", strings, "{} 缺少 language_name".format(tag))
 
+    def test_no_undeclared_language_resource_directories(self):
+        declared = {"values" if tag == "en" else "values-{}".format(tag) for tag in self.tags}
+        language_dir = re.compile(r"^values-[a-z]{2}(?:-r[A-Z]{2})?$")
+        for folder in RES.iterdir():
+            if not folder.is_dir() or not (folder / "strings.xml").is_file():
+                continue
+            # 只检查语言目录（排除 values-night 等非语言配置目录）
+            if language_dir.match(folder.name):
+                self.assertIn(folder.name, declared, "未在 language_tags 声明的翻译目录: {}".format(folder.name))
+
     def test_language_name_is_native(self):
         self.assertEqual(self.en_strings["language_name"], "English")
-        self.assertEqual(self.zh_strings["language_name"], "简体中文")
+        self.assertEqual(self.locales["zh"][0]["language_name"], "简体中文")
+        self.assertEqual(self.locales["ja"][0]["language_name"], "日本語")
 
 
 if __name__ == "__main__":

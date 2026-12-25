@@ -29,20 +29,24 @@ use crate::rtp::RESAMPLE_MAX_ADJUST;
 
 /// 相位分辨率
 pub const RESAMPLE_PHASES: usize = 32;
-/// 每相抽头数（偶数，对称）
+/// 基准抽头数（上采样与 1:1）。降采样时按 `max(1, 最坏比率)` 成比例扩抽头，
+/// 使绝对过渡带宽度基本恒定（见 [`table_spec`]）。
 pub const RESAMPLE_TAPS: usize = 48;
-/// 半窗长
+/// 基准半窗长（上采样与 1:1）；粗降采样时每张表有自己的 `half`。
 pub const RESAMPLE_HALF: usize = RESAMPLE_TAPS / 2;
-/// 归一化截止频率上限（cycles/sample，以输入样本计）：0.42 × 48 kHz =
-/// 20.2 kHz，加上过渡带后阻带起点约 0.49，折返分量落在带外。
+/// 基准归一化截止频率（cycles/input-sample）：理想重建/抽取截止为 0.5（输出/输入
+/// Nyquist 的较小者）；降采样时按最坏比率收紧到 `0.5 / max(1, worst_ratio)`，
+/// 并同步扩大抽头数保持绝对过渡带宽度。
 ///
-/// 上采样与 1:1 用该值；降采样时输出 Nyquist 换算回输入样本是 `0.5/ratio`，
-/// 截止必须收紧到 `min(0.42, 0.5/ratio)`，否则高于新 Nyquist 的输入会原样
-/// 折返（96k→48k 时 26 kHz 以上曾 0 dB 混叠）。
-pub const RESAMPLE_CUTOFF: f64 = 0.42;
-/// Kaiser 窗 β（≈100 dB 阻带）
-pub const RESAMPLE_BETA: f64 = 10.0;
-/// 历史样本数（每声道）：≥ HALF+1，保证相位滑到 −(HALF+1) 时仍有数据
+/// 旧实现固定 `0.42 × 源采样率`：44.1k→48k 的 20 kHz 通带衰减约 25 dB，192k/384k
+/// 降采样时 48 抽头的过渡带在源率归一后过宽，30 kHz 折返只有约 25/13 dB。
+pub const RESAMPLE_CUTOFF: f64 = 0.5;
+/// Kaiser 窗 β（≈63 dB 阻带）。比 β=10 的过渡带更窄；高降采样比扩抽头后仍能
+/// 在 30/36/40 kHz 折返处提供 >70 dB（要求约 ≥50 dB）。
+pub const RESAMPLE_BETA: f64 = 6.0;
+/// 基准历史样本数（每声道，`taps + 1`）。最负相位可到 `-(HALF+1)`，窗口跨
+/// `2*HALF = taps` 个输入样本，多留 1 帧余量；降采样扩抽头时按表内 `taps`
+/// 计算实际历史长度。
 pub const RESAMPLE_HIST: usize = RESAMPLE_TAPS + 1;
 
 /// 单次 `process_into` 允许的最大输入帧数（64 位 Opus 帧 480 的 8 倍余量）。
@@ -87,9 +91,9 @@ pub struct Resampler {
     next_pos: f64,
     /// 当前输入块第一帧在全局输入样本轴上的下标（只用低 53 位精度）。
     input_base: u64,
-    /// 当前比率对应的相位表（按降采样比率分档缓存，见 [`coef_table`]）
+    /// 当前比率对应的相位表（按（量化最坏比率, 抽头数）缓存，见 [`table_spec`]）
     coefs: Arc<CoefTable>,
-    /// 每声道 [`RESAMPLE_HIST`] 帧历史（交错，长度 `HIST * channels`）
+    /// 每声道 `coefs.taps + 1` 帧历史（交错，长度随表调整）
     hist: Vec<f32>,
     /// `hist ++ 本块` 拼接缓冲（交错），复用避免高频分配
     work: Vec<f32>,
@@ -98,15 +102,18 @@ pub struct Resampler {
 impl Resampler {
     pub fn new(channels: usize) -> Self {
         let channels = channels.max(1);
+        let coefs = coef_table(1.0);
+        let hist_len = (coefs.taps + 1) * channels;
+        let work_cap = (coefs.taps + 1 + MAX_INPUT_FRAMES) * channels;
         Self {
             channels,
             base_ratio: 1.0,
             adjust: 0.0,
             next_pos: 0.0,
             input_base: 0,
-            coefs: coef_table(1.0),
-            hist: vec![0.0; RESAMPLE_HIST * channels],
-            work: Vec::with_capacity((RESAMPLE_HIST + MAX_INPUT_FRAMES) * channels),
+            coefs,
+            hist: vec![0.0; hist_len],
+            work: Vec::with_capacity(work_cap),
         }
     }
 
@@ -136,8 +143,18 @@ impl Resampler {
         } else {
             1.0
         };
-        // 降采样时换用更窄的截止（上采样/1:1 仍命中 0.42 那张表）
-        self.coefs = coef_table(self.base_ratio);
+        // 降采样时截止收紧、抽头按比率扩大；上采样/1:1 命中基准表
+        let table = coef_table(self.base_ratio);
+        let hist_len = (table.taps + 1) * self.channels;
+        if self.hist.len() != hist_len {
+            self.hist.resize(hist_len, 0.0);
+        }
+        let work_cap = (table.taps + 1 + MAX_INPUT_FRAMES) * self.channels;
+        if self.work.capacity() < work_cap {
+            let need = work_cap.saturating_sub(self.work.len());
+            self.work.reserve(need);
+        }
+        self.coefs = table;
         self.reset();
     }
 
@@ -155,6 +172,27 @@ impl Resampler {
         self.next_pos = 0.0;
         self.input_base = 0;
         self.hist.fill(0.0);
+    }
+
+    /// 本次 `process_into` 对 `input_frames` 帧输入可能写出的最大输出帧数上界。
+    ///
+    /// 不改变任何状态，供 JNI 在消费前按本次调用所需容量校验输出数组（无需按
+    /// 最大块 [`MAX_INPUT_FRAMES`] 的最坏上界要求完整缓冲）。推导：上一块结束时
+    /// `next_pos >= input_base - half - 1`，本块发出条件是
+    /// `next_pos < input_base + frames - half - 1`，区间跨度恰为 `frames`，
+    /// 相邻输出位置步长 `ratio`，故最多 `ceil(frames / ratio)` 次（+1 浮点余量）。
+    ///
+    /// 不按 [`MAX_OUTPUT_FRAMES`] 截断：核心 [`process_into`] 接受任意长度输入，
+    /// 上界必须随 `input_frames` 如实增长；只有 `input_frames <= MAX_INPUT_FRAMES`
+    /// 时结果才不超过 [`MAX_OUTPUT_FRAMES`]（JNI 入口另行拒绝更大的 `frames`）。
+    pub fn max_output_frames(&self, input_frames: usize) -> usize {
+        if input_frames == 0 {
+            return 0;
+        }
+        let ratio = self.ratio();
+        debug_assert!(ratio > 0.0 && ratio.is_finite());
+        let estimate = (input_frames as f64 / ratio).ceil() as usize;
+        estimate.saturating_add(1)
     }
 
     /// 重采样一块交错 f32 输入，把交错输出追加进 `out`（先清空）。
@@ -181,11 +219,14 @@ impl Resampler {
         // HALF+2 帧的小块也会把“窗口只依赖历史段”的样本发出去，剩余样本
         // 留在下一块继续，不再出现整块零输出与相位钳位丢样。
         let table = &self.coefs;
+        let taps = table.taps;
+        let half = table.half;
+        let hist_frames = taps + 1;
         let ratio = self.ratio();
         let block_base = self.input_base as f64;
         let block_end = self.input_base + frames as u64;
         let mut next_pos = self.next_pos;
-        let limit = block_end as f64 - RESAMPLE_HALF as f64 - 1.0;
+        let limit = block_end as f64 - half as f64 - 1.0;
         while next_pos < limit {
             // 本块内的连续位置；可为负（窗口左侧落在 hist 里）
             let pos = next_pos - block_base;
@@ -194,10 +235,10 @@ impl Resampler {
             // 最近邻取相位；frac 落入末档右半（≥31.5/32）时进位到下一输入
             // 样本的相位 0（见 [`nearest_phase`]）。
             let (base, phase) = nearest_phase(floor, frac);
-            let coefs = &table[phase];
-            // work 中本块第 i 帧的下标是 i + HIST；
+            let coefs = table.phase(phase);
+            // work 中本块第 i 帧的下标是 i + hist_frames；
             // 抽头窗口从帧 base + 1 - HALF 开始，乘声道数换成样本下标。
-            let w0 = base as isize + (RESAMPLE_HIST as isize + 1 - RESAMPLE_HALF as isize);
+            let w0 = base as isize + (hist_frames as isize + 1 - half as isize);
             debug_assert!(
                 w0 >= 0,
                 "相位越过历史段下界: pos={pos}（next_pos={next_pos}）"
@@ -216,14 +257,12 @@ impl Resampler {
         self.input_base = block_end;
 
         // 3) 保存尾段作为下一块的历史
-        let tail = self.work.len() - RESAMPLE_HIST * channels;
+        let tail = self.work.len() - hist_frames * channels;
         self.hist.copy_from_slice(&self.work[tail..]);
 
         out.len() / channels
     }
 }
-
-type CoefTable = [[f32; RESAMPLE_TAPS]; RESAMPLE_PHASES];
 
 /// 把块内小数位置映射到（整数基准, 相位档）。
 ///
@@ -255,58 +294,101 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-/// 相位表缓存：key 是量化后的降采样比率（0 表示 0.42 上限表）。
+/// 一张相位系数表：每相 `taps` 个系数（交错存放），`half = taps / 2`。
+struct CoefTable {
+    taps: usize,
+    half: usize,
+    /// 长度 `RESAMPLE_PHASES * taps`，第 p 相位于 `p*taps .. (p+1)*taps`
+    data: Vec<f32>,
+}
+
+impl CoefTable {
+    #[inline]
+    fn phase(&self, p: usize) -> &[f32] {
+        let start = p * self.taps;
+        &self.data[start..start + self.taps]
+    }
+}
+
+/// 相位表缓存：key 由（量化后的最坏比率, 抽头数）组成，0 表示基准表。
 ///
 /// 表只在 `set_source_rate` 时生成/查找；`process_into` 直接读实例里的
 /// `Arc`，热路径无锁。多个 `Resampler` 共享同一份缓存。
-static COEF_TABLES: OnceLock<Mutex<HashMap<u32, Arc<CoefTable>>>> = OnceLock::new();
+static COEF_TABLES: OnceLock<Mutex<HashMap<u64, Arc<CoefTable>>>> = OnceLock::new();
 
-/// 比率 ->（缓存键, 截止频率）。
+/// 一张相位表的设计规格（缓存键 / 截止频率 / 抽头数）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TableSpec {
+    key: u64,
+    cutoff: f64,
+    taps: usize,
+}
+
+/// 按源/输出基准比率 `base_ratio` 推导表规格。
 ///
-/// 实际比率还会被 `adjust` 放大最多 0.5%，这里按最坏情况取截止，保证微调
-/// 期间也不混叠。降采样时把比率**向上**量化到 1/64 档，使表截止不高于
-/// 精确值 `0.5/ratio`——宁可过渡带略窄，也不能留下混叠。
-fn cutoff_for_ratio(base_ratio: f64) -> (u32, f64) {
+/// * 上采样与 1:1（最坏比率 `<= 1`）：截止 0.5（源 Nyquist），48 抽头；
+///   44.1k→48k 的 20 kHz 落在通带内（通带边缘 ≈0.46×源率 ≈20.3 kHz）。
+/// * 降采样：截止收紧到 `0.5 / 最坏比率`，抽头数按 `最坏比率` 线性扩大
+///   （`taps ≈ RESAMPLE_TAPS × max(1, worst_ratio)`，向上取偶）。因为截止按
+///   比率缩小而抽头同比例放大，绝对过渡带宽度 ≈ `0.08 × 输出采样率` 基本恒定：
+///   192k→48k 约 194 抽头、384k→48k 约 386 抽头，30/36/40 kHz 折返被压在
+///   深阻带（实测 >70 dB）。
+///
+/// 实际比率还会被 `adjust` 放大最多 0.5%，这里按最坏情况设计，保证微调
+/// 期间也不混叠；比率向上量化到 1/64 档后再生成表（宁可过渡带略窄）。
+fn table_spec(base_ratio: f64) -> TableSpec {
     let worst_ratio = base_ratio * (1.0 + RESAMPLE_MAX_ADJUST);
-    let cutoff = (0.5 / worst_ratio).min(RESAMPLE_CUTOFF);
-    if cutoff >= RESAMPLE_CUTOFF {
-        (0, RESAMPLE_CUTOFF)
-    } else {
-        let q = ((worst_ratio * RESAMPLE_RATIO_QUANT).ceil() as u32).max(1);
-        (q, 0.5 / (q as f64 / RESAMPLE_RATIO_QUANT))
+    let rmax = worst_ratio.max(1.0);
+    // 偶数抽头（对称窗），按最坏比率扩大；round 后奇数则 +1
+    let raw_taps = (RESAMPLE_TAPS as f64 * rmax).round() as usize;
+    let taps = ((raw_taps + 1) & !1).max(RESAMPLE_TAPS);
+    if rmax <= 1.0 {
+        return TableSpec {
+            key: 0,
+            cutoff: RESAMPLE_CUTOFF,
+            taps: RESAMPLE_TAPS,
+        };
     }
+    let q = ((rmax * RESAMPLE_RATIO_QUANT).ceil() as u32).max(1);
+    let quant_rmax = q as f64 / RESAMPLE_RATIO_QUANT;
+    let cutoff = (0.5 / quant_rmax).min(RESAMPLE_CUTOFF);
+    let key = ((taps as u64) << 32) | q as u64;
+    TableSpec { key, cutoff, taps }
 }
 
 /// 取用（必要时生成）与比率匹配的相位表。
 fn coef_table(base_ratio: f64) -> Arc<CoefTable> {
-    let (key, cutoff) = cutoff_for_ratio(base_ratio);
+    let spec = table_spec(base_ratio);
     let cache = COEF_TABLES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(table) = cache.get(&key) {
+    if let Some(table) = cache.get(&spec.key) {
         return Arc::clone(table);
     }
-    let table = Arc::new(build_coef_table(cutoff));
-    cache.insert(key, Arc::clone(&table));
+    let table = Arc::new(build_coef_table(spec.cutoff, spec.taps));
+    cache.insert(spec.key, Arc::clone(&table));
     table
 }
 
-/// 生成一张截止为 `cutoff`（cycles/input-sample）的 Kaiser 窗多相表。
-fn build_coef_table(cutoff: f64) -> CoefTable {
+/// 生成一张截止为 `cutoff`（cycles/input-sample）、`taps` 抽头的 Kaiser 窗多相表。
+fn build_coef_table(cutoff: f64, taps: usize) -> CoefTable {
+    let half = taps / 2;
     let win_norm = bessel_i0(RESAMPLE_BETA);
-    let mut table = [[0.0f32; RESAMPLE_TAPS]; RESAMPLE_PHASES];
     let w = 2.0 * cutoff;
-    for (p, coefs) in table.iter_mut().enumerate() {
+    let mut data = vec![0.0f32; RESAMPLE_PHASES * taps];
+    for p in 0..RESAMPLE_PHASES {
+        let start = p * taps;
+        let coefs = &mut data[start..start + taps];
         let frac = p as f64 / RESAMPLE_PHASES as f64;
         let mut sum = 0.0f64;
         for (j, c) in coefs.iter_mut().enumerate() {
             // 抽头 j 对应的输入样本与插值中心的距离（单位：样本）
-            let x = j as f64 - (RESAMPLE_HALF as f64 - 1.0) - frac;
+            let x = j as f64 - (half as f64 - 1.0) - frac;
             let sinc = if x.abs() < 1e-9 {
                 1.0
             } else {
                 (std::f64::consts::PI * w * x).sin() / (std::f64::consts::PI * w * x)
             };
-            let u = x / RESAMPLE_HALF as f64;
+            let u = x / half as f64;
             let win = if u.abs() >= 1.0 {
                 0.0
             } else {
@@ -322,7 +404,7 @@ fn build_coef_table(cutoff: f64) -> CoefTable {
             *c = (*c as f64 * inv) as f32;
         }
     }
-    table
+    CoefTable { taps, half, data }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -535,8 +617,8 @@ mod tests {
         );
         // 进位后抽头窗口的最大下标 = 每声道 work 的最后一帧
         let carried_base = last.floor() + 1.0;
-        let taps_end = carried_base as usize + RESAMPLE_HIST + 1 - RESAMPLE_HALF + RESAMPLE_TAPS
-            - 1;
+        let taps_end =
+            carried_base as usize + RESAMPLE_HIST + 1 - RESAMPLE_HALF + RESAMPLE_TAPS - 1;
         assert_eq!(taps_end, RESAMPLE_HIST + 480 - 1);
 
         let mut out = Vec::new();
@@ -697,21 +779,52 @@ mod tests {
 
     #[test]
     fn coef_tables_are_tiered_and_cached() {
-        // 上采样 / 1:1 共用 0.42 那张表（ratio=1 行为与历史实现一致）
-        let base = coef_table(1.0);
-        assert!(Arc::ptr_eq(&base, &coef_table(0.5)));
-        assert_eq!(cutoff_for_ratio(1.0), (0, RESAMPLE_CUTOFF));
+        // 上采样 / 1:1 基准共用 key=0 的 0.5 截止表
+        let base = coef_table(0.5);
+        assert!(Arc::ptr_eq(&base, &coef_table(0.9)));
+        assert_eq!(
+            table_spec(0.5),
+            TableSpec {
+                key: 0,
+                cutoff: RESAMPLE_CUTOFF,
+                taps: RESAMPLE_TAPS
+            }
+        );
+        assert_eq!(base.taps, RESAMPLE_TAPS);
+        assert_eq!(base.half, RESAMPLE_HALF);
 
-        // 降采样按最坏比率向上量化，表截止不得高于 0.5/ratio
+        // 降采样按最坏比率量化向上取整，表截止不得高于 0.5/worst，抽头随比率扩大
         let worst = 2.0 * (1.0 + RESAMPLE_MAX_ADJUST);
-        let (key, cutoff) = cutoff_for_ratio(2.0);
-        assert!(key > 0, "降采样必须使用独立表");
-        assert!(cutoff <= 0.5 / worst, "截止 {cutoff} 高于安全上限");
-        assert!((cutoff - 0.25).abs() < 0.01, "96k→48k 截止 {cutoff}");
+        let spec = table_spec(2.0);
+        assert!(spec.key > 0, "降采样必须使用独立表");
+        assert!(
+            spec.cutoff <= 0.5 / worst,
+            "截止 {} 高于安全上限 {}",
+            spec.cutoff,
+            0.5 / worst
+        );
+        assert!(
+            (spec.cutoff - 0.25).abs() < 0.01,
+            "96k→48k 截止 {}",
+            spec.cutoff
+        );
+        assert!(
+            spec.taps > RESAMPLE_TAPS,
+            "高降采样比必须扩抽头: {}",
+            spec.taps
+        );
 
-        // 同一比率复用同一张表；更高比率只会更窄
+        // 同一比率复用同一张表；更高比率截止更窄、抽头更多
         assert!(Arc::ptr_eq(&coef_table(2.0), &coef_table(2.0)));
-        assert!(cutoff_for_ratio(4.0).1 < cutoff);
+        let spec4 = table_spec(4.0);
+        assert!(spec4.cutoff < spec.cutoff);
+        assert!(spec4.taps > spec.taps);
+        let spec8 = table_spec(8.0);
+        assert!(spec8.cutoff < spec4.cutoff);
+        assert!(spec8.taps > spec4.taps);
+        for &r in &[2.0f64, 4.0, 8.0, 10.0] {
+            assert_eq!(table_spec(r).taps % 2, 0, "ratio={r} 抽头必须为偶数");
+        }
     }
 
     /// 确定性伪随机交错信号（不引入 rand 依赖）。
@@ -818,9 +931,9 @@ mod tests {
 
     #[test]
     fn downsampling_suppresses_aliases() {
-        // 旧实现固定 0.42 截止：96k→48k 时 26 kHz 折返 0 dB。
-        // 新表按 min(0.42, 0.5/ratio) 收紧；48 抽头的过渡带较宽，26 kHz
-        // 仍落在过渡带内，深阻带从更高频开始（30/40 kHz 已 ≥50 dB）。
+        // 新设计：基准截止 0.5（源 Nyquist），降采样按最坏比率收紧截止并按
+        // ratio 扩抽头（48→96/192/384），绝对过渡带宽度约 0.08×输出率。
+        // 96k→48k 的 26/30 kHz 折返都落在深阻带（旧设计 26 kHz 仅 17 dB）。
         let a96_26 = alias_attenuation_db(96_000, 26_000.0);
         let a96_30 = alias_attenuation_db(96_000, 30_000.0);
         let a192_26 = alias_attenuation_db(192_000, 26_000.0);
@@ -834,10 +947,114 @@ mod tests {
         assert!(a192_26 >= 8.0, "192k→48k 26 kHz 折返仅 {a192_26:.1} dB");
         assert!(a192_40 >= 50.0, "192k→48k 40 kHz 折返仅 {a192_40:.1} dB");
 
-        // 1:1 与上采样继续使用 0.42 截止：12 kHz 通带不得被新分档波及。
+        // 1:1 与上采样继续使用基准截止：12 kHz 通带不得被新分档波及。
         for &(src, dev) in &[(48_000u32, 48_000u32), (44_100, 48_000)] {
             let a = alias_attenuation_db(src, 12_000.0);
             assert!(a < 0.5, "src={src} dev={dev} 的 12 kHz 通带衰减 {a:.2} dB");
         }
+    }
+
+    /// 回归：旧实现固定 0.42×源率，44.1k→48k 的 20 kHz 衰减约 25 dB；
+    /// 新设计基准截止 0.5×源率，20 kHz 应基本平坦（<0.5 dB）。
+    #[test]
+    fn twenty_khz_passband_is_flat_from_44k1_to_48k() {
+        let a20 = alias_attenuation_db(44_100, 20_000.0);
+        eprintln!("44.1k→48k @20 kHz 通带衰减 {a20:.2} dB");
+        assert!(
+            a20 < 0.5,
+            "44.1k→48k 20 kHz 通带衰减 {a20:.2} dB（应基本平坦）"
+        );
+    }
+
+    /// 回归：高降采样比（192k/384k→48k）的 30/36/40 kHz 折返必须 ≥50 dB。
+    /// 旧实现 192k@30k 仅约 24.6 dB、384k@30k 更差（~13 dB）。
+    #[test]
+    fn high_ratio_downsampling_rejects_aliases() {
+        for &(src, tone) in &[
+            (192_000u32, 30_000.0f64),
+            (192_000, 36_000.0),
+            (192_000, 40_000.0),
+            (384_000, 30_000.0),
+            (384_000, 36_000.0),
+            (384_000, 40_000.0),
+        ] {
+            let a = alias_attenuation_db(src, tone);
+            eprintln!("{src}→48k @{tone:.0} Hz 折返衰减 {a:.1} dB");
+            assert!(
+                a >= 50.0,
+                "{src}→48k {tone:.0} Hz 折返仅 {a:.1} dB（要求 ≥50 dB）"
+            );
+        }
+    }
+
+    /// 单次调用的输出上界必须既紧（远小于全局 MAX_OUTPUT_FRAMES）又绝不低估。
+    #[test]
+    fn max_output_frames_bounds_single_call() {
+        let mut r = Resampler::new(2);
+        r.set_source_rate(100, 1_000); // 最小比率 0.1
+        r.set_ratio_adjust(-RESAMPLE_MAX_ADJUST);
+        let mut out = Vec::new();
+        // 先把相位推到最不利处（极小块）
+        for _ in 0..50 {
+            r.process_into(&[0.0f32; 2], &mut out);
+        }
+        assert_eq!(r.max_output_frames(0), 0);
+        let frames = 480;
+        let bound = r.max_output_frames(frames);
+        assert!(
+            bound < MAX_OUTPUT_FRAMES / 2,
+            "480 帧的按次上界应远小于全局上界: {bound} vs {MAX_OUTPUT_FRAMES}"
+        );
+        let input = vec![0.0f32; frames * 2];
+        for _ in 0..3 {
+            let produced = r.process_into(&input, &mut out);
+            assert!(produced <= bound, "产出 {produced} 超过按次上界 {bound}");
+        }
+        // 满块仍不超过 MAX_OUTPUT_FRAMES 与按次上界
+        let block = vec![0.0f32; MAX_INPUT_FRAMES * 2];
+        for _ in 0..3 {
+            let b = r.max_output_frames(MAX_INPUT_FRAMES);
+            let produced = r.process_into(&block, &mut out);
+            assert!(produced <= b, "满块 {produced} 超过按次上界 {b}");
+            assert!(produced <= MAX_OUTPUT_FRAMES);
+        }
+    }
+
+    #[test]
+    fn max_output_frames_covers_inputs_longer_than_max_block() {
+        // 核心 process_into 不拒绝长于 MAX_INPUT_FRAMES 的输入，按次上界必须
+        // 如实随输入帧数增长，不得被全局 MAX_OUTPUT_FRAMES 截断而少报。
+        let mut r = Resampler::new(1);
+        r.set_source_rate(100, 1_000); // 最小比率 0.1
+        r.set_ratio_adjust(-RESAMPLE_MAX_ADJUST);
+        let mut out = Vec::new();
+        // 用极小输入块把相位推到最不利的块首位置
+        for _ in 0..100 {
+            r.process_into(&[0.0f32; 1], &mut out);
+        }
+        let frames = 4_800;
+        let bound = r.max_output_frames(frames);
+        assert!(
+            bound > MAX_OUTPUT_FRAMES,
+            "长输入上界不得被全局上界截断: {bound} vs {MAX_OUTPUT_FRAMES}"
+        );
+        let input = vec![0.1f32; frames];
+        let produced = r.process_into(&input, &mut out);
+        assert!(
+            produced <= bound,
+            "长输入产出 {produced} 超过按次上界 {bound}"
+        );
+        assert_eq!(out.len(), produced);
+
+        // 全新实例（未预热）同样必须被按次上界覆盖
+        let mut fresh = Resampler::new(1);
+        fresh.set_source_rate(100, 1_000);
+        fresh.set_ratio_adjust(-RESAMPLE_MAX_ADJUST);
+        let fresh_bound = fresh.max_output_frames(frames);
+        let fresh_produced = fresh.process_into(&input, &mut out);
+        assert!(
+            fresh_produced <= fresh_bound,
+            "长输入产出 {fresh_produced} 超过按次上界 {fresh_bound}"
+        );
     }
 }

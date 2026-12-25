@@ -9,18 +9,18 @@ app.tagline = ENJOY ME
 
 status.stopped = ● Stopped
 status.connected = ● Connected
-status.disconnected = ● Disconnected
+status.disconnected = ● Offline
 status.waiting = ● Waiting
 status.p2p_busy = ● In use
 status.p2p_idle = ● Idle
 status.vb_cable = ● VB-Cable
-status.vb_cable_missing = ● None VB-Cable
+status.vb_cable_missing = ● No VB-Cable
 
 footer.latency = Latency {ms}ms · Dropped {dropped} · Underruns {underrun}
 footer.broadcast_addr = Broadcast address: 255.255.255.255:{port}
-footer.reverse_on = ● Reverse
-footer.reverse_off = ○ Reverse
-footer.broadcasting = ● Broadcasting
+footer.reverse_on = ● Reverse on
+footer.reverse_off = ○ Reverse off
+footer.discoverable = ● Discoverable
 footer.muted = ● Muted
 
 ui.listen_port = Listen port
@@ -29,7 +29,7 @@ ui.bitrate = Bitrate
 ui.level = Level
 ui.start = Start
 ui.stop = Stop
-ui.auto_start = Always
+ui.auto_start = Autostart
 ui.reverse_stream = Reverse
 ui.not_enabled = Disabled
 
@@ -38,16 +38,20 @@ unit.db = dB
 unit.ms = ms
 
 
-notice.firewall_and_tray = {err}; tray unavailable, closing the window will exit
 notice.tray_unavailable = Tray unavailable, closing the window will exit
+notice.applying_firewall = Applying firewall rule…
+notice.start_timeout = Applying firewall rules timed out. Please try again
+notice.start_interrupted = Start was interrupted. Please try again
 notice.config_save_failed = Failed to save settings: {err}
 notice.port_invalid = Invalid port. Enter a value from 1 to 65535
 notice.port_zero = Port cannot be 0
 notice.port_reserved = Port {port} is reserved for LAN discovery. Choose another port
 notice.ip_empty = Listen address cannot be empty
 notice.ip_invalid = Listen address "{ip}" is not a valid IP
-notice.firewall_restore_failed = Could not add a firewall rule for port {port}; still using port {old_port}, and restoring the old rule also failed ({re}). Run as administrator and retry
-notice.firewall_failed = Could not add a firewall rule for port {port}; still using port {old_port}: {err}. Run as administrator and retry
+notice.firewall_restore_failed = Run as administrator and retry. Could not add a firewall rule for port {port}; still using port {old_port}, and restoring the old rule also failed ({re})
+notice.firewall_failed = Run as administrator and retry. Could not add a firewall rule for port {port}; still using port {old_port}: {err}
+notice.firewall_and_tray_failed = Could not add a firewall rule for port {port} ({err}); tray unavailable, closing the window will exit
+notice.firewall_and_config_save_failed = Firewall rule was not applied, and settings could not be saved: {firewall}; {save_err}
 
 engine.audio_stream_failed = Audio output stream failed and could not be rebuilt. Check VB-Cable/audio service and start again
 engine.listen_failed = Failed to listen on {addr}: {kind} (port in use or address unavailable)
@@ -60,6 +64,7 @@ error.exe_path = Failed to get the executable path: {err}
 error.auto_start_write = Failed to write the startup registry value (possibly blocked by antivirus): {err}
 error.auto_start_delete = Failed to delete the startup registry value: {err}
 error.firewall_cmd = Failed to run the firewall command: {err}
+error.firewall_timeout = Firewall operation timed out after {secs}s; the process was terminated
 error.firewall_rule = Failed to add the firewall rule (administrator required)
 error.firewall_rule_detail = Failed to add the firewall rule (administrator required): {detail}
 

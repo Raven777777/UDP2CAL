@@ -127,3 +127,15 @@ burst 场景在 hold=120 时 300 ms 洞先 hold 后转中段 PLC，恢复无损�
 - `opus_bench --packets <file>` 会把生成的码流缓存到文件（首次生成约 1.4 s，
   hyperfine 的 warmup 会触发生成，后续运行直接加载），避免把 wall time
   淹没在编码准备里。
+
+---
+
+## 5. 局域网探针（`tools/probe`）
+
+`tools/probe` 是独立的 Rust 探针（可静态交叉编译到 aarch64 经 adb 推送），用于测量 Wi-Fi 空口 RTT、攒批与到达间隔，不依赖 Gradle/Android 工程。
+
+- 模式：`echo` / `rtt` / `send` / `recv`，逐包单调时钟纳秒戳并可 `--csv` 落盘。
+- 严格参数校验：未知/缺值/非法参数报错并以 exit 2 退出；`bind` 失败 exit 1；`--size 24..=65507`、`--pps 0.001..=1e6`、`--dur 0..=86400`、`--rtt-timeout 0..=60000`、`--count <=1e8` 且计划发送时长 ≤86400 s、`--tos`/`--prio 0..=255`；接收缓冲 65535。`ECHO_READY` 打印实际端口。
+- `rtt` 失败包不计入 `sent`，输出含 `err` 字段；无样本或非有限分位输出 `null`（保证合法 JSON）；`recv` 输出不再包含 `first_off_ms`。
+- 辅助脚本：`measure.ps1` 校验 `adb`/探针退出码、清理旧 CSV、参数化（`-PhoneIp/-PcIp/-KaPort/-RemoteProbe/-RemoteDir/-Adb/-Probe/-LocalDir/-Dur`，`-Dur >= 5`；`-Adb` 未给时按标准路径探测）；`Invoke-Native` 在 PowerShell 5.1 下临时置 `ErrorActionPreference=Continue` 捕获 stdout/stderr 并显式检查 `$LASTEXITCODE`（`adb` 写 stderr 提示但 exit 0 不再中止，非 0 仍失败）；`-Adb`/`-Probe`/`-LocalDir` 相对路径统一 `Resolve-Path` 绝对化，`CSV=` 始终输出绝对路径；`analyze.ps1` 校验 CSV 表头/数据、单行 gaps 输出 `N/A`、坏数据 exit 1。
+- 测法与实测数据见 [LATENCY_CALIBRATION.md](LATENCY_CALIBRATION.md) §5.3。

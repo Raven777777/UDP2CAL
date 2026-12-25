@@ -31,6 +31,75 @@ use std::time::{Duration, Instant};
 /// 把设备播放位置换算到同一条 `Instant` 时间轴上。
 static CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
 
+/// 回调把本批 `need_frames` 写进驱动后的设备在途时长（微秒）。
+///
+/// cpal 的 `playback - callback` 只含**写入前**设备队列里的帧 + 引擎延迟；
+/// 本回调随后把这 `need_frames` 帧交给驱动并把 `played_frames` 前移同样多。
+/// 若发布值不加本批，解码线程在回调后读到的
+/// `ring（已扣本批）+ device_latency（未含本批）` 会系统性少算一整批（典型 10 ms），
+/// 且 `played_frames - device_latency_frames` 会提前一个批次。
+/// 补上本批后：`played_after - device_latency_post == 回调开始时的可听位置`，
+/// 且 `ring + device_latency` 在“数据从环搬进驱动”这一步守恒。
+fn in_flight_latency_us(pre_write_us: u64, need_frames: usize, device_rate: u32) -> u64 {
+    let rate = device_rate.max(1) as u64;
+    let batch_us = (need_frames as u64).saturating_mul(1_000_000) / rate;
+    pre_write_us.saturating_add(batch_us)
+}
+
+/// 回调整批写入后，本回调应计入欠载的帧数。
+/// 空闲/预缓冲/停止时解码线程不写环，回调整批补静音不是欠载。
+#[inline]
+fn underrun_frames(filled: usize, need_frames: usize, playback_active: bool) -> u64 {
+    if playback_active && filled < need_frames {
+        (need_frames - filled) as u64
+    } else {
+        0
+    }
+}
+
+/// 成对发布设备时钟采样（seqlock：序号奇数期间写入，偶数稳定）。
+#[inline]
+fn publish_clock_sample(
+    seq: &AtomicU64,
+    frames_field: &AtomicU64,
+    ns_field: &AtomicU64,
+    frames: u64,
+    ns: u64,
+) {
+    seq.fetch_add(1, Ordering::SeqCst);
+    ns_field.store(ns, Ordering::Relaxed);
+    frames_field.store(frames, Ordering::Relaxed);
+    seq.fetch_add(1, Ordering::SeqCst);
+}
+
+/// 读取一致的 `(设备帧, QPC 纳秒)` 快照。
+///
+/// 写者是单线程音频回调且写入区只有两次存储；读侧有界重试，遇到正在写的
+/// 瞬间（被抢占的回调）宁可跳过本次前馈，也不把两代数据拼成假观测量。
+fn read_clock_sample(
+    seq: &AtomicU64,
+    frames_field: &AtomicU64,
+    ns_field: &AtomicU64,
+) -> Option<(u64, u64)> {
+    for _ in 0..8 {
+        let s1 = seq.load(Ordering::SeqCst);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let ns = ns_field.load(Ordering::Relaxed);
+        let frames = frames_field.load(Ordering::Relaxed);
+        if seq.load(Ordering::SeqCst) != s1 {
+            continue;
+        }
+        if ns == 0 {
+            return None;
+        }
+        return Some((frames, ns));
+    }
+    None
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // 无锁 SPSC 环形缓冲
 // 音频回调线程绝不能等待互斥锁（优先级反转 → 欠载爆音）。
@@ -219,8 +288,16 @@ pub struct AudioWriter {
     /// 设备时钟采样：`(设备帧, QPC 时刻相对于 CLOCK_EPOCH 的纳秒)`。
     /// 由音频回调在读取 `IAudioClock` 时间戳的同一刻写入，供前馈估计器
     /// 建立"媒体样本 ↔ 本地 Instant ↔ 设备进度"三者之间的可验证映射。
+    ///
+    /// 两个值用 `clock_seq` seqlock 成对发布：读侧看到一个一致的
+    /// `(frames, ns)` 快照，不会把前后两次回调的帧数与时刻拼在一起。
     device_clock_frames: Arc<AtomicU64>,
     device_clock_ns: Arc<AtomicU64>,
+    /// seqlock 序号（奇 = 正在写；偶 = 稳定）
+    clock_seq: Arc<AtomicU64>,
+    /// 解码线程当前是否在“活跃播放”（预缓冲 / 空闲 / 停止为 false）。
+    /// 为 false 时回调补静音的帧不计入欠载统计，避免空闲期把欠载计数淹没。
+    playback_active: Arc<AtomicBool>,
     /// 解码线程句柄：回调每次运行后 unpark 它（原子置位，无分配）
     waker: Arc<OnceLock<Thread>>,
     /// cpal 流错误标志：设备失效/音频服务重启时由错误回调置位（回调内只做原子置位）
@@ -298,11 +375,12 @@ impl AudioWriter {
         self.played.load(Ordering::Acquire)
     }
 
-    /// 声卡自报的"填缓冲 → 真正发声"延迟（设备帧）。
+    /// 声卡自报的"填缓冲 → 真正发声"延迟（设备帧），口径为**本批写入后**的在途量：
+    /// 回调把本批 `need_frames` 交给驱动后发布，含该批与引擎/DMA 排队。
     ///
-    /// 由音频回调从 cpal 的时间戳里读出来（`playback - callback`），
+    /// 由音频回调从 cpal 的时间戳里读出来（`playback - callback`）再加本批时长，
     /// 未测量到时为 0。用它把 `played_frames` 折算成**可听位置**：
-    /// `audible = played_frames - device_latency_frames()`。
+    /// `audible = played_frames - device_latency_frames()`（两者同为本批写入后口径）。
     #[inline]
     pub fn device_latency_frames(&self) -> u64 {
         let us = self.device_latency_us.load(Ordering::Acquire);
@@ -315,13 +393,25 @@ impl AudioWriter {
     /// 时间来自 cpal 的 `IAudioClock::GetPosition` 时间戳，而不是解码线程
     /// 被调度到的 `Instant::now()`——后者会把线程唤醒抖动误当成设备速率差。
     pub fn device_clock_sample(&self) -> Option<(u64, Instant)> {
-        let ns = self.device_clock_ns.load(Ordering::Acquire);
-        if ns == 0 {
-            return None;
-        }
-        let frames = self.device_clock_frames.load(Ordering::Acquire);
+        let (frames, ns) = read_clock_sample(
+            &self.clock_seq,
+            &self.device_clock_frames,
+            &self.device_clock_ns,
+        )?;
         let epoch = *CLOCK_EPOCH.get()?;
         Some((frames, epoch + Duration::from_nanos(ns)))
+    }
+
+    /// 解码线程发布“当前是否处于活跃播放”（预缓冲/空闲/停止为 false）。
+    /// 音频回调据此决定补静音的帧是否计入欠载。
+    pub fn set_playback_active(&self, active: bool) {
+        self.playback_active.store(active, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn playback_active(&self) -> bool {
+        self.playback_active.load(Ordering::Acquire)
     }
 
     /// 同上，毫秒（诊断展示用）
@@ -420,9 +510,18 @@ impl AudioWriter {
 /// 若只按格式排序，首个 f32 范围是 8000 Hz，`start_audio` 退到
 /// `with_max_sample_rate()` 后以 8 kHz 开流，48 kHz 源被 FIR 重采样到
 /// 8 kHz（通带 ≈3.4 kHz），听感为高音全部消失。
-fn output_config_sort_key(min_rate: u32, max_rate: u32, fmt_rank: u8, channels: u16) -> (u8, u8, u8, u16) {
+fn output_config_sort_key(
+    min_rate: u32,
+    max_rate: u32,
+    fmt_rank: u8,
+    channels: u16,
+) -> (u8, u8, u8, u16) {
     (
-        if min_rate <= 48_000 && max_rate >= 48_000 { 0 } else { 1 },
+        if min_rate <= 48_000 && max_rate >= 48_000 {
+            0
+        } else {
+            1
+        },
         fmt_rank,
         if channels == 1 { 0 } else { 1 },
         channels,
@@ -466,6 +565,8 @@ struct StreamShared {
     latency: Arc<AtomicU64>,
     clock_frames: Arc<AtomicU64>,
     clock_ns: Arc<AtomicU64>,
+    clock_seq: Arc<AtomicU64>,
+    playback_active: Arc<AtomicBool>,
     waker: Arc<OnceLock<Thread>>,
     failed: Arc<AtomicBool>,
 }
@@ -488,9 +589,12 @@ where
         latency,
         clock_frames,
         clock_ns,
+        clock_seq,
+        playback_active,
         waker,
         failed,
     } = shared.clone();
+    let device_rate = config.sample_rate;
     // 第一次回调的 playback 位置作为设备时钟零点；回调闭包私有，无锁。
     let mut playback_base: Option<cpal::StreamInstant> = None;
     device
@@ -507,8 +611,10 @@ where
                 // 这是回答"playhead_ts 含不含 DMA 缓冲"的唯一实测口径。
                 let ts = info.timestamp();
                 let d = ts.playback.duration_since(ts.callback);
-                let us = d.as_micros().min(u64::MAX as u128) as u64;
-                latency.store(us, Ordering::Release);
+                let pre_write_us = d.as_micros().min(u64::MAX as u128) as u64;
+                // 在途量以“本批写入后”的口径发布：加上 need_frames 的时长，
+                // 与随后前移的 `played_frames`、已从环弹出的本批保持一致。
+                let us = in_flight_latency_us(pre_write_us, need_frames, device_rate);
                 // IAudioClock 的播放位置 → 同一条 Instant 时间轴。
                 let _ = CLOCK_EPOCH.get_or_init(Instant::now);
                 let base = match playback_base {
@@ -519,7 +625,7 @@ where
                     }
                 };
                 let d = ts.playback.duration_since(base);
-                clock_ns.store(d.as_nanos().min(u64::MAX as u128) as u64, Ordering::Release);
+                let clock_ns_value = d.as_nanos().min(u64::MAX as u128) as u64;
 
                 // 生产者只能"请求"丢弃（flush），由消费者在这里落地
                 if let Some(ring) = ring.upgrade() {
@@ -543,19 +649,29 @@ where
                 // 这些帧同样占据媒体时间线，必须计入：只统计真实 PCM 会让播放头
                 // 永久落后欠载量，抖动缓冲的有效水位被被动抬高，PLC 触发点随之
                 // 推迟，形成"欠载 → 延迟增大 → 更易欠载"的正反馈。
-                if let Some(p) = played.upgrade() {
-                    let total =
-                        p.fetch_add(need_frames as u64, Ordering::Release) + need_frames as u64;
-                    // 与上面的 clock_ns 同属一次回调；前馈只在 1 s 桶里取点，
-                    // 两个原子量之间的亚毫秒撕裂不影响斜率。
-                    clock_frames.store(total, Ordering::Release);
-                }
+                let total = match played.upgrade() {
+                    Some(p) => {
+                        p.fetch_add(need_frames as u64, Ordering::Release) + need_frames as u64
+                    }
+                    None => 0,
+                };
+
+                // 设备在途量与时钟采样成对发布：先落地“写入后”延迟（此时本批已
+                // 从环移入驱动），再用 seqlock 发布 (frames, ns)，与 played 前移一致。
+                latency.store(us, Ordering::Release);
+                publish_clock_sample(&clock_seq, &clock_frames, &clock_ns, total, clock_ns_value);
 
                 if filled < need_frames {
                     data[idx..].fill(T::EQUILIBRIUM);
-                    if let Some(st) = stats.upgrade() {
-                        st.underrun
-                            .fetch_add((need_frames - filled) as u64, Ordering::Relaxed);
+                    let missing = underrun_frames(
+                        filled,
+                        need_frames,
+                        playback_active.load(Ordering::Acquire),
+                    );
+                    if missing > 0
+                        && let Some(st) = stats.upgrade()
+                    {
+                        st.underrun.fetch_add(missing, Ordering::Relaxed);
                     }
                 }
 
@@ -621,6 +737,8 @@ pub fn start_audio(stats: Arc<AudioStats>) -> Result<AudioWriter, String> {
     let device_latency_us = Arc::new(AtomicU64::new(0));
     let device_clock_frames = Arc::new(AtomicU64::new(0));
     let device_clock_ns = Arc::new(AtomicU64::new(0));
+    let clock_seq = Arc::new(AtomicU64::new(0));
+    let playback_active = Arc::new(AtomicBool::new(false));
     let waker: Arc<OnceLock<Thread>> = Arc::new(OnceLock::new());
     let failed = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -637,6 +755,8 @@ pub fn start_audio(stats: Arc<AudioStats>) -> Result<AudioWriter, String> {
         latency: device_latency_us.clone(),
         clock_frames: device_clock_frames.clone(),
         clock_ns: device_clock_ns.clone(),
+        clock_seq: clock_seq.clone(),
+        playback_active: playback_active.clone(),
         waker: waker.clone(),
         failed: failed.clone(),
     };
@@ -693,6 +813,8 @@ pub fn start_audio(stats: Arc<AudioStats>) -> Result<AudioWriter, String> {
             device_latency_us,
             device_clock_frames,
             device_clock_ns,
+            clock_seq,
+            playback_active,
             waker,
             failed,
             cancel,
@@ -736,9 +858,10 @@ fn find_vb_cable_device() -> Option<cpal::Device> {
     let host = cpal::default_host();
     for d in host.output_devices().ok()? {
         if let Ok(desc) = d.description()
-            && desc.name().contains(VB_CABLE_RENDER_NAME) {
-                return Some(d);
-            }
+            && desc.name().contains(VB_CABLE_RENDER_NAME)
+        {
+            return Some(d);
+        }
     }
     None
 }
@@ -746,6 +869,31 @@ fn find_vb_cable_device() -> Option<cpal::Device> {
 // ═══════════════════════════════════════════════════════════════════
 // 单元测试：环形缓冲与固定比率重采样
 // ═══════════════════════════════════════════════════════════════════
+
+/// 仅测试：不打开真实声卡的 AudioWriter（供本文件与 session::audio 的测试构造）。
+#[cfg(test)]
+impl AudioWriter {
+    pub(crate) fn for_test(device_rate: u32) -> Self {
+        Self {
+            ring: Arc::new(Ring::with_frames(device_rate as usize)),
+            device_rate,
+            stats: Arc::new(AudioStats::default()),
+            played: Arc::new(AtomicU64::new(0)),
+            device_latency_us: Arc::new(AtomicU64::new(0)),
+            device_clock_frames: Arc::new(AtomicU64::new(0)),
+            device_clock_ns: Arc::new(AtomicU64::new(0)),
+            clock_seq: Arc::new(AtomicU64::new(0)),
+            playback_active: Arc::new(AtomicBool::new(false)),
+            waker: Arc::new(OnceLock::new()),
+            failed: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stream_thread: None,
+            source_rate: 0,
+            resampler: Resampler::new(1),
+            resample_buf: Vec::new(),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -917,27 +1065,6 @@ mod tests {
             "len() 不得超过容量（实际 {max_len}，容量 {}）",
             ring.capacity()
         );
-    }
-
-    impl AudioWriter {
-        fn for_test(device_rate: u32) -> Self {
-            Self {
-                ring: Arc::new(Ring::with_frames(device_rate as usize)),
-                device_rate,
-                stats: Arc::new(AudioStats::default()),
-                played: Arc::new(AtomicU64::new(0)),
-                device_latency_us: Arc::new(AtomicU64::new(0)),
-                device_clock_frames: Arc::new(AtomicU64::new(0)),
-                device_clock_ns: Arc::new(AtomicU64::new(0)),
-                waker: Arc::new(OnceLock::new()),
-                failed: Arc::new(AtomicBool::new(false)),
-                cancel: Arc::new(AtomicBool::new(false)),
-                stream_thread: None,
-                source_rate: 0,
-                resampler: Resampler::new(1),
-                resample_buf: Vec::new(),
-            }
-        }
     }
 
     // ── 多相 FIR 重采样 ──
@@ -1132,5 +1259,85 @@ mod tests {
             f.push(v);
         }
         assert_eq!(a, f);
+    }
+
+    // ── 在途延迟 / 欠载门控 / 设备时钟一致快照 ──
+
+    #[test]
+    fn in_flight_latency_adds_the_batch_being_submitted() {
+        // cpal 的 playback-callback 只含写入前排队；提交 480 帧后补 10 ms，
+        // 与 played_frames 的前移量一致（48k / 44.1k 同口径）
+        assert_eq!(in_flight_latency_us(10_000, 480, 48_000), 20_000);
+        assert_eq!(in_flight_latency_us(0, 480, 48_000), 10_000);
+        // 44.1 kHz 下 441 帧 = 10 ms（整数除法截断到 9999，可接受）
+        let us = in_flight_latency_us(5_000, 441, 44_100);
+        assert!((us..=5_000 + 10_000).contains(&us));
+        // 设备速率非法不 panic
+        let _ = in_flight_latency_us(1_000, 480, 0);
+        // 饱和：异常大时间戳不得回绕
+        assert_eq!(
+            in_flight_latency_us(u64::MAX, 480, 48_000),
+            u64::MAX,
+            "必须饱和"
+        );
+    }
+
+    #[test]
+    fn underrun_counts_only_while_playback_is_active() {
+        // 空闲 / 预缓冲 / 停止：补静音不是欠载
+        assert_eq!(underrun_frames(0, 480, false), 0);
+        assert_eq!(underrun_frames(200, 480, false), 0);
+        // 活跃期：缺多少帧记多少
+        assert_eq!(underrun_frames(0, 480, true), 480);
+        assert_eq!(underrun_frames(479, 480, true), 1);
+        // 活跃期但写满：不算欠载
+        assert_eq!(underrun_frames(480, 480, true), 0);
+        let aw = AudioWriter::for_test(48_000);
+        assert!(!aw.playback_active());
+        aw.set_playback_active(true);
+        assert!(aw.playback_active());
+        aw.set_playback_active(false);
+        assert!(!aw.playback_active());
+    }
+
+    #[test]
+    fn clock_sample_is_published_as_one_consistent_pair() {
+        use std::sync::atomic::AtomicBool;
+        let seq = Arc::new(AtomicU64::new(0));
+        let frames = Arc::new(AtomicU64::new(0));
+        let ns = Arc::new(AtomicU64::new(0));
+        // 尚未发布：ns=0 → None
+        assert_eq!(
+            read_clock_sample(&seq, &frames, &ns),
+            None,
+            "未发布时不得返回 (0, 0)"
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (seq, frames, ns, stop) = (seq.clone(), frames.clone(), ns.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for i in 1..200_000u64 {
+                    let ns_val = i * 1_000;
+                    // 不变量：frames 与 ns 满足可校验关系
+                    publish_clock_sample(&seq, &frames, &ns, ns_val * 2, ns_val);
+                }
+                stop.store(true, Ordering::Release);
+            })
+        };
+        let mut reads = 0u32;
+        while !stop.load(Ordering::Acquire) || reads == 0 {
+            if let Some((f, t)) = read_clock_sample(&seq, &frames, &ns) {
+                assert_eq!(f, t * 2, "读到撕裂的 (frames, ns) 对");
+                reads += 1;
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        writer.join().unwrap();
+        // 停止后最后一次稳定快照必须可读
+        let (f, t) = read_clock_sample(&seq, &frames, &ns).expect("最终快照必须稳定");
+        assert_eq!(f, t * 2);
+        assert!(reads > 0);
     }
 }

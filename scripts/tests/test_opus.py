@@ -117,6 +117,16 @@ class OpusTreeTest(unittest.TestCase):
         path.write_bytes(b"x" * (1024 * 1024))
         self.assertEqual(opus.sha256sum(path), hashlib.sha256(path.read_bytes()).hexdigest())
 
+    def test_download_reports_uncreatable_cache_directory(self):
+        blocker = self.root / "not-a-directory"
+        blocker.write_text("file", encoding="ascii")
+        dest = blocker / "opus.tar.gz"
+        logger = FakeLogger()
+
+        self.assertFalse(opus._download(dest, logger, None))
+        self.assertTrue(logger.texts("error"))
+        self.assertFalse(list(self.root.rglob("*.part")))
+
 
 if __name__ == "__main__":
     unittest.main()

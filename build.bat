@@ -15,6 +15,9 @@ rem  全部构建/检测逻辑都在 scripts 目录内，便于维护与复用�
 rem ============================================================================
 
 setlocal
+set "OLD_CP="
+for /f "tokens=2 delims=:" %%A in ('chcp 2^>nul') do set "OLD_CP=%%A"
+if defined OLD_CP for /f "tokens=1" %%B in ("%OLD_CP%") do set "OLD_CP=%%B"
 chcp 65001 >nul 2>&1
 title UDP2CAL Build
 
@@ -23,6 +26,7 @@ set "PYTHONIOENCODING=utf-8"
 
 if not exist "%~dp0scripts\build.py" (
     echo [ERROR] 缺少 scripts\build.py，请确认脚本完整性
+    call :restore_cp
     pause
     exit /b 1
 )
@@ -81,13 +85,21 @@ if not defined PY (
     echo   若已安装但未在 PATH 中，可设置环境变量:
     echo     set UDP2CAL_PYTHON=D:\path\to\python.exe
     echo.
+    call :restore_cp
     pause
     exit /b 1
 )
 
 rem ---- 转发执行 ----
 %PY% "%~dp0scripts\build.py" %*
-exit /b %ERRORLEVEL%
+set "BUILD_RC=%ERRORLEVEL%"
+call :restore_cp
+exit /b %BUILD_RC%
+
+rem ---- 子过程：恢复调用者原始代码页 ----
+:restore_cp
+if defined OLD_CP chcp %OLD_CP% >nul 2>&1
+exit /b 0
 
 rem ---- 子过程：校验候选 Python 版本后返回其状态 ----
 :check_python

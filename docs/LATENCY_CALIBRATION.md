@@ -10,17 +10,18 @@
 
 | 量 | 含义 | 获取方式 |
 | --- | --- | --- |
-| `water_ms` | 抖动缓冲 + 解码环 + 声卡缓冲（控制口径） | `jb.water_ms() + ring_ms + device_latency_ms` |
-| `device_latency_ms` | 数据填进声卡缓冲到真正发声的时间 | cpal `timestamp().playback − .callback`（WASAPI `IAudioClock::GetPosition` + QPC） |
+| `water_ms` | 抖动缓冲 + 解码环 + 声卡缓冲（控制口径） | `jb.water_ms() + ring_ms + device_latency_ms`（`ring_ms`/`pipe_ms` 用 `frames_to_ms_ceil` 向上取整） |
+| `device_latency_ms` | 数据填进声卡缓冲到真正发声的时间 | cpal `timestamp().playback − .callback` 再加本回调 `need_frames` 的时长（**写入后**口径：`buffered_before + need_frames + stream_latency`） |
 | `total_latency` | 正在播放的那一帧“到达本机”到“出声”的时长 | `now − arrival(audible_ts)` |
 
 **`played_frames` 不含 DMA 缓冲**：cpal 输出回调每填一次缓冲就把 `played_frames`
 前移，这段数据还要经过 WASAPI 引擎缓冲 + DMA 才出声。因此可听点换算要减掉
-`ring_frames + device_latency_frames`：
+`ring_frames + device_latency_post_frames`：
 
 ```text
-queued_media = (ring_frames + device_latency_frames) × current_ratio()
+queued_media = (ring_frames + device_latency_post_frames) × current_ratio()
 audible_ts   = jb.next_ts() − queued_media
+audible      = played_after − device_latency_post      # 回调开始时的可听位置
 ```
 
 `audible_ts` 已经含了声卡缓冲，所以：
@@ -33,8 +34,12 @@ total_latency = now − arrival(audible_ts)          # 不要再 + device_latenc
 `total_latency` **不含**发送端采集→发包与单程网络时延——没有跨设备时钟就测不出来。
 发送端必须在采集/读取/编码/发送各段分别打点（见 `PROTOCOL_V3_RTP.md` §8.1）。
 
+`WaterSnapshot` 在 `jb.pull` 之前的同一时刻同时取 `jb.water_ms()`、`ring_frames`、`dev_frames`；
+`ring_ms`/`pipe_ms` 向上取整（`DECODE_LIMIT_MS=40`、`PLC_LEAD_MS=20` 成为实际时长上界）。
 Android 没有独立的 PCM 环：`ring_ms` 取 `written − playbackHead`，`device_latency_ms`
 按 0 处理，避免重复计算；播放头读数失败时宁可打日志并保持旧值，也不要伪造 0。
+Windows 没有新的设备时钟采样时**跳过本次 `LATENCY_MS` 更新**（保持上次值，不伪造 0），
+`DEVICE_LATENCY_MS` 每轮仍写。
 
 ---
 
@@ -57,7 +62,8 @@ Android 没有独立的 PCM 环：`ring_ms` 取 `written − playbackHead`，`de
 | 设备前馈长期贴 ±20000ppm | 不是钟差（钟差不会这么大），检查时间线是否被重建 |
 | `σ` 长期很大（>200ppm）或桶数不涨 | 设备进度观测不足；前馈未发布，只剩慢 PI |
 | 反馈量长期顶满而前馈≈0 | 前馈窗口没攒够，或水位被外部因素持续推走 |
-| `声卡 0ms` | 该后端未提供 `playback` 时间戳；换 WASAPI 共享/独占后再看 |
+| `声卡 0ms` | 该后端未提供时间戳/尚无有效采样；换 WASAPI 共享/独占后再看（无采样时 `LATENCY_MS` 跳过更新，不伪造 0） |
+| `水位` | 用 `frames_to_ms_ceil` 向上取整；`WaterSnapshot` 在 `jb.pull` 前同一时刻取三量 |
 | `阶跃裁剪` 稳态持续增长 | 目标对该环境偏低或存在持续积压，先重定目标（§5.1） |
 
 ---
@@ -71,11 +77,15 @@ Android 没有独立的 PCM 环：`ring_ms` 取 `written − playbackHead`，`de
 
 ### 3.1 手段 A：只信驱动自报（零成本，默认）
 
-WASAPI 的 `IAudioClock` 是驱动自己的采样计数，`playback − callback` 就是驱动对
-“这批数据什么时候出声”的承诺，精度通常在 1 ms 量级。日常使用就用它。
+WASAPI 的 `IAudioClock` 是驱动自己的采样计数，cpal 回调里的
+`timestamp().playback − .callback` 只描述**写入前**队列；本实现按写入后口径发布
+`device_latency_ms = buffered_before + 本回调 need_frames + stream_latency`（即
+`playback − callback` 再加本批时长），回调把本批数据交给驱动后
+`played_frames` 前移同样多，二者守恒。精度通常在 1 ms 量级，日常使用就用它。
 
-验收：日志里 `声卡 N ms` 落在 10–30 ms。若恒为 0，说明该后端没给时间戳，
-代码会退回 0（误差 = 一个缓冲长度），此时应换后端或接受该误差。
+验收：日志里 `声卡 N ms` 落在 10–40 ms（含共享模式引擎周期；本机实测约 36–42 ms）。
+若后端无时间戳/采样不足，`LATENCY_MS` 跳过本次更新保留上次值，`DEVICE_LATENCY_MS`
+仍按当前值发布（不伪造 0）；此时应换后端或接受该误差。
 
 ### 3.2 手段 B：环回线（推荐，±2 ms）
 
@@ -112,7 +122,7 @@ WASAPI 的 `IAudioClock` 是驱动自己的采样计数，`playback − callback
 
 | 观测量 | 期望 | 不满足时 |
 | --- | --- | --- |
-| `device_latency_ms` | 10–30 ms（10 ms 缓冲 + 一个混音周期） | 恒 0 → 后端无时间戳，记录并接受该误差 |
+| `device_latency_ms` | 10–40 ms（10 ms 缓冲 + 引擎/混音周期；本机共享模式实测 36–42 ms） | 无采样时 `LATENCY_MS` 跳过更新、`DEVICE_LATENCY_MS` 保持当前值；换后端或接受该误差 |
 | 水位变化 Δ 与录音延迟变化 Δ 一致 | \|差\| ≤ 5 ms | 检查是否把 `played_frames` 与 `water_ms` 混用，或重复加了 `device_latency` |
 | 稳态 `total_latency` | 接收端目标 120 ms 上下；端到端另加发送/网络 | 明显超出先看水位，再看声卡缓冲 |
 | 反馈量（10 s 内） | \|Δu\| 收敛到 100 ppm 以内 | 一直顶满说明前馈没工作或目标不可达，检查 `σ`/桶数 |
@@ -164,10 +174,15 @@ WASAPI 的 `IAudioClock` 是驱动自己的采样计数，`playback − callback
   tick 量化；`max` 偶发上百毫秒则是线程被抢占（磁盘/杀软/电源策略），需要对照
   同时段的其他日志。
 - `[RTP]` 行里的 `FEC=n`（每窗口清零）→ 本窗口内有多少帧是**用下一个包的
-  LBRR 重建**出来的（§8.7）。它与 `PLC` 是此消彼长的关系：`FEC` 涨而 `PLC` 不涨
-  表示有丢帧但都补回来了（听不出来）；两者一起涨、且 `PLC` 明显偏大，说明发送端
-  没开 in-band FEC（手机端 `Opus 带内 FEC` 开关）或下一个包也一起丢了。
+  LBRR 重建**出来的（§8.7）。计数口径已收窄：仅当该包真实携带 LBRR、`decode_fec` 成功
+  且上一包不是 CELT-only 时才计入；`decode` 失败、`decode_fec` 失败或 PLC 之后上一包模式
+  记为未知，保守不计 FEC，直到下一次成功解码恢复；无 LBRR 的包调用 `decode_fec` 会由
+  libopus 退化成 PLC（同样返回 480）但不计入，避免把退化的 PLC 误报成 FEC。它与 `PLC`
+  是此消彼长的关系：`FEC` 涨而 `PLC` 不涨表示有丢帧但都补回来了（听不出来）；两者一起涨、
+  且 `PLC` 明显偏大，说明发送端没开 in-band FEC（手机端 `Opus 带内 FEC` 开关）或下一个包也一起丢了。
 - `plc` 增长 → 供水不足（目标太低或网络抖动超出缓冲）；
+- `underrun` 仅在解码线程处于活跃播放（`playback_active`，已进入 PLAYING 且正在出声）时累计；
+  空闲/预缓冲/停止期音频回调补静音不计入（验收时不要把它当成异常欠载）。
 - `阶跃裁剪` 增长 → 阶跃吸收在消费帧（逐帧解码后丢弃 PCM，不计入 `plc`）；
   稳态应接近不增长，持续增长说明目标偏低或判据过激（§7.10.2）。
 
@@ -236,7 +251,7 @@ PLC <2 次/分。偶发的一次补齐不再靠水位全量预留，而由阶跃
 | 应用代价 | 99 ms 空档在目标 80 下是 7–9 帧 PLC；83 ms 扫描事件 PLC +12 |
 | 结论 | 目标 80 含声卡 ~39 ms，只有 ~41 ms 网络余量；150 只是该链路的下限，160–165 才稳；取 200 留余量 |
 
-复测同时确认：20 ms 帧只把 10 包变 5 包，AP 仍按时间扣包；FEC 需要下一包先在缓冲，停顿期间没有下一包；NACK 走同一路径也会被扣；WSOLA 没有可拉伸的 PCM；双流同 Wi-Fi 一起停。故当时不再用这些手段追 100 ms，**两端当时默认 `WATER_TARGET_MS = 200`，稳定性优先**（2026-12-08 起默认 120 ms，见 §5.3）。100 ms 总延迟只在没有 100 ms 级扣包的干净链路上才可能；需要低延迟时在对应端的“预期延迟”里现场试（Windows 托盘 / Android 高级设置），不要改默认。
+复测同时确认：20 ms 帧只把 10 包变 5 包，AP 仍按时间扣包；FEC 需要下一包先在缓冲，停顿期间没有下一包；NACK 走同一路径也会被扣；WSOLA 没有可拉伸的 PCM；双流同 Wi-Fi 一起停。故当时不再用这些手段追 100 ms，**两端当时默认 `WATER_TARGET_MS = 200`，稳定性优先**（2026-12-08 起默认 120 ms，见 §5.3）。100 ms 总延迟只在没有 100 ms 级扣包的干净链路上才可能；需要低延迟时在对应端的“预期延迟”里现场试（Windows 托盘 / Android 首页采集设置），不要改默认。
 
 **2026-11-16 pktmon 复测（`UDP2CAL_WATER_TARGET_MS=120`，双向串流，构建 9e94639）**
 
@@ -277,7 +292,7 @@ UDP 筛选器（对端 IP 10.10.10.5）抓 605 s（923k 行 → 五元组去重 
 换环境后仍要重跑本节的开环采样（看每 30 s 的 `[Latency]` 日志），目标取「实测最大空档 ×1.5–1.6」。
 两端都可在运行时切换五档 80 / 120 / 160 / 200 / 300 ms：Windows 正向接收用托盘“预期延迟”
 （写注册表 `water_target_ms`，未设置时仍可用 `UDP2CAL_WATER_TARGET_MS` 覆盖），Android 反向接收
-用高级设置“预期延迟”。底层允许 80–600 ms，越界钳位；**每个方向独立定值，不要求两端同值。**
+用首页“采集设置”的“预期延迟”。底层允许 80–600 ms，越界钳位；**每个方向独立定值，不要求两端同值。**
 运行中调高目标靠 ±0.5% 重采样慢慢收敛（80→300 约 44 s），需要立即生效就重新起流。
 **不要靠压低目标去赢延迟。**
 

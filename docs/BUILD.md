@@ -10,9 +10,9 @@
 
 | 项目 | 要求 |
 |------|------|
-| Rust | 1.96+ |
+| Rust | 1.96+（要求/推荐；`windows/Cargo.toml` 未声明 `rust-version`，构建脚本也不强制校验版本，仅按已安装工具链检查构建能力） |
 | 编译器 | Visual Studio Build Tools 2022（需勾选「使用 C++ 的桌面开发」） |
-| CMake | 3.22+ |
+| CMake | 3.22+（`windows_build` 构建前预检版本；`doctor` 共用同一检查） |
 
 ### Android 端
 
@@ -53,6 +53,15 @@ build.bat win --x64 --release --upx
 
 > 若使用 CMake ≥ 4.0，脚本已自动设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`。
 >
+> 依赖锁定：`windows/Cargo.lock` 存在时默认向 cargo 传 `--locked`；加 `--no-locked` 可关闭（锁文件缺失时不传）。
+> 脚本显式清除外部 `CARGO_TARGET_DIR`，始终按 `windows/target/<triple>/<profile>` 定位产物。
+> `--proxy` 默认 `direct`（不继承系统/环境代理，避免环境污染）；`--proxy host:port` / `--proxy auto` 支持直连策略，传入的 host/port 会校验合法性（拒绝带认证信息的 URL）。`doctor` 也支持 `--proxy`（默认 direct）与 `--mirror`（默认 auto）。
+> `--java-home` / `--sdk-dir` 支持相对路径（脚本解析为绝对路径后使用）；`local.properties` 中的相对 `sdk.dir` 会被改写为绝对路径，空/纯空白 `sdk.dir` 视为缺失并补写，重复的 `sdk.dir` 键会合并为一条（修改前备份，非 UTF-8 字节保留）。
+> `find_apk` 只查看 `android/app/build/outputs/apk/<debug|release>/` 下的直接文件，并优先精确的 `app-<type>.apk`，不会误选 `androidTest` 子目录产物。
+> `build.bat` 退出时恢复原控制台代码页，`build.bat --version` 显示 `1.5.4`（与 `scripts/udp2cal/__init__.py`、Cargo/Android 版本一致）。
+> 并发构建对共享缓存/配置文件使用跨进程文件锁 + 唯一临时文件 `os.replace` 原子写。
+> `windows/build.rs` 声明监视 `build.rs`、`icon.png` 与 `lang` 目录；`windows/icon.png` 缺失、解码失败、ICO 保存失败或 `winres::compile` 失败均使构建失败。
+>
 > 若系统中安装了 `upx.exe`，可加 `--upx` 压缩 EXE；压缩后的产物后缀为 `.upx.exe`（如 `udp2cal_x64.upx.exe`）。
 
 ### Android 客户端
@@ -73,10 +82,10 @@ build.bat android --abi armeabi-v7a --release
   `https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz` 下载，校验 SHA256
   `6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1` 后解包到仓库根，
   并自动应用下述本地补丁。
-- 安装包缓存在 `scripts/.cache/opus/`，后续构建直接复用；缓存校验失败会重新下载。
+- 安装包缓存在 `scripts/.cache/opus/`，后续构建直接复用；缓存校验失败会重新下载。缓存目录创建失败（只读检出/父路径是文件/权限等 `OSError`）会记录错误并返回失败，不抛异常堆栈。
 - 可单独执行 `build.bat opus` 预先准备；`build.bat doctor` 检查状态，`doctor --fix` 自动补齐。
 - 离线环境可手动把 tarball 放到 `scripts/.cache/opus/`（文件名不变），或自行解包为 `opus-src/`；
-  下次构建会校验并补丁。代理策略沿用 `--proxy`。
+  下次构建会校验并补丁。**代理策略**：`--proxy` 默认 `direct`（`opus` 默认不再继承系统/环境代理）；需要代理时显式 `--proxy auto` / `--proxy host:port`；`doctor --fix` 额外接受 `--proxy`（默认 direct，作用于 opus/sdkmanager/rustup）与 `--mirror`。
 - 升级 Opus 时同步修改 `scripts/udp2cal/opus.py` 中的版本、URL、SHA256 与补丁锚点。
 
 - **Android**：`android/app/src/main/cpp/CMakeLists.txt` 通过 `add_subdirectory(../../../../../opus-src)` 直接构建；只启用 Deep PLC，OSCE / DRED / QEXT 保持关闭。
@@ -100,9 +109,9 @@ Android 不再手写协议副本，而是把 `protocol/` 编成 `libudp2cal_prot
 
 | 任务 | 作用 |
 |------|------|
-| `cargoBuildAndroidProtocol` | 用 NDK 的 `clang.exe` 交叉编译 `protocol/ --features jni --target aarch64-linux-android` |
+| `cargoBuildAndroidProtocol` | 用 NDK 的 `clang.exe` 交叉编译 `protocol/ --features jni --target aarch64-linux-android`；已声明 `inputs`/`outputs`（含 NDK 版本、target ABI），增量可 UP-TO-DATE |
 | `syncRustJniLibs` | 把 `.so` 同步到 `android/app/build/rustJniLibs/<abi>/`，`preBuild` 依赖它 |
-| `cargoBuildHostProtocol` | 编宿主 `udp2cal_protocol.dll`，供 `testDebugUnitTest` 直接跑同一套 JNI 符号 |
+| `cargoBuildHostProtocol` | 编宿主 `udp2cal_protocol.dll`（同样声明 `inputs`/`outputs`），供 `testDebugUnitTest` 直接跑同一套 JNI 符号 |
 
 手工验证（可选）：
 
@@ -139,11 +148,14 @@ DRED 数据即使存在也只会被旧解码端忽略；本项目不使用它，
 
 ```bat
 build.bat doctor --fix      :: 检查并自动修复可修复项
+build.bat doctor --fix --proxy direct --mirror auto --java-home <jdk目录> --sdk-dir <SDK目录>
 build.bat adb --build       :: 编译 Debug APK
 build.bat adb --install     :: 安装到设备
 build.bat adb --monitor     :: Logcat 监控
 build.bat adb --all         :: 编译 + 安装 + 清缓冲 + 监控 + 打开 Windows 日志
 ```
+
+> `doctor` 的 `--proxy` 默认 `direct`（作用于 opus/sdkmanager/rustup），`--mirror` 默认 `auto`（与构建参数一致；doctor 本身不执行 Gradle/Cargo 构建）；`--java-home` / `--sdk-dir` 支持相对路径并解析为绝对路径。Rust 版本声明为 1.96+ 但脚本仅检查工具链可用，不强制版本号。空/纯空白 `sdk.dir` 视为缺失（`read_sdk_dir` 归一为 `None`），`doctor` 检查项目时用 `is_valid_sdk` 判定有效性；`doctor --fix` 检查 `ensure_local_properties()` 返回值，修复失败计入未解决问题并返回非 0。
 
 ---
 
@@ -222,7 +234,7 @@ scripts/
 |------|------|------|
 | CMake 报 `Compatibility with CMake < 3.5 has been removed` | CMake ≥ 4.0 的兼容性策略变更 | 脚本已自动设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`；手动构建时需自行设置 |
 | `icon.png` 缺失导致构建失败 | 图标被移动或重命名 | 恢复 `windows/icon.png`（EXE 资源图标）与项目根 `icon.png`（窗口/托盘，缺失即编译失败） |
-| Android 构建找不到 SDK / NDK | `local.properties` 路径错误 | 执行 `build.bat doctor --fix` 自动修正 |
+| Android 构建找不到 SDK / NDK | `local.properties` 路径错误 | 执行 `build.bat doctor --fix` 自动修正（`--fix` 写入 `local.properties` 失败会计入未解决问题并返回非 0，按提示手动处理） |
 | Gradle wrapper 版本不匹配 | 本地 gradle 缓存异常 | 脚本只校验 wrapper 文件是否存在；缺失时直接报错，需在 `android/` 下执行 `gradle wrapper --gradle-version 8.9`；版本异常时删除 `~/.gradle/caches` 后重试 |
 | `lintVitalAnalyzeRelease` 报 `IncompatibleClassChangeError: KaCallableMemberCall` | AGP 8.7 的 lint 与 Kotlin 2.0 分析 API 不兼容（Google issue 374783344），崩溃点为 `NullSafeMutableLiveData` 检查 | 已在 `app/build.gradle.kts` 禁用该检查；升级到 AGP 8.8.2+ 后可删除该行恢复 |
 | `--proxy` 构建报 `'127.0.0.1' 不是内部或外部命令` | `-Dhttp.nonProxyHosts` 中的 `\|` 被 cmd 当作管道符 | 已修复（`scripts/udp2cal/proxy.py` 为该参数加引号）；旧脚本可改用 `--proxy direct` 绕过 |

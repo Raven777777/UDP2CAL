@@ -12,29 +12,297 @@ import com.udp2cal.app.R
 import com.udp2cal.app.Udp2CalProtocol
 import com.udp2cal.app.UdpSender
 import com.udp2cal.app.WifiNetworkBinder
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.cancellation.CancellationException
+
+/** Wi-Fi 恢复决策结果（纯逻辑） */
+internal enum class WifiAction { NONE, RESTART, PARK_WAIT }
+
+/** Wi-Fi 恢复期连接失败后的处理决定（纯逻辑） */
+internal sealed class RecoveryFailure {
+    /** 网络集合刚发生新的 onAvailable 变化：立即重建一次 */
+    object RetryImmediately : RecoveryFailure()
+
+    /** 无可用网络：挂起等待下一次 Wi-Fi 回调 */
+    object ParkWait : RecoveryFailure()
+
+    /** 退避等待 [delayMs] 后再试（500ms 起指数增长，封顶 5s） */
+    data class RetryAfter(val delayMs: Long) : RecoveryFailure()
+}
+
+/**
+ * Wi-Fi 断连/恢复状态机（纯状态，便于表驱动/顺序 JVM 单测）。
+ *
+ * 与旧的一次性 `wifiReconnectPending` 标志不同：
+ * * 丢失的网络进入 [lostNetworks]，选择网络时必须排除它（避免回调时序
+ *   让 `currentNetwork()` 仍返回刚丢失的网络而立刻绑回死网络）；
+ * * `recoveryActive` 只有在真正绑定到一张非丢失的 Wi-Fi 后才清除；
+ * * 恢复期间再次 `onAvailable`/`onLost`（A 断→B 就绪、B 又断→C 就绪、
+ *   重启排队期间事件）都不会丢失，决策基于当前可用集合。
+ */
+internal class WifiRecoveryState {
+    var hasSession: Boolean = false; private set
+    var bound: Boolean = false; private set
+    var sessionNetwork: Any? = null; private set
+    var recoveryActive: Boolean = false; private set
+    var waitingForWifi: Boolean = false; private set
+    var lastLossSwitched: Boolean = false; private set
+    private val lost = mutableSetOf<Any>()
+    val lostNetworks: Set<Any> get() = lost.toSet()
+
+    /** 每次 onAvailable 回调递增：只有连接尝试期间出现的新回调才允许立即重建 */
+    var availableEventGen: Long = 0L; private set
+    private var attemptAvailableGen: Long = 0L
+
+    /** 恢复期连续连接失败次数（用于指数退避，连接成功后归零） */
+    var recoveryFailureCount: Int = 0; private set
+
+    fun beginSessionIntent() {
+        hasSession = true
+        bound = false
+        sessionNetwork = null
+        recoveryActive = false
+        waitingForWifi = false
+        lastLossSwitched = false
+        availableEventGen = 0L
+        attemptAvailableGen = 0L
+        recoveryFailureCount = 0
+        lost.clear()
+    }
+
+    fun endSession() {
+        hasSession = false
+        bound = false
+        sessionNetwork = null
+        recoveryActive = false
+        waitingForWifi = false
+        lastLossSwitched = false
+        availableEventGen = 0L
+        attemptAvailableGen = 0L
+        recoveryFailureCount = 0
+        lost.clear()
+    }
+
+    /** 开始一次连接尝试（保留恢复期丢失集合，直到 onConnected 成功才清空） */
+    fun beginConnectAttempt() {
+        bound = false
+        sessionNetwork = null
+        waitingForWifi = false
+        attemptAvailableGen = availableEventGen
+    }
+
+    /**
+     * 连接成功后的绑定确认：
+     * * 正常会话：记录绑定的网络（null 表示无 Wi-Fi 的默认路由会话）；
+     * * 恢复期：必须绑定到非 null 且不在丢失集合中的网络，否则拒绝（调用方关闭 socket）。
+     */
+    fun onConnected(boundNetwork: Any?): Boolean {
+        if (!hasSession) return false
+        if (recoveryActive && (boundNetwork == null || boundNetwork in lost)) return false
+        bound = true
+        sessionNetwork = boundNetwork
+        recoveryActive = false
+        waitingForWifi = false
+        lastLossSwitched = false
+        recoveryFailureCount = 0
+        lost.clear()
+        return true
+    }
+
+    fun isRecoveringConnectFailure(): Boolean = hasSession && recoveryActive
+
+    /**
+     * 恢复期连接失败后的决策（纯逻辑）：
+     * * 无可用网络 → 挂起等待回调；
+     * * 本次尝试期间收到过新的 onAvailable 回调（网络集合发生变化）→ 立即重建一次；
+     * * 否则进入指数退避（500ms 起，封顶 5s），避免持续失败时热循环占满 CPU/耗电。
+     */
+    fun onRecoveryConnectFailure(
+        isAvailable: Boolean,
+        baseBackoffMs: Long = 500L,
+        maxBackoffMs: Long = 5_000L,
+    ): RecoveryFailure {
+        if (!isAvailable) {
+            recoveryFailureCount = 0
+            return RecoveryFailure.ParkWait
+        }
+        if (availableEventGen != attemptAvailableGen) {
+            recoveryFailureCount = 0
+            return RecoveryFailure.RetryImmediately
+        }
+        recoveryFailureCount++
+        val shift = (recoveryFailureCount - 1).coerceAtMost(20)
+        val delay = (baseBackoffMs shl shift).coerceAtMost(maxBackoffMs)
+        return RecoveryFailure.RetryAfter(delay)
+    }
+
+    /**
+     * Wi-Fi 丢失。`isAvailable(lostSet)` 必须**排除 lostSet** 判断还有没有可用 Wi-Fi。
+     * 返回 RESTART（有别的 Wi-Fi 立即重建）或 PARK_WAIT（无可用 Wi-Fi，挂起等待）。
+     */
+    fun markLost(network: Any, isAvailable: (Set<Any>) -> Boolean): WifiAction {
+        if (!hasSession) return WifiAction.NONE
+        if (!recoveryActive && bound) {
+            val current = sessionNetwork
+            // 默认路由/无 Wi-Fi 会话与 Wi-Fi 回调无关；其他网络的丢失也无关。
+            if (current == null || current != network) return WifiAction.NONE
+        }
+        if (waitingForWifi) {
+            lost.add(network)
+            return WifiAction.NONE
+        }
+        lost.add(network)
+        recoveryActive = true
+        bound = false
+        sessionNetwork = null
+        recoveryFailureCount = 0
+        val other = isAvailable(lost.toSet())
+        lastLossSwitched = other
+        return if (other) WifiAction.RESTART else WifiAction.PARK_WAIT
+    }
+
+    /**
+     * Wi-Fi 可用。不再只看一次性 pending 标志：
+     * * 挂起等待/恢复中：有可用 Wi-Fi 就返回 RESTART；
+     * * 已绑定且链路健康（sender 未关闭、仍绑定同一网络）：忽略重复回调；
+     * * 已绑定但 sender 已关闭/绑定失效：需要重建。
+     * [linkHealthy] 由调用方根据 sender 状态计算（避免仅凭 ACK 时序在首次
+     * ACK 前误重启健康会话）。
+     */
+    fun onAvailable(
+        network: Any,
+        linkHealthy: Boolean,
+        isAvailable: (Set<Any>) -> Boolean,
+    ): WifiAction {
+        lost.remove(network)
+        if (!hasSession) return WifiAction.NONE
+        availableEventGen++
+        if (recoveryActive || waitingForWifi) {
+            if (isAvailable(lost.toSet())) {
+                recoveryFailureCount = 0
+                return WifiAction.RESTART
+            }
+            return WifiAction.NONE
+        }
+        if (!bound) return WifiAction.NONE
+        if (linkHealthy) return WifiAction.NONE
+        return if (isAvailable(lost.toSet())) {
+            recoveryFailureCount = 0
+            WifiAction.RESTART
+        } else {
+            recoveryActive = true
+            bound = false
+            sessionNetwork = null
+            lastLossSwitched = false
+            WifiAction.PARK_WAIT
+        }
+    }
+
+    fun markWaiting() {
+        bound = false
+        sessionNetwork = null
+        recoveryActive = true
+        waitingForWifi = true
+    }
+}
+
+/** 可释放的持有锁句柄（WakeLock / WifiLock 的测试可注入抽象） */
+internal interface LifecycleLock {
+    val isHeld: Boolean
+    fun release()
+}
+
+/**
+ * 采集生命周期依赖的平台桥：测试可注入，不触碰 Android Service / ConnectivityManager。
+ *
+ * Wi-Fi 可用性用 `Set<Any>` 传递，生产实现过滤出 [Network] 交给 WifiNetworkBinder；
+ * 状态机的 lost 集合本来就以 `Any` 为 token，测试可直接用字符串 token。
+ */
+internal interface LifecycleBridge {
+    val appContext: Context?
+    fun acquireWakeLock(): LifecycleLock?
+    fun acquireWifiLock(): LifecycleLock?
+    fun finishSession(token: Long)
+    fun isWifiAvailable(exclude: Set<Any>): Boolean
+    fun deviceId(): ByteArray
+}
+
+/** 测试可注入的会话体：由 [CaptureLifecycle.doStartCapture] 在真实 captureJob/finally 内执行 */
+internal fun interface SessionRunner {
+    suspend fun run(lifecycle: CaptureLifecycle, params: CaptureLifecycle.CaptureParams)
+}
+
+private class ServiceLifecycleBridge(private val service: CaptureService) : LifecycleBridge {
+    override val appContext: Context? get() = service.applicationContext
+
+    override fun acquireWakeLock(): LifecycleLock? = try {
+        val pm = service.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
+        val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UDP2CAL:Capture")
+        try { lock.acquire() } catch (_: Exception) {}
+        object : LifecycleLock {
+            override val isHeld: Boolean get() = try { lock.isHeld } catch (_: Exception) { false }
+            override fun release() {
+                try { if (lock.isHeld) lock.release() } catch (_: Exception) {}
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    override fun acquireWifiLock(): LifecycleLock? {
+        val wm = service.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return null
+        val lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "UDP2CAL:Wifi")
+            ?: return null
+        lock.setReferenceCounted(false)
+        lock.acquire()
+        return object : LifecycleLock {
+            override val isHeld: Boolean
+                get() = try { lock.isHeld } catch (_: Exception) { false }
+            override fun release() {
+                try { lock.release() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    override fun finishSession(token: Long) = service.finishSession(token)
+
+    override fun isWifiAvailable(exclude: Set<Any>): Boolean =
+        WifiNetworkBinder.currentNetwork(
+            exclude = exclude.filterIsInstance<Network>().toSet()
+        ) != null
+
+    override fun deviceId(): ByteArray = DiscoveryManager.getOrCreateDeviceId()
+}
 
 /**
  * 采集会话生命周期：安装/拆除链路、Wi-Fi 断连重连、重启排队。
  *
- * 这里只保留**跨链路共享**的状态（任务槽、UdpSender、重启参数、Wi-Fi 等待标记）；
+ * 这里只保留**跨链路共享**的状态（任务槽、UdpSender、重启参数、Wi-Fi 恢复状态机）；
  * 正向与反向各自的运行时状态分别封装在 [ForwardLink] / [ReverseLink] 中。
  *
  * 前台通知与 `stopSelf` 由 [CaptureService] 统一负责，本类只回报会话状态：
- * 自然结束调用 `finishSession()`，链路硬失败调用 `stopSelf()`。
+ * 自然结束调用 `finishSession(token)`，链路硬失败同样由 finally 收尾后回报。
  *
  * 线程/协程模型（规范第七、八章）：
  * ```
@@ -46,18 +314,28 @@ import kotlin.coroutines.cancellation.CancellationException
  * 音频路径上**没有**应用层 PCM 队列、没有 `soTimeout` 驱动、没有 PLC 定时器。
  */
 internal class CaptureLifecycle(
-    private val service: CaptureService,
+    service: CaptureService?,
     private val scope: CoroutineScope,
     private val status: StatusBus,
+    private val bridge: LifecycleBridge = ServiceLifecycleBridge(
+        requireNotNull(service) { "service 必填（除非注入 bridge）" }
+    ),
+    private val sessionRunner: SessionRunner? = null,
+    private val recoveryBaseBackoffMs: Long = 500L,
+    private val logInfo: (String) -> Unit = { Log.i(SERVICE_TAG, it) },
+    private val logWarn: (String, Throwable?) -> Unit = { msg, t ->
+        if (t != null) Log.w(SERVICE_TAG, msg, t) else Log.w(SERVICE_TAG, msg)
+    },
+    private val logError: (String, Throwable?) -> Unit = { msg, t ->
+        if (t != null) Log.e(SERVICE_TAG, msg, t) else Log.e(SERVICE_TAG, msg)
+    },
 ) : ForwardLink.Host {
-    companion object {
-        private const val TAG = SERVICE_TAG
-    }
 
-    private data class CaptureParams(
+    internal data class CaptureParams(
         val targetIp: String,
         val targetPort: Int,
         val testTone: Boolean,
+        val sessionToken: Long = 0L,
     )
 
     private val lifecycleLock = Any()
@@ -83,17 +361,18 @@ internal class CaptureLifecycle(
     /** 主线程置位、IO 协程读取，必须 volatile */
     @Volatile private var hasNewCapture = false
 
-    /**
-     * Wi-Fi 丢失后等待恢复：置位期间不重建链路（当前无网络可绑），
-     * 等 NetworkCallback 报来新的 Wi-Fi 再走 restart 通道重建 socket。
-     */
-    @Volatile private var wifiReconnectPending = false
+    /** Wi-Fi 断连/恢复状态机（读写均在 lifecycleLock 内） */
+    private val wifiState = WifiRecoveryState()
 
     /** 已因参数变化投递重启，避免 100 ms 检查重复触发 */
     @Volatile private var restartPending = false
 
+    /** 恢复期连接失败后的退避重试任务；代次用于丢弃已被新事件/停止取代的定时任务 */
+    private var recoveryRetryJob: Job? = null
+    private var recoveryRetryGen = 0L
+
     /** Wi-Fi 低延迟锁：采集期间阻止网卡进入省电聚合 */
-    private var wifiLock: WifiManager.WifiLock? = null
+    private var wifiLock: LifecycleLock? = null
 
     // ── 音频热循环专用线程 ──
     // 协程跑在 Dispatchers.IO 上时，delay/yield 之后可能被换到另一个池线程：
@@ -105,8 +384,17 @@ internal class CaptureLifecycle(
     private val reverseRxDispatcher = singleThreadDispatcher("udp2cal-rx")
     private val reversePlayDispatcher = singleThreadDispatcher("udp2cal-play")
 
+    /**
+     * 阻塞唤醒/停止动作专用线程：`AudioRecord.stop()`、`UdpSender.close()`、
+     * `reverse.stop()` 可能卡在 HAL/JNI 锁上，不能占用主线程（ANR）。
+     * 任务串行执行，顺序：stopRecord → closeSender → stopReverse。
+     */
+    private val stopExecutor: Executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "udp2cal-stop").apply { isDaemon = true }
+    }
+
     private val reverse = ReverseLink(
-        context = service.applicationContext,
+        context = bridge.appContext,
         status = status,
         scope = scope,
         rxDispatcher = reverseRxDispatcher,
@@ -121,9 +409,13 @@ internal class CaptureLifecycle(
         targetIp: String,
         targetPort: Int,
         testTone: Boolean = false,
+        sessionToken: Long = 0L,
     ) {
+        var forwardToWake: ForwardLink? = null
+        var senderToWake: UdpSender? = null
         synchronized(lifecycleLock) {
-            val params = CaptureParams(targetIp, targetPort, testTone)
+            val params = CaptureParams(targetIp, targetPort, testTone, sessionToken)
+            cancelRecoveryRetryLocked()
             val old = captureJob
             if (old != null) {
                 // 旧任务可能仍在拆除对象（已 cancel 但 finally 没跑完）：先登记
@@ -132,50 +424,64 @@ internal class CaptureLifecycle(
                 pendingRestart = params
                 pendingRestartIsExplicit = true
                 restartPending = true
+                forwardToWake = activeForward
+                senderToWake = udpSender
                 old.cancel()
-                return
+            } else {
+                pendingRestart = null
+                pendingRestartIsExplicit = false
+                restartPending = false
+                wifiState.beginSessionIntent()
+                doStartCapture(params)
             }
-            pendingRestart = null
-            pendingRestartIsExplicit = false
-            doStartCapture(params)
+        }
+        if (forwardToWake != null || senderToWake != null) {
+            scheduleStopActions(
+                stopExecutor,
+                stopRecord = { forwardToWake?.stopRecord() },
+                closeSender = { senderToWake?.close() },
+            )
         }
     }
 
     private fun doStartCapture(params: CaptureParams) {
-        val powerManager = service.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UDP2CAL:Capture")
-        try {
-            wakeLock.acquire()
+        // 调用方持有 lifecycleLock
+        val wakeLock = try {
+            bridge.acquireWakeLock()
         } catch (_: Exception) {
+            null
         }
 
         if (wifiLock == null) {
             try {
-                val wm = service.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "UDP2CAL:Wifi")
-                    ?.apply {
-                        setReferenceCounted(false)
-                        acquire()
-                        Log.i(TAG, "WifiLock 已持有 (FULL_LOW_LATENCY)")
-                    }
+                val lock = bridge.acquireWifiLock()
+                if (lock != null) {
+                    wifiLock = lock
+                    logInfo("WifiLock 已持有 (FULL_LOW_LATENCY)")
+                }
             } catch (e: Exception) {
-                Log.w(TAG, "WifiLock 获取失败（继续运行）", e)
+                logWarn("WifiLock 获取失败（继续运行）", e)
             }
         }
 
+        // 恢复期保留 lost 集合（排除丢失网络），只有 onConnected 成功才清空
+        wifiState.beginConnectAttempt()
         hasNewCapture = true
-        val deviceId = DiscoveryManager.getOrCreateDeviceId()
         activeParams = params
         restartPending = false
-        wifiReconnectPending = false
 
-        val forward = ForwardLink(
-            context = service.applicationContext,
-            status = status,
-            dispatcher = micDispatcher,
-            host = this,
-        )
+        val forward: ForwardLink? = if (sessionRunner == null) {
+            ForwardLink(
+                context = requireNotNull(bridge.appContext) { "production session requires Context" },
+                status = status,
+                dispatcher = micDispatcher,
+                host = this,
+            )
+        } else {
+            null
+        }
         activeForward = forward
+        val sessionToken = params.sessionToken
 
         // ATOMIC：launch 后立刻 stopCapture 也不会在“未启动”状态被取消，
         // 否则协程体（含 finally 拆除）永远不跑，captureJob 会永久占位。
@@ -186,24 +492,58 @@ internal class CaptureLifecycle(
             try {
                 // 被 stop 取消时尽早失败，finally 仍会执行完整拆除
                 ensureActive()
+                val runner = sessionRunner
+                if (runner != null) {
+                    // 测试可注入会话体：复用同一套 captureJob/finally 状态迁移
+                    runner.run(this@CaptureLifecycle, params)
+                    return@launch
+                }
+                val realForward = requireNotNull(forward) { "真实会话缺少 ForwardLink" }
                 // ── 网络层 ──
-                val sender = UdpSender(params.targetIp, params.targetPort)
+                val sender = UdpSender(
+                    params.targetIp,
+                    params.targetPort,
+                    excludedNetworks = {
+                        synchronized(lifecycleLock) {
+                            wifiState.lostNetworks.filterIsInstance<Network>().toSet()
+                        }
+                    },
+                )
                 if (!sender.connect()) {
                     // 连接失败时 socket 可能已创建：必须显式关闭，否则句柄泄漏
                     sender.close()
+                    val recovering = synchronized(lifecycleLock) {
+                        wifiState.isRecoveringConnectFailure()
+                    }
+                    if (recovering) {
+                        // Wi-Fi 恢复期连接失败（目标网络又断了/尚未就绪）：
+                        // 不杀会话，有可用网络就排队重建，否则挂起等待。
+                        handleRecoveryConnectFailure()
+                        return@launch
+                    }
                     fail(R.string.error_network_connect)
                     return@launch
                 }
-                udpSender = sender
+
+                // 校验绑定：恢复期必须绑定到非丢失的新 Wi-Fi；与状态更新同锁。
+                val stillActive = coroutineContext.isActive
+                val accepted = stillActive &&
+                    acceptConnection(sender.boundNetwork, sender)
+                if (!accepted) {
+                    sender.close()
+                    if (stillActive) handleRecoveryConnectFailure()
+                    return@launch
+                }
 
                 // ── 正向编码器（固定 48 kHz / 10 ms / 单声道）──
-                val cfg = forward.prepare(params.testTone) ?: return@launch
+                val cfg = realForward.prepare(params.testTone) ?: return@launch
                 // 音源/路由/AEC 都用 prepare() 的同一快照，避免连接期间切
                 // 音乐↔语音时 AudioRecord 与 voiceMode 来自两个不同时刻。
                 val voiceMode = cfg.voiceMode()
 
                 // ── 反向链路：解码器 + 接收协程（PC→Phone，立体声）──
                 reverse.startSession(sender)
+                val deviceId = bridge.deviceId()
                 status.update {
                     it.copy(
                         isRunning = true,
@@ -221,20 +561,39 @@ internal class CaptureLifecycle(
 
                 // ── 控制协程 ──
                 controlJob = launch {
-                    ControlLoop(
-                        sender = sender,
-                        status = status,
-                        reverse = reverse,
-                        isWifiAwaitingReconnect = { wifiReconnectPending },
-                    ).run()
+                    guardedLoop(
+                        onError = { e ->
+                            // 控制面异常不能崩进程：记录 + 受控重建采集链路
+                            logError("控制循环异常，请求重建采集链路", e)
+                            status.update {
+                                it.copy(connected = false, errorRes = R.string.error_unknown, errorArgs = emptyList())
+                            }
+                            requestLinkRestart()
+                        },
+                    ) {
+                        ControlLoop(
+                            sender = sender,
+                            status = status,
+                            reverse = reverse,
+                            isWifiAwaitingReconnect = {
+                                synchronized(lifecycleLock) {
+                                    wifiState.recoveryActive || wifiState.waitingForWifi
+                                }
+                            },
+                        ).run()
+                    }
                 }
 
                 // 采集热循环钉到专用线程（见 micDispatcher）
-                forward.run(sender, cfg, params.testTone)
+                realForward.run(sender, cfg, params.testTone)
             } catch (_: CancellationException) {
             } catch (e: Exception) {
                 // 内部异常文本不直接当 UI 文案：日志保留细节，界面显示可翻译的通用错误
-                Log.e(TAG, "采集异常", e)
+                logError("采集异常", e)
+                synchronized(lifecycleLock) {
+                    hasNewCapture = false
+                    wifiState.endSession()
+                }
                 status.update {
                     it.copy(
                         isRunning = false,
@@ -242,7 +601,6 @@ internal class CaptureLifecycle(
                         errorArgs = emptyList(),
                     )
                 }
-                hasNewCapture = false
             } finally {
                 // 控制协程可能在 NonCancellable 里调用 jitter.reset()；必须确认它
                 // 退出后才能 closeNative，否则原生堆已释放而它还在调用
@@ -257,22 +615,23 @@ internal class CaptureLifecycle(
                     } ?: false
                     if (!joined) {
                         ctrl?.let { lingeringJobs.add(it) }
-                        Log.w(TAG, "控制协程 2 s 内未退出，继续收尾")
+                        logWarn("控制协程 2 s 内未退出，继续收尾", null)
                     }
                 }
                 reverse.stopAndJoin()
-                forward.teardown()
+                forward?.teardown()
                 try { udpSender?.close() } catch (_: Exception) {}
                 udpSender = null
                 reverse.teardownSession()
-                try { if (wakeLock.isHeld) wakeLock.release() } catch (_: Exception) {}
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {}
 
                 // 硬件初始化硬故障时不得无限重启。
                 val fatal = status.value.fatal
-                if (fatal) Log.e(TAG, "硬件初始化硬故障，禁止自动重试")
+                if (fatal) logError("硬件初始化硬故障，禁止自动重试", null)
 
-                // 对象已全部拆除，此时才清空任务槽并安装下一条链路；两者与
-                // startCapture 共用 lifecycleLock，避免旧 finally 覆盖新任务。
+                var ended = false
                 synchronized(lifecycleLock) {
                     captureJob = null
                     activeForward = null
@@ -282,54 +641,218 @@ internal class CaptureLifecycle(
                         restartPending = false
                     }
                     val restart = pendingRestart
+                    val explicit = pendingRestartIsExplicit
                     pendingRestart = null
                     pendingRestartIsExplicit = false
                     if (restart != null) {
-                        // 重启路径继续持有 Wi-Fi 锁，下一条链路直接复用。
+                        restartPending = false
+                        cancelRecoveryRetryLocked()
+                        if (explicit) wifiState.beginSessionIntent()
+                        // 对象已全部拆除，此时才安装下一条链路（持锁，与 startCapture 互斥）
                         doStartCapture(restart)
-                    } else if (!hasNewCapture) {
-                        // 会话真正结束（失败/读失败/停采集）：归还 Wi-Fi 低延迟锁。
-                        // 失败自终止时 stopCapture 不会运行，而绑定中的 Service 也不会
-                        // onDestroy，只能在这里释放，否则锁会一直留在网卡上耗电。
-                        // 通知与 stopSelf 由 Service 统一负责：finishSession 内部依次
-                        // 停通知收集器 → stopForeground → stopSelf，Lifecycle 只回报
-                        // 会话状态。
+                    } else if (wifiState.waitingForWifi && hasNewCapture && !fatal) {
+                        // 等待 Wi-Fi 恢复：保留会话意图与 activeParams、释放 Wi-Fi 低延迟锁；
+                        // 暂停采集（AudioRecord/socket 已拆除），onWifiAvailable 到达后再重建。
+                        // 恢复期连接失败的退避重试任务保持存活（由它或下一次 onAvailable 唤醒）。
+                        restartPending = false
+                        try { wifiLock?.release() } catch (_: Exception) {}
+                        wifiLock = null
+                    } else {
+                        // 会话真正结束（失败/读失败/停采集/无网络等待溢出）：归还锁并结束。
+                        ended = true
+                        restartPending = false
+                        cancelRecoveryRetryLocked()
+                        hasNewCapture = false
+                        activeParams = null
+                        wifiState.endSession()
                         try { wifiLock?.release() } catch (_: Exception) {}
                         wifiLock = null
                         status.update { it.copy(isRunning = false) }
-                        service.finishSession()
+                    }
+                }
+                if (ended) {
+                    // 前台通知/stopSelf 的 binder 调用移出 lifecycleLock（Service 侧
+                    // 用 ForegroundGate 与并发 startForeground 串行化并按 token 防误停）
+                    bridge.finishSession(sessionToken)
+                }
+            }
+        }
+    }
+
+    /**
+     * 连接失败/绑定被拒后的恢复决策（调用方在 captureJob 内，随后 finally 收尾）：
+     * * 无可用 Wi-Fi → 挂起等待；
+     * * 有可用 Wi-Fi 但尝试期间出现了新的 onAvailable → 立即排队重建一次；
+     * * 否则退避（500ms 起指数到 5s）后重建：挂起并调度定时重试，避免持续失败热循环。
+     */
+    internal fun handleRecoveryConnectFailure() {
+        synchronized(lifecycleLock) {
+            if (!hasNewCapture) return
+            if (pendingRestartIsExplicit) return
+            val available = wifiAvailableExcludingLocked(wifiState.lostNetworks)
+            when (val decision = wifiState.onRecoveryConnectFailure(
+                available,
+                baseBackoffMs = recoveryBaseBackoffMs,
+            )) {
+                RecoveryFailure.RetryImmediately -> {
+                    cancelRecoveryRetryLocked()
+                    val p = activeParams
+                    if (p != null) {
+                        pendingRestart = p.copy(testTone = Prefs.testToneMode)
+                        pendingRestartIsExplicit = false
+                        restartPending = true
+                    }
+                }
+                is RecoveryFailure.RetryAfter -> {
+                    wifiState.markWaiting()
+                    pendingRestart = null
+                    pendingRestartIsExplicit = false
+                    restartPending = false
+                    if (activeParams != null) scheduleRecoveryRetryLocked(decision.delayMs)
+                    status.update {
+                        it.copy(
+                            connected = false,
+                            reverseAudio = false,
+                            errorRes = wifiErrorResLocked(),
+                            errorArgs = emptyList(),
+                        )
+                    }
+                }
+                RecoveryFailure.ParkWait -> {
+                    cancelRecoveryRetryLocked()
+                    wifiState.markWaiting()
+                    pendingRestart = null
+                    pendingRestartIsExplicit = false
+                    restartPending = false
+                    status.update {
+                        it.copy(
+                            connected = false,
+                            reverseAudio = false,
+                            errorRes = wifiErrorResLocked(),
+                            errorArgs = emptyList(),
+                        )
                     }
                 }
             }
         }
     }
 
-    fun stopCapture() {
-        val forwardToStop: ForwardLink?
+    /** 取消挂起的恢复退避重试（调用方持有 lifecycleLock） */
+    private fun cancelRecoveryRetryLocked() {
+        recoveryRetryGen++
+        recoveryRetryJob?.cancel()
+        recoveryRetryJob = null
+    }
+
+    /**
+     * 调度恢复期连接失败的退避重试（调用方持有 lifecycleLock）。
+     * 等待期间会话保持 parked；新的 onAvailable 或停止/新会话会取消并取代本任务。
+     */
+    private fun scheduleRecoveryRetryLocked(delayMs: Long) {
+        recoveryRetryJob?.cancel()
+        val gen = ++recoveryRetryGen
+        recoveryRetryJob = scope.launch(Dispatchers.IO) {
+            var waitMs = delayMs
+            while (true) {
+                try {
+                    delay(waitMs)
+                } catch (_: CancellationException) {
+                    return@launch
+                }
+                var done = false
+                synchronized(lifecycleLock) {
+                    if (gen != recoveryRetryGen || !hasNewCapture || activeParams == null ||
+                        pendingRestartIsExplicit || !wifiState.waitingForWifi
+                    ) {
+                        done = true
+                        return@synchronized
+                    }
+                    if (captureJob != null) {
+                        // 旧 captureJob 的 finally 还没收尾：稍后再确认，不能直接放弃重试
+                        waitMs = 50L
+                        return@synchronized
+                    }
+                    if (!wifiAvailableExcludingLocked(wifiState.lostNetworks)) {
+                        // 仍无可用 Wi-Fi：保持等待，由下一次 onAvailable 回调唤醒
+                        done = true
+                        return@synchronized
+                    }
+                    recoveryRetryJob = null
+                    val p = activeParams!!
+                    wifiState.beginConnectAttempt()
+                    doStartCapture(p)
+                    done = true
+                }
+                if (done) return@launch
+            }
+        }
+    }
+
+    /**
+     * 停止当前采集会话。
+     *
+     * @return 因停止而作废的显式重启排队 token（若存在）。该 token 已由
+     *   [CaptureService.startCapture] 分配但尚未启动（旧 captureJob 仍在收尾），
+     *   调用方需同步取消它，避免前台通知/会话状态永久停留在该 token。
+     */
+    fun stopCapture(): Long? {
+        var forwardToWake: ForwardLink? = null
+        var senderToWake: UdpSender? = null
+        var parkedToken: Long? = null
+        var parkedStop = false
+        var discardedExplicitToken: Long? = null
+        var reverseStopGeneration: Long? = null
         synchronized(lifecycleLock) {
+            val hadSession = hasNewCapture
+            if (captureJob == null && hadSession) {
+                parkedStop = true
+                parkedToken = activeParams?.sessionToken
+            }
+            if (pendingRestartIsExplicit) {
+                discardedExplicitToken = pendingRestart?.sessionToken
+            }
+            cancelRecoveryRetryLocked()
             pendingRestart = null
             pendingRestartIsExplicit = false
             activeParams = null
             restartPending = false
             hasNewCapture = false
-            wifiReconnectPending = false
+            wifiState.endSession()
             try { wifiLock?.release() } catch (_: Exception) {}
             wifiLock = null
+            // 停止动作绑定当前反向会话代次：旧任务 finally 收尾后新会话可能已拉起
+            // 播放，排队中的旧 reverse.stop() 不得误停新会话。
+            reverseStopGeneration = reverse.currentGeneration()
             // 不在这里把 captureJob 置空：旧任务的 finally 拆除完对象后才清空。
             // 提前置空会让下一次 startCapture 与旧收尾并行，旧 finally 会关掉
             // 新任务的 audioRecord/encoder/udpSender/audioPlayer。
             captureJob?.cancel()
             controlJob?.cancel()
-            // 保留 controlJob 引用到它自己的协程结束：onDestroy 需要 cancelAndJoin
-            // 它，才能确认没有线程还停在 jitter.reset() 的原生调用里。
-            // 只停本次要拆的实例；若随后 startCapture 拉起新链路，不能误停它
-            forwardToStop = activeForward
+            forwardToWake = activeForward
+            senderToWake = udpSender
         }
-        // 阻塞在 AudioRecord.read 里的采集线程只有 stop() 能唤醒；否则
-        // finally 的清理要等到下一次读返回，麦克风会一直开着。
-        forwardToStop?.stopRecord()
-        reverse.stop()
+        // 阻塞在 AudioRecord.read 里的采集线程只有 stop() 能唤醒；阻塞在反向
+        // socket receive 的协程只有关闭 socket 能唤醒。全部放到专用停止线程，
+        // 避免主线程（用户点停止 / onDestroy）被 HAL/JNI 阻塞导致 ANR。
+        val reverseGen = reverseStopGeneration
+        scheduleStopActions(
+            stopExecutor,
+            stopRecord = { forwardToWake?.stopRecord() },
+            closeSender = { senderToWake?.close() },
+            stopReverse = { reverse.stop(reverseGen) },
+        )
         status.update { it.copy(connected = false, reverseAudio = false) }
+        // 挂起等待 Wi-Fi 的会话没有 captureJob 会去走 finally → 直接结束前台会话，
+        // 并补齐完整终态（否则 isRunning 永久为 true、errorRes 残留，无法重新开始）。
+        if (parkedStop) {
+            var finish = false
+            synchronized(lifecycleLock) {
+                finish = captureJob == null && !hasNewCapture && activeParams == null
+                if (finish) status.update { it.afterSessionStopped() }
+            }
+            if (finish) parkedToken?.let { bridge.finishSession(it) }
+        }
+        return discardedExplicitToken
     }
 
     /** onDestroy 用：在 stopCapture 清空任务槽之前取一份待 join 的协程快照 */
@@ -346,60 +869,202 @@ internal class CaptureLifecycle(
         }
     }
 
-    /** 服务停机：关闭热循环专用执行器（shutdown 不打断进行中的任务） */
-    fun closeThreads() {
+    /**
+     * 服务停机：关闭热循环专用执行器（shutdown 不打断进行中的任务）。
+     * 返回停止线程上的收尾任务是否在超时内结束——`reverse.stop()` 会触达
+     * 原生 jitter，必须等它结束才允许 closeNative（否则 use-after-free）。
+     */
+    fun closeThreads(): Boolean {
         runCatching { micDispatcher.close() }
         runCatching { reverseRxDispatcher.close() }
         runCatching { reversePlayDispatcher.close() }
+        val exec = stopExecutor as? java.util.concurrent.ExecutorService
+            ?: return true
+        runCatching { exec.shutdown() }
+        return try {
+            exec.awaitTermination(500, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
     }
 
     /** 服务停机：归还反向链路的原生句柄（见 ReverseLink.closeNative） */
     fun closeNative() = reverse.closeNative()
 
-    /** 高级设置：反向（PC→手机）目标水位，运行时立即生效 */
+    /** 首页 → 采集设置：反向（PC→手机）目标水位，运行时立即生效 */
     fun setReverseWaterTargetMs(ms: Int) = reverse.setWaterTarget(ms)
 
     // ══════════════════════════════════════════════════════════
     // Wi-Fi 网络回调（由 CaptureService 转发）
     // ══════════════════════════════════════════════════════════
 
+    /** 调用方持有 lifecycleLock。排除已知丢失网络后是否还有可用 Wi-Fi。 */
+    private fun wifiAvailableExcludingLocked(lost: Set<Any>): Boolean =
+        bridge.isWifiAvailable(lost)
+
+    private fun wifiErrorResLocked(): Int =
+        if (wifiState.lastLossSwitched) R.string.status_network_switched else R.string.status_wifi_lost
+
     /**
-     * Wi-Fi 恢复：只有"断网等待中"才重建。回调线程不是主线程，
-     * restart 自带生命周期锁，可直接调用。
+     * 校验绑定：恢复期必须绑定到非丢失的新 Wi-Fi；与状态更新同锁。
+     * 测试会话体可通过它模拟连接成功（[sender] 为 null 时不写 udpSender）。
      */
-    fun onWifiAvailable(network: Network) {
-        if (!wifiReconnectPending) return
-        wifiReconnectPending = false
-        Log.i(TAG, "Wi-Fi 已恢复（$network），重建采集链路")
-        requestLinkRestart()
+    internal fun acceptConnection(boundNetwork: Any?, sender: UdpSender?): Boolean {
+        var accepted = false
+        synchronized(lifecycleLock) {
+            if (hasNewCapture) {
+                accepted = wifiState.onConnected(boundNetwork)
+                if (accepted) {
+                    if (sender != null) udpSender = sender
+                    cancelRecoveryRetryLocked()
+                }
+            }
+        }
+        return accepted
+    }
+
+    /**
+     * Wi-Fi 恢复：不再依赖一次性 pending 标志。只要处于恢复/等待态、或 sender
+     * 已关闭/绑定失效，且有可用 Wi-Fi 就重建；健康会话的重复 onAvailable 被忽略。
+     * 回调线程不是主线程，restart 自带生命周期锁，可直接调用。
+     *
+     * 决定重启、写 pendingRestart、取消 captureJob 与取消恢复定时器都在**同一个**
+     * lifecycleLock 临界区内完成：避免旧 captureJob 的 finally 在锁释放后先收尾成
+     * parked、而重启只挂起在 pendingRestart 上无人消费（会话永久卡死）。
+     */
+    fun onWifiAvailable(network: Network) = handleWifiAvailable(network)
+
+    internal fun handleWifiAvailable(network: Any) {
+        var needRestart = false
+        var forwardToWake: ForwardLink? = null
+        var senderToWake: UdpSender? = null
+        var parkNow = false
+        synchronized(lifecycleLock) {
+            val sender = udpSender
+            val linkHealthy = sender != null && !sender.isClosed &&
+                sender.boundNetwork == wifiState.sessionNetwork
+            val action = wifiState.onAvailable(
+                network,
+                linkHealthy,
+                isAvailable = { lost -> wifiAvailableExcludingLocked(lost) },
+            )
+            if (action == WifiAction.RESTART && hasNewCapture && activeParams != null) {
+                when {
+                    captureJob == null -> {
+                        // 挂起等待 Wi-Fi 或旧 finally 已收尾：锁内直接重建
+                        needRestart = requestLinkRestartLocked { f, s ->
+                            forwardToWake = f
+                            senderToWake = s
+                        }
+                    }
+                    wifiState.waitingForWifi || wifiState.bound || !wifiState.recoveryActive -> {
+                        needRestart = requestLinkRestartLocked { f, s ->
+                            forwardToWake = f
+                            senderToWake = s
+                        }
+                    }
+                    // 否则：恢复期连接/重启已在途，connect 失败后会重新检查可用网络
+                }
+            } else if (action == WifiAction.PARK_WAIT && hasNewCapture && activeParams != null) {
+                // 已绑定但 sender 已失效且当前无可用 Wi-Fi：与 onWifiLost 一样进入等待
+                cancelRecoveryRetryLocked()
+                wifiState.markWaiting()
+                parkNow = true
+                forwardToWake = activeForward
+                senderToWake = udpSender
+                status.update {
+                    it.copy(
+                        connected = false,
+                        reverseAudio = false,
+                        errorRes = wifiErrorResLocked(),
+                        errorArgs = emptyList(),
+                    )
+                }
+                if (captureJob != null && !pendingRestartIsExplicit) {
+                    pendingRestart = null
+                    pendingRestartIsExplicit = false
+                    restartPending = false
+                    captureJob?.cancel()
+                }
+            }
+        }
+        if ((parkNow || needRestart) && (forwardToWake != null || senderToWake != null)) {
+            scheduleStopActions(
+                stopExecutor,
+                stopRecord = { forwardToWake?.stopRecord() },
+                closeSender = { senderToWake?.close() },
+            )
+        }
+        if (needRestart) {
+            logInfo("Wi-Fi 已恢复（$network），重建采集链路")
+        }
     }
 
     /**
      * 绑定的 Wi-Fi 丢失：立即关闭 socket，既不空转发送，也杜绝等待期间
-     * 未显式绑定的包被系统默认路由（蜂窝）接走；等 onAvailable 再重建。
+     * 未显式绑定的包被系统默认路由（蜂窝）接走。
+     * * 还有其他可用 Wi-Fi → 排队重建（排除丢失网络）；
+     * * 没有任何 Wi-Fi → 停止采集并释放锁，挂起等待（onWifiAvailable 恢复）。
      */
-    fun onWifiLost(network: Network) {
-        if (!hasNewCapture) return
-        val sender = udpSender
-        // 已建会话时只关心它实际绑定的网络；sender 为 null（connect 进行中）
-        // 时无法比对，按断网处理，避免错过重连时机。
-        if (sender != null && sender.boundNetwork != network) return
-        // onAvailable 可能先于 onLost 到达（快速重连/网络换代）：若已经有
-        // 新 Wi-Fi 在线就无需等待，直接重建。先置位再拆 socket，避免控制环
-        // 在这段窗口里用通用“已断开”覆盖 Wi-Fi 专属提示。
-        val hasWifiNow = WifiNetworkBinder.currentNetwork() != null
-        wifiReconnectPending = !hasWifiNow
-        Log.w(TAG, if (hasWifiNow) "Wi-Fi 网络已切换，重建采集链路" else "Wi-Fi 网络丢失，关闭 UDP 会话并等待恢复")
-        try { sender?.close() } catch (_: Exception) {}
-        status.update {
-            it.copy(
-                connected = false,
-                reverseAudio = false,
-                errorRes = if (hasWifiNow) R.string.status_network_switched else R.string.status_wifi_lost,
-                errorArgs = emptyList(),
+    fun onWifiLost(network: Network) = handleWifiLost(network)
+
+    internal fun handleWifiLost(network: Any) {
+        var action = WifiAction.NONE
+        var forwardToWake: ForwardLink? = null
+        var senderToWake: UdpSender? = null
+        synchronized(lifecycleLock) {
+            action = wifiState.markLost(network) { lost -> wifiAvailableExcludingLocked(lost) }
+            if (action == WifiAction.NONE) return
+            val statusRes = wifiErrorResLocked()
+            forwardToWake = activeForward
+            senderToWake = udpSender
+            // 先置位状态，避免控制环在这段窗口里用通用“已断开”覆盖 Wi-Fi 专属提示。
+            status.update {
+                it.copy(
+                    connected = false,
+                    reverseAudio = false,
+                    errorRes = statusRes,
+                    errorArgs = emptyList(),
+                )
+            }
+            when (action) {
+                WifiAction.PARK_WAIT -> {
+                    cancelRecoveryRetryLocked()
+                    if (!pendingRestartIsExplicit) {
+                        wifiState.markWaiting()
+                        pendingRestart = null
+                        pendingRestartIsExplicit = false
+                        restartPending = false
+                        captureJob?.cancel()
+                    }
+                }
+                WifiAction.RESTART -> {
+                    // 持锁直接走同一套重启决策（含挂起态直接启动 / 排队并取消
+                    // captureJob / 取消恢复定时器），不再锁外二次入口留窗口。
+                    requestLinkRestartLocked { f, s ->
+                        forwardToWake = f
+                        senderToWake = s
+                    }
+                }
+                else -> {}
+            }
+        }
+        logWarn(
+            when (action) {
+                WifiAction.RESTART -> "Wi-Fi 网络已切换，重建采集链路"
+                WifiAction.PARK_WAIT -> "Wi-Fi 网络丢失，暂停采集并等待恢复"
+                else -> "Wi-Fi 回调已忽略"
+            },
+            null,
+        )
+        if (forwardToWake != null || senderToWake != null) {
+            scheduleStopActions(
+                stopExecutor,
+                stopRecord = { forwardToWake?.stopRecord() },
+                closeSender = { senderToWake?.close() },
             )
         }
-        if (hasWifiNow) requestLinkRestart()
     }
 
     // ══════════════════════════════════════════════════════════
@@ -414,15 +1079,22 @@ internal class CaptureLifecycle(
                 errorArgs = args.toList(),
             )
         }
-        hasNewCapture = false
-        service.stopSelf()
+        synchronized(lifecycleLock) {
+            hasNewCapture = false
+            wifiState.endSession()
+        }
+        // 不在此直接 stopSelf：由 captureJob finally 完成拆除后经 finishSession(token)
+        // 统一停前台通知/服务，避免旧会话误停新会话。
     }
 
     override fun onCaptureStalled() {
         status.update {
             it.copy(errorRes = R.string.error_mic_read, errorArgs = emptyList())
         }
-        hasNewCapture = false
+        synchronized(lifecycleLock) {
+            hasNewCapture = false
+            wifiState.endSession()
+        }
     }
 
     /**
@@ -431,26 +1103,97 @@ internal class CaptureLifecycle(
      * 复用 `startCapture` 已有的 restart 通道：置 `pendingRestart` 后取消当前任务，
      * `doStartCapture` 的 finally 会以**同一套参数**重新起一条采集链。
      * 码率取当前 Prefs（用户可能在触发重建的同一时刻也改了码率）。
+     *
+     * 取消后立即唤醒阻塞中的采集/接收：`stopRecord()` 打断 HAL 暂停供数时的
+     * `AudioRecord.read(READ_BLOCKING)`，`close()` 关闭 socket 唤醒反向 receive；
+     * 否则重启入口会永久卡住并继续持有旧 AudioRecord/WakeLock/WifiLock。
      */
-    override fun requestLinkRestart(): Boolean = synchronized(lifecycleLock) {
-        if (restartPending) return@synchronized false
-        restartPending = true
-        // 与 stopCapture 串行，防止 stop 清空后又被旧采集线程排入重启。
-        if (pendingRestart == null && hasNewCapture) {
-            val p = activeParams
-            if (p != null) {
-                pendingRestart = p.copy(
-                    testTone = Prefs.testToneMode,
-                )
-                pendingRestartIsExplicit = false
-                captureJob?.cancel()
+    override fun requestLinkRestart(): Boolean {
+        var forwardToWake: ForwardLink? = null
+        var senderToWake: UdpSender? = null
+        val result = synchronized(lifecycleLock) {
+            requestLinkRestartLocked { f, s ->
+                forwardToWake = f
+                senderToWake = s
             }
         }
-        true
+        if (forwardToWake != null || senderToWake != null) {
+            scheduleStopActions(
+                stopExecutor,
+                stopRecord = { forwardToWake?.stopRecord() },
+                closeSender = { senderToWake?.close() },
+            )
+        }
+        return result
+    }
+
+    /**
+     * 持锁请求重建采集链路（调用方持有 lifecycleLock）。返回 false 表示已有重启
+     * 在途或当前没有可重建的会话。
+     *
+     * * 会话已挂起（captureJob == null，如等待 Wi-Fi 或旧 finally 已收尾）：锁内
+     *   直接 `doStartCapture`，绝不停留在没有消费者会取走的 pendingRestart 上；
+     * * 否则写 pendingRestart/restartPending、取消 captureJob，由其 finally 收尾后
+     *   以同一套参数重建；
+     * * 仅在重启确实排队或已启动后才取消恢复退避定时器（cancelRecoveryRetryLocked）。
+     */
+    private fun requestLinkRestartLocked(
+        onWake: (ForwardLink?, UdpSender?) -> Unit,
+    ): Boolean {
+        if (restartPending) return false
+        val p = activeParams
+        if (!hasNewCapture || p == null) return false
+        cancelRecoveryRetryLocked()
+        if (captureJob == null) {
+            // 先记下旧对象（挂起态通常已是 null），再安装新链路，避免把新对象交给停止动作
+            onWake(activeForward, udpSender)
+            pendingRestart = null
+            pendingRestartIsExplicit = false
+            restartPending = false
+            doStartCapture(p)
+            return true
+        }
+        // 与 stopCapture 串行，防止 stop 清空后又被旧采集线程排入重启。
+        if (pendingRestart == null) {
+            pendingRestart = p.copy(testTone = Prefs.testToneMode)
+            pendingRestartIsExplicit = false
+        }
+        restartPending = true
+        onWake(activeForward, udpSender)
+        captureJob?.cancel()
+        return true
     }
 
     override fun ensurePlayer(voiceMode: Boolean, sessionId: Int) {
         reverse.ensurePlayer(voiceMode, sessionId)
+    }
+
+    override fun runDiagnostic(block: () -> Unit) {
+        scope.launch(Dispatchers.Default) { runCatching(block) }
+    }
+}
+
+/**
+ * 停止/唤醒动作串行派发：默认放到后台单线程执行，避免阻塞主线程；
+ * 顺序固定：stopRecord → closeSender → stopReverse。
+ * 执行器已关闭（服务停机收尾之后）时直接忽略：此时协程 finally 已完成拆除，
+ * 不能在内联执行里再次触达已归还的原生句柄。
+ */
+internal fun scheduleStopActions(
+    executor: Executor,
+    stopRecord: () -> Unit,
+    closeSender: () -> Unit,
+    stopReverse: (() -> Unit)? = null,
+) {
+    val task = Runnable {
+        runCatching { stopRecord() }
+        runCatching { closeSender() }
+        stopReverse?.let { runCatching { it() } }
+    }
+    try {
+        executor.execute(task)
+    } catch (_: RejectedExecutionException) {
+        // 停机阶段：不再调度
     }
 }
 

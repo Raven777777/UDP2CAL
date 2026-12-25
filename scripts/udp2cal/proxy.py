@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -15,17 +16,36 @@ from typing import List, Optional, Tuple
 from . import config
 
 _REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+_HOST_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|"
+    r"\[[0-9A-Fa-f:.]+\])$"
+)
+
+
+def _valid_host(host: str) -> bool:
+    return bool(host) and len(host) <= 253 and bool(_HOST_RE.match(host))
+
+
+def _valid_port(port: int) -> bool:
+    return 1 <= port <= 65535
 
 
 def _redact_url_credentials(value: str) -> str:
-    """从 URL 日志中删除 userinfo，避免代理/PAC 密码落盘。"""
-    scheme, separator, rest = value.partition("://")
-    if not separator:
-        return value
-    authority, slash, suffix = rest.partition("/")
+    """从 URL 日志中删除 userinfo、query 与 fragment，避免密码/token 落盘。
+
+    只保留 `scheme://host[:port]`；无可识别 scheme 时也砍掉 `?`/`#` 之后内容。
+    """
+    text = (value or "").strip()
+    if not text:
+        return text
+    if "://" not in text:
+        return re.split(r"[?#]", text, maxsplit=1)[0] or "(已隐藏)"
+    scheme, _, rest = text.partition("://")
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     if "@" in authority:
         authority = authority.rsplit("@", 1)[1]
-    return "{}://{}{}{}".format(scheme, authority, slash, suffix)
+    return "{}://{}".format(scheme, authority)
 
 
 
@@ -45,11 +65,43 @@ class ProxyInfo:
         return "{} (来源: {})".format(self.url, self.source)
 
 
+def _parse_host_port(text: str) -> Optional[Tuple[str, int]]:
+    """解析 [http(s)://]host:port，拒绝认证信息、非法主机字符与越界端口。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if "://" in text:
+        scheme, _, text = text.partition("://")
+        if scheme.strip().lower() not in ("http", "https"):
+            return None
+    if text.startswith("//"):
+        text = text[2:]
+    if "@" in text or not text:
+        return None
+    text = text.rstrip("/")
+    if not text or any(char.isspace() for char in text):
+        return None
+    if ":" not in text:
+        return None
+    host, _, port_text = text.rpartition(":")
+    host = host.strip() or "127.0.0.1"
+    if not _valid_host(host):
+        return None
+    try:
+        port = int(port_text)
+    except ValueError:
+        return None
+    if not _valid_port(port):
+        return None
+    return host, port
+
+
 def _parse_server(value: str) -> Optional[Tuple[str, int]]:
     """解析注册表 ProxyServer 字段。
 
-    支持两种格式：
+    支持以下格式：
         "127.0.0.1:10808"
+        "http://127.0.0.1:10808"
         "http=127.0.0.1:10808;https=127.0.0.1:10808"
     """
     if not value:
@@ -64,13 +116,9 @@ def _parse_server(value: str) -> Optional[Tuple[str, int]]:
                 break
         elif candidate is None:
             candidate = entry
-    if not candidate or "@" in candidate or ":" not in candidate:
+    if not candidate:
         return None
-    host, _, port_text = candidate.rpartition(":")
-    try:
-        return host.strip() or "127.0.0.1", int(port_text)
-    except ValueError:
-        return None
+    return _parse_host_port(candidate)
 
 
 def from_registry() -> Optional[ProxyInfo]:
@@ -109,23 +157,10 @@ def from_env() -> Optional[ProxyInfo]:
         raw = os.environ.get(key)
         if not raw:
             continue
-        text = raw.strip()
-        scheme = ""
-        if "://" in text:
-            scheme, _, text = text.partition("://")
-            scheme = scheme.strip().lower()
-        if scheme and scheme not in ("http", "https"):
-            continue  # 只支持 HTTP(S) 代理，socks 等直接跳过
-        text = text.rstrip("/")
-        if "@" in text:  # 不支持带认证信息的代理，跳过
+        parsed = _parse_host_port(raw.strip())
+        if parsed is None:
             continue
-        if ":" not in text:
-            continue
-        host, _, port_text = text.rpartition(":")
-        try:
-            return ProxyInfo(host=host or "127.0.0.1", port=int(port_text), source="环境变量 {}".format(key))
-        except ValueError:
-            continue
+        return ProxyInfo(host=parsed[0], port=parsed[1], source="环境变量 {}".format(key))
     return None
 
 
@@ -173,13 +208,14 @@ def parse_manual(text: str) -> Optional[ProxyInfo]:
     if "@" in text:  # 不支持认证信息，避免凭证进入日志或 -D 参数
         return None
     text = text.rstrip("/")
+    if not text or any(char.isspace() for char in text):
+        return None
     if ":" not in text:
         text = text + ":1080"
-    host, _, port_text = text.rpartition(":")
-    try:
-        return ProxyInfo(host=host or "127.0.0.1", port=int(port_text), source="命令行指定")
-    except ValueError:
+    parsed = _parse_host_port(text)
+    if parsed is None:
         return None
+    return ProxyInfo(host=parsed[0], port=parsed[1], source="命令行指定")
 
 
 def resolve(mode: str, logger) -> Optional[ProxyInfo]:
@@ -216,18 +252,19 @@ def resolve(mode: str, logger) -> Optional[ProxyInfo]:
 def jvm_args(proxy: Optional[ProxyInfo]) -> List[str]:
     """Gradle / JVM 使用的代理参数。
 
-    注意 nonProxyHosts 的值里含 '|'：在 Windows 上这些参数会被写进 GRADLE_OPTS，
-    再由 gradlew.bat 在 cmd 里展开，未加引号时 '|' 会被 cmd 当成管道符，
-    于是出现 "'127.0.0.1' 不是内部或外部命令"。
-    因此整条参数必须带引号。
+    这些参数会写进 GRADLE_OPTS，由 gradlew.bat 在 cmd 中解析；值里的 `|`、`&`
+    等元字符可能被当成命令分隔符，因此每条 -D 都整条加双引号。
     """
     if proxy is None:
         return []
+    # 防御性再校验：ProxyInfo 也可能由调用方直接构造
+    if not _valid_host(proxy.host) or not _valid_port(proxy.port):
+        return []
     return [
-        "-Dhttp.proxyHost={}".format(proxy.host),
-        "-Dhttp.proxyPort={}".format(proxy.port),
-        "-Dhttps.proxyHost={}".format(proxy.host),
-        "-Dhttps.proxyPort={}".format(proxy.port),
+        '"-Dhttp.proxyHost={}"'.format(proxy.host),
+        '"-Dhttp.proxyPort={}"'.format(proxy.port),
+        '"-Dhttps.proxyHost={}"'.format(proxy.host),
+        '"-Dhttps.proxyPort={}"'.format(proxy.port),
         '"-Dhttp.nonProxyHosts=localhost|127.0.0.1|::1"',
     ]
 

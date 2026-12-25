@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -14,6 +15,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -24,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
@@ -120,7 +123,16 @@ internal fun SettingSwitchRow(
 ) {
     val haptic = LocalHapticFeedback.current
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().toggleable(
+            value = checked,
+            enabled = enabled,
+            role = Role.Switch,
+            onValueChange = {
+                // 切换开关也给一次触感反馈（与滑块档位一致）
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCheckedChange(it)
+            }
+        ),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -130,13 +142,11 @@ internal fun SettingSwitchRow(
             color = if (enabled) titleColor else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
             modifier = Modifier.weight(1f).padding(end = 12.dp)
         )
+        // 整行已由 toggleable 处理点击与无障碍语义；Switch 只负责显示状态，
+        // onCheckedChange = null 避免点击开关时切换两次/抢占整行语义。
         Switch(
             checked = checked,
-            onCheckedChange = {
-                // 切换开关也给一次触感反馈（与滑块档位一致）
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCheckedChange(it)
-            },
+            onCheckedChange = null,
             enabled = enabled
         )
     }
@@ -154,7 +164,8 @@ internal fun ValueSlider(
     valueRange: ClosedFloatingPointRange<Float>,
     modifier: Modifier = Modifier,
     valueText: String? = null,
-    steps: Int = 0
+    steps: Int = 0,
+    onValueChangeFinished: (() -> Unit)? = null
 ) {
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         SliderLabelRow(label, valueText)
@@ -163,6 +174,7 @@ internal fun ValueSlider(
             onValueChange = onValueChange,
             valueRange = valueRange,
             steps = steps,
+            onValueChangeFinished = onValueChangeFinished,
             modifier = Modifier.fillMaxWidth()
         )
     }
@@ -181,10 +193,15 @@ internal fun StepSlider(
     onValueChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
     valueText: String? = null,
-    fallbackIndex: Int = values.lastIndex
+    fallbackIndex: Int = values.lastIndex,
+    onValueChangeFinished: (() -> Unit)? = null
 ) {
     val lastIdx = values.lastIndex
     val idx = values.indexOf(value).takeIf { it >= 0 } ?: fallbackIndex.coerceIn(0, lastIdx)
+    // 已上报给调用方的档位：同一帧内先跨档再拖回旧档时，只比较 recomposition 的 idx
+    // 会漏报，导致调用方状态停在错误档位（语言滑块松手会提交旧语言）。
+    var reportedIdx by remember { mutableIntStateOf(idx) }
+    SideEffect { reportedIdx = idx }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         SliderLabelRow(label, valueText)
@@ -192,10 +209,14 @@ internal fun StepSlider(
             value = idx.toFloat(),
             onValueChange = { v ->
                 val i = v.roundToInt().coerceIn(0, lastIdx)
-                if (i != idx) onValueChange(values[i])
+                if (i != reportedIdx) {
+                    reportedIdx = i
+                    onValueChange(values[i])
+                }
             },
             valueRange = 0f..lastIdx.toFloat(),
             steps = (values.size - 2).coerceAtLeast(0),
+            onValueChangeFinished = onValueChangeFinished,
             modifier = Modifier.fillMaxWidth()
         )
         Row(
@@ -224,7 +245,8 @@ internal fun HapticSlider(
     onValueChange: (Float) -> Unit,
     valueRange: ClosedFloatingPointRange<Float>,
     modifier: Modifier = Modifier,
-    steps: Int = 0
+    steps: Int = 0,
+    onValueChangeFinished: (() -> Unit)? = null
 ) {
     val haptic = LocalHapticFeedback.current
     var lastTick by remember { mutableIntStateOf(value.roundToInt()) }
@@ -240,6 +262,7 @@ internal fun HapticSlider(
         },
         valueRange = valueRange,
         steps = steps,
+        onValueChangeFinished = onValueChangeFinished,
         modifier = modifier
     )
 }

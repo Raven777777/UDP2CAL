@@ -8,6 +8,160 @@ import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.util.Log
 
+/** 播放头累计状态：raw 是 AudioTrack 的 32 位回绕计数，frames 是展开后的累计帧数。 */
+internal data class PlaybackHeadState(
+    val headRaw: Int = 0,
+    val headFrames: Long = 0L,
+)
+
+/**
+ * 用最新一次 raw 播放头推进累计帧数（纯逻辑，便于 JVM 单测）。
+ *
+ * 差值按 32 位补码模运算：`0x7FFFFFFF → 0x80000000` 增量为 1，
+ * `0xFFFFFFFF → 1` 增量为 2。raw 暂时回退/不变（delta <= 0）时不推进，
+ * 但记录新的 raw，使随后回到原值时只补回真实增量。
+ */
+internal fun advancePlaybackHead(state: PlaybackHeadState, raw: Int): PlaybackHeadState {
+    val delta = raw - state.headRaw
+    return if (delta > 0) {
+        PlaybackHeadState(headRaw = raw, headFrames = state.headFrames + delta.toLong())
+    } else {
+        PlaybackHeadState(headRaw = raw, headFrames = state.headFrames)
+    }
+}
+
+/** AudioManager 路由读写的可注入抽象（JVM 单测用假实现验证所有权状态机） */
+internal interface AudioRoutePort {
+    var mode: Int
+    var speakerphoneOn: Boolean
+}
+
+private class AudioManagerRoutePort(private val am: AudioManager) : AudioRoutePort {
+    override var mode: Int
+        get() = am.mode
+        set(value) {
+            am.mode = value
+        }
+
+    @Suppress("DEPRECATION")
+    override var speakerphoneOn: Boolean
+        get() = am.isSpeakerphoneOn
+        set(value) {
+            am.isSpeakerphoneOn = value
+        }
+}
+
+/**
+ * 进程级音频路由所有权控制器。
+ *
+ * 同一时刻可能有多个 [AudioPlayer]：旧会话的播放协程卡在 AudioTrack.write >1 s，
+ * teardown 把它的 player 交给 DeferredStopper 延后 stop()，新会话已经创建并启动
+ * 新 player。若每个 player 各自保存 start() 前快照并恢复：
+ * * 新 player 捕获到的是旧 player 留下的 `MODE_IN_COMMUNICATION` 而非进入应用前状态；
+ * * 旧 player 迟到的 stop() 会恢复它自己的旧快照，破坏新 player 的语音路由/AEC；
+ * * 新 player stop() 又把被污染的 `IN_COMMUNICATION` 当原状态恢复，应用退出后残留。
+ *
+ * 这里用引用计数（活跃 owner 集合）+ 首次激活基线快照：
+ * * 仅第一个激活 owner 捕获原始路由（进入应用前状态）；
+ * * 后续 owner 只复用该基线并重新应用目标路由，不覆盖基线；
+ * * 只有最后一个 owner 释放时才恢复原始路由（且当前值仍等于本控制器最后一次
+ *   设置的值才恢复，避免覆盖外部新设置）。
+ */
+internal class AudioRouteController {
+    private val lock = Any()
+    private val owners = mutableSetOf<Any>()
+    private var baselineValid = false
+    private var baselineMode = AudioManager.MODE_NORMAL
+    private var baselineSpeakerphone = false
+    private var appliedValid = false
+    private var appliedMode = AudioManager.MODE_NORMAL
+    private var appliedSpeakerphone = false
+
+    /** 语音模式激活：首次 owner 捕获基线，所有 owner 共用；应用 VOICE_COMMUNICATION/听筒 */
+    fun acquireVoice(owner: Any, port: AudioRoutePort?) {
+        synchronized(lock) {
+            if (!baselineValid) captureBaselineLocked(port)
+            owners.add(owner)
+            applyLocked(port, AudioManager.MODE_IN_COMMUNICATION, earpiece = true)
+        }
+    }
+
+    /** VOICE_COMMUNICATION 不可用回退 MEDIA：保持 owner 不变，路由切到 NORMAL/扬声器 */
+    fun fallbackToMedia(owner: Any, port: AudioRoutePort?) {
+        synchronized(lock) {
+            if (owner !in owners) return
+            applyLocked(port, AudioManager.MODE_NORMAL, earpiece = false)
+        }
+    }
+
+    /** 释放 owner；仅最后一个 owner 释放时恢复首次激活前捕获的原始路由 */
+    fun release(owner: Any, port: AudioRoutePort?) {
+        synchronized(lock) {
+            if (!owners.remove(owner)) return
+            if (owners.isNotEmpty()) return
+            restoreBaselineLocked(port)
+        }
+    }
+
+    internal fun activeOwnerCount(): Int = synchronized(lock) { owners.size }
+
+    private fun captureBaselineLocked(port: AudioRoutePort?) {
+        baselineValid = false
+        if (port == null) return
+        try {
+            baselineMode = port.mode
+            baselineSpeakerphone = port.speakerphoneOn
+            baselineValid = true
+        } catch (_: Exception) {
+            baselineValid = false
+        }
+    }
+
+    private fun applyLocked(port: AudioRoutePort?, mode: Int, earpiece: Boolean) {
+        if (port == null) {
+            appliedValid = false
+            return
+        }
+        try {
+            port.mode = mode
+            port.speakerphoneOn = !earpiece
+            appliedMode = mode
+            appliedSpeakerphone = !earpiece
+            appliedValid = true
+        } catch (_: Exception) {
+            appliedValid = false
+        }
+    }
+
+    private fun restoreBaselineLocked(port: AudioRoutePort?) {
+        val canRestore = baselineValid && port != null && (
+            !appliedValid ||
+                (safeMode(port) == appliedMode && safeSpeakerphone(port) == appliedSpeakerphone)
+            )
+        if (canRestore) {
+            try {
+                port!!.mode = baselineMode
+                port.speakerphoneOn = baselineSpeakerphone
+            } catch (_: Exception) {
+            }
+        }
+        baselineValid = false
+        appliedValid = false
+    }
+
+    private fun safeMode(port: AudioRoutePort): Int? = try {
+        port.mode
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun safeSpeakerphone(port: AudioRoutePort): Boolean? = try {
+        port.speakerphoneOn
+    } catch (_: Exception) {
+        null
+    }
+}
+
 /**
  * 反向音频播放器（v3）
  *
@@ -19,12 +173,20 @@ import android.util.Log
  * 固定 48 kHz 立体声：设备若需要其它采样率，由系统混音器重采样，
  * 媒体时间线仍然是 48 kHz，因此播放头换算保持 1:1。
  */
-class AudioPlayer(private val context: Context) {
+class AudioPlayer internal constructor(
+    private val context: Context?,
+    private val routeController: AudioRouteController,
+) {
+    constructor(context: Context) : this(context, sharedRouteController)
+
     companion object {
         private const val TAG = "AudioPlayer"
         private const val SAMPLE_RATE = Udp2CalProtocol.OPUS_SAMPLE_RATE
         private const val CHANNELS = 2
         private const val BYTES_PER_SAMPLE = 2
+
+        /** 进程级共享路由控制器：跨旧/新 AudioPlayer 实例维持单一基线 */
+        private val sharedRouteController = AudioRouteController()
 
         /**
          * 输出缓冲：**最小可行值**。
@@ -38,7 +200,7 @@ class AudioPlayer(private val context: Context) {
     }
 
     @Volatile private var audioTrack: AudioTrack? = null
-    private var audioManager: AudioManager? = null
+    @Volatile private var routePort: AudioRoutePort? = null
 
     /**
      * AudioTrack 的访问互斥。
@@ -66,11 +228,8 @@ class AudioPlayer(private val context: Context) {
     /** stop() 之后置位：会话已收尾，recover() 不得再重建 track（否则无人释放）。 */
     @Volatile private var stopped: Boolean = false
 
-    /** start() 前的路由快照；stop() 只恢复本次确实改过的部分 */
-    private var savedAudioMode: Int = AudioManager.MODE_NORMAL
-    private var savedSpeakerphone: Boolean = false
-    private var routeSnapshotValid: Boolean = false
-    private var routeChanged: Boolean = false
+    /** 本 player 在共享路由控制器里的所有权 token */
+    private val routeOwner = Any()
 
     fun start(audioSessionId: Int = 0, voiceMode: Boolean = true): Boolean {
         // 与 writeBlocking/flush/stop 互斥：recover() 的重建不能被并发的
@@ -82,19 +241,9 @@ class AudioPlayer(private val context: Context) {
         // start 执行期间）置位的标记吞掉。新建实例初值即 false，无需复位。
         startedVoiceMode = voiceMode
         startedSessionId = audioSessionId
-        audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        routeChanged = false
-        routeSnapshotValid = false
-        try {
-            audioManager?.let {
-                savedAudioMode = it.mode
-                @Suppress("DEPRECATION")
-                savedSpeakerphone = it.isSpeakerphoneOn
-                routeSnapshotValid = true
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "读取音频路由失败", e)
-        }
+        val am = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val port = am?.let { AudioManagerRoutePort(it) }
+        routePort = port
 
         val minBufSize = AudioTrack.getMinBufferSize(
             SAMPLE_RATE,
@@ -109,10 +258,15 @@ class AudioPlayer(private val context: Context) {
         headRaw = 0
         headFrames = 0
 
-        // 语音模式：VOICE_COMMUNICATION + 听筒路由（启用 AEC 管线）
+        // 语音模式：VOICE_COMMUNICATION + 听筒路由（共享控制器仅首次激活捕获原始状态）
         // 音乐模式：MEDIA + 默认扬声器（不改变音频路由，避免干扰 AudioRecord）
         Log.i(TAG, if (voiceMode) "AudioPlayer 语音模式" else "AudioPlayer 音乐模式")
-        if (voiceMode) routeToEarpiece(true) else isVoiceCommActive = false
+        if (voiceMode) {
+            routeController.acquireVoice(routeOwner, port)
+        } else {
+            isVoiceCommActive = false
+            routeController.release(routeOwner, port)
+        }
         var ok = tryCreateTrack(
             if (voiceMode) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA,
             if (voiceMode) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC,
@@ -122,14 +276,14 @@ class AudioPlayer(private val context: Context) {
         if (!ok && voiceMode) {
             Log.w(TAG, "VOICE_COMMUNICATION 不可用，回退到 MEDIA")
             isVoiceCommActive = false
-            routeToEarpiece(false)
+            routeController.fallbackToMedia(routeOwner, port)
             ok = tryCreateTrack(
                 AudioAttributes.USAGE_MEDIA, AudioAttributes.CONTENT_TYPE_MUSIC, 0, finalBufSize
             )
         }
         if (!ok) {
             Log.e(TAG, "AudioTrack 创建彻底失败")
-            restoreAudioRoute()
+            routeController.release(routeOwner, port)
             return false
         }
 
@@ -139,7 +293,7 @@ class AudioPlayer(private val context: Context) {
             Log.e(TAG, "AudioTrack.play() 失败", e)
             audioTrack?.release()
             audioTrack = null
-            restoreAudioRoute()
+            routeController.release(routeOwner, port)
             return false
         }
 
@@ -253,9 +407,9 @@ class AudioPlayer(private val context: Context) {
             } catch (_: Exception) {
                 headRaw
             }
-            val delta = raw - headRaw
-            headRaw = raw
-            if (delta > 0) headFrames += delta.toLong()
+            val next = advancePlaybackHead(PlaybackHeadState(headRaw, headFrames), raw)
+            headRaw = next.headRaw
+            headFrames = next.headFrames
             headFrames
         }
     }
@@ -337,7 +491,7 @@ class AudioPlayer(private val context: Context) {
         }
     }
 
-    /** 释放当前 track 并复位计数/路由；调用方必须已持有 trackLock。 */
+    /** 释放当前 track 并复位计数；路由归还共享控制器（仅最后 owner 会恢复基线） */
     private fun releaseTrackLocked() {
         try { audioTrack?.pause() } catch (_: Exception) {}
         try { audioTrack?.flush() } catch (_: Exception) {}
@@ -347,38 +501,6 @@ class AudioPlayer(private val context: Context) {
         headRaw = 0
         headFrames = 0
         writtenFrames = 0
-        // 与 start() 同一把锁：否则 teardown 的 stop() 会在 recover() 的
-        // start() 之后才恢复旧路由，把刚建立的语音路由覆盖掉。
-        restoreAudioRoute()
-    }
-
-    /**
-     * start() 前的路由快照。只恢复本次真的改过的值：音乐模式从不碰路由，
-     * stop() 不能反过来强行把系统切到扬声器。
-     */
-    private fun restoreAudioRoute() {
-        if (!routeChanged) return
-        routeChanged = false
-        if (!routeSnapshotValid) return
-        try {
-            audioManager?.mode = savedAudioMode
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = savedSpeakerphone
-        } catch (e: Exception) {
-            Log.w(TAG, "恢复音频路由失败", e)
-        }
-    }
-
-    private fun routeToEarpiece(toEarpiece: Boolean) {
-        if (audioManager == null) return
-        routeChanged = true
-        try {
-            audioManager?.mode =
-                if (toEarpiece) AudioManager.MODE_IN_COMMUNICATION else AudioManager.MODE_NORMAL
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = !toEarpiece
-        } catch (e: Exception) {
-            Log.w(TAG, "路由设置失败", e)
-        }
+        routeController.release(routeOwner, routePort)
     }
 }

@@ -6,17 +6,19 @@
 use crate::logf;
 use crate::protocol;
 use crate::session::Session;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// 音频电平（dBFS），解码线程每 100 ms 更新一次
 pub(crate) static AUDIO_LEVEL_DB: AtomicU32 = AtomicU32::new((-60.0f32).to_bits());
 
-/// 总延迟估算（ms）：`now − 播放头那一帧到达本机的时刻 + 声卡自报延迟`。
+/// 总延迟估算（ms）：`now − audible_ts` 对应帧到达本机的时刻。
 ///
 /// 口径说明：这是接收端**唯一**能在本地测到的延迟——发送端采集到发包、
 /// 以及单程网络时延，在没有跨设备时钟的情况下无法测出，不计入。
-/// 它等于"此刻正在从音箱出来的那个样本，是多久以前到达网卡的"，
-/// 也就是缓冲水位 + 声卡缓冲的真实合并值（比水位更接近听感延迟）。
+/// `audible_ts` 已经扣掉了 PCM 环与声卡排队对应的媒体量，因此
+/// `now − arrival(audible_ts)` 本身（即缓冲水位 + 声卡缓冲的合并值）
+/// 就是听感延迟，**不再叠加** `DEVICE_LATENCY_MS`（旧公式会把声卡等待
+/// 算两遍）。
 pub(crate) static LATENCY_MS: AtomicU32 = AtomicU32::new(0);
 /// 声卡自报的缓冲延迟（ms），供 UI/日志解释"总延迟"的构成
 pub(crate) static DEVICE_LATENCY_MS: AtomicU32 = AtomicU32::new(0);

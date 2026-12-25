@@ -54,6 +54,59 @@ class RustInfo:
     version: str = ""
 
 
+# ---------------------------------------------------------------- 路径与版本工具
+
+
+def _absolute(path) -> Path:
+    """把用户输入/环境变量里的路径统一成绝对路径。
+
+    构建脚本会切换 cwd（如 Gradle 在 android/ 下运行），相对路径若直接存入
+    JAVA_HOME / ANDROID_HOME / local.properties 会指向错误目录。
+    """
+    candidate = Path(str(path).strip().strip('"')).expanduser()
+    try:
+        return candidate.resolve()
+    except OSError:
+        return Path(os.path.abspath(str(candidate)))
+
+
+def _same_path_key(path) -> str:
+    """把路径规范化为可比较的绝对形式（处理相对路径、符号链接与大小写）。"""
+    candidate = _absolute(path)
+    try:
+        candidate = candidate.resolve()
+    except OSError:
+        pass
+    return os.path.normcase(str(candidate))
+
+
+def parse_version(text: str) -> tuple:
+    """解析 “3.22.1” / “16.0” 这类版本号为整数元组（忽略后缀）。"""
+    parts = []
+    for piece in (text or "").strip().split("."):
+        match = re.match(r"\d+", piece.strip())
+        if not match:
+            break
+        parts.append(int(match.group(0)))
+    return tuple(parts)
+
+
+def version_at_least(version: str, minimum) -> bool:
+    """按数值比较版本号；少于 minimum 位数或任一段不足均返回 False。"""
+    parsed = parse_version(version)
+    required = tuple(minimum)
+    if not parsed:
+        return False
+    return parsed >= required
+
+
+CMAKE_MIN_VERSION = (3, 22)
+
+
+def cmake_version_supported(version: str) -> bool:
+    return version_at_least(version, CMAKE_MIN_VERSION)
+
+
 # ---------------------------------------------------------------- JDK
 
 
@@ -94,6 +147,7 @@ def _java_version_via_cli(java_exe: Path) -> str:
 
 
 def _probe_java(home: Path, source: str) -> Optional[JavaInfo]:
+    home = _absolute(home)
     if not (home / "bin" / "java.exe").exists():
         return None
     version = _read_release(home)
@@ -108,7 +162,7 @@ def detect_javas(extra_homes: Optional[List[Path]] = None) -> List[JavaInfo]:
 
     env_home = os.environ.get("JAVA_HOME", "").strip().strip('"')
     if env_home:
-        candidates.append((Path(env_home), "JAVA_HOME"))
+        candidates.append((_absolute(env_home), "JAVA_HOME"))
 
     on_path = shutil.which("java")
     if on_path:
@@ -119,9 +173,9 @@ def detect_javas(extra_homes: Optional[List[Path]] = None) -> List[JavaInfo]:
 
     for pattern in config.JDK_SEARCH_PATTERNS:
         for hit in glob.glob(config.expand(pattern)):
-            candidates.append((Path(hit), "扫描"))
+            candidates.append((_absolute(hit), "扫描"))
     for home in extra_homes or []:
-        candidates.append((Path(home), "命令行指定"))
+        candidates.append((_absolute(home), "命令行指定"))
 
     result: List[JavaInfo] = []
     seen = set()
@@ -149,7 +203,7 @@ def select_java(
     """选出可用的 JDK；返回 None 表示需要用户安装 JDK 17~22。"""
     pool = list(candidates) if candidates is not None else detect_javas()
     if preferred:
-        forced = Path(preferred)
+        forced = _absolute(preferred)
         info = _probe_java(forced, "命令行指定")
         if info is None:
             logger.error("--java-home 指向的目录不是有效 JDK: {}".format(forced))
@@ -166,10 +220,12 @@ def select_java(
 
     supported = [j for j in pool if j.supported]
     if supported:
-        env_home = os.environ.get("JAVA_HOME", "").strip().strip('"').lower()
-        for item in supported:
-            if env_home and str(item.home).lower() == env_home:
-                return item
+        env_home = os.environ.get("JAVA_HOME", "").strip().strip('"')
+        if env_home:
+            env_key = _same_path_key(env_home)
+            for item in supported:
+                if _same_path_key(item.home) == env_key:
+                    return item
         return supported[0]
 
     if pool:
@@ -203,16 +259,16 @@ def detect_sdks(extra_roots: Optional[List[Path]] = None) -> List[SdkInfo]:
     candidates: List[tuple] = []
     if extra_roots:
         for root in extra_roots:
-            candidates.append((Path(root), "命令行指定"))
+            candidates.append((_absolute(root), "命令行指定"))
 
     for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
         value = os.environ.get(key, "").strip().strip('"')
         if value:
-            candidates.append((Path(value), key))
+            candidates.append((_absolute(value), key))
 
     for pattern in config.SDK_SEARCH_PATTERNS:
         for hit in glob.glob(config.expand(pattern)):
-            candidates.append((Path(hit), "扫描"))
+            candidates.append((_absolute(hit), "扫描"))
 
     result: List[SdkInfo] = []
     seen = set()
@@ -250,11 +306,16 @@ def find_sdkmanager(sdk: SdkInfo) -> Optional[Path]:
     latest = sdk.root / "cmdline-tools" / "latest" / "bin" / "sdkmanager.bat"
     if latest.exists():
         return latest
-    for pattern in ("cmdline-tools/*/bin/sdkmanager.bat", "tools/bin/sdkmanager.bat"):
-        hits = sorted(glob.glob(str(sdk.root / pattern)))
-        if hits:
-            return Path(hits[-1])
-    return None
+    hits = glob.glob(str(sdk.root / "cmdline-tools" / "*" / "bin" / "sdkmanager.bat"))
+    if hits:
+        # 按目录名里的版本号数值排序：字符串排序会把 9.0 排在 16.0 之后
+        def _key(hit: str):
+            version_dir = Path(hit).parent.parent.name
+            return (parse_version(version_dir), version_dir.lower())
+
+        return Path(max(hits, key=_key))
+    fallback = sdk.root / "tools" / "bin" / "sdkmanager.bat"
+    return fallback if fallback.exists() else None
 
 
 # ---------------------------------------------------------------- 其他工具链
@@ -334,7 +395,7 @@ def detect_msvc() -> Optional[Path]:
 
 def detect_adb(sdk: Optional[SdkInfo] = None, override: Optional[str] = None) -> Optional[Path]:
     if override:
-        candidate = Path(override)
+        candidate = _absolute(override)
         return candidate if candidate.exists() else None
     if sdk and sdk.adb.exists():
         return sdk.adb

@@ -1,5 +1,6 @@
 """local.properties 读写与「唯一生效 SDK」的解析。"""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,17 @@ class SdkResolutionTest(unittest.TestCase):
         self.assertFalse(list(self.project.glob("local.properties.*.bak")))
         self.assertIn("sdk.dir 正确", " ".join(self.logger.texts("detail")))
 
+    def test_relative_sdk_dir_is_rewritten_to_absolute_even_when_valid(self):
+        relative = os.path.relpath(str(self.preferred.root), str(self.project))
+        self._write_sdk_dir(relative)
+        self.assertEqual(deps.read_sdk_dir(self.project), relative)
+        sdk = envmod.SdkInfo(root=self.preferred.root, source="test")
+        self.assertTrue(deps.ensure_local_properties(self.project, sdk, self.logger))
+        written = deps.read_sdk_dir(self.project)
+        self.assertEqual(written, str(self.preferred.root))
+        self.assertTrue(Path(written).is_absolute())
+        self.assertTrue(list(self.project.glob("local.properties.*.bak")))
+
     def test_chinese_path_roundtrip_through_file(self):
         sdk_root = _make_sdk(self.root / "中文 路径 & sdk")
         self._write_sdk_dir(str(sdk_root))
@@ -106,6 +118,19 @@ class SdkResolutionTest(unittest.TestCase):
         with patch.object(Path, "write_text", side_effect=OSError("denied")):
             self.assertFalse(deps.ensure_local_properties(self.project, self.detected, self.logger))
         self.assertTrue(self.logger.texts("error"))
+
+    def test_empty_sdk_dir_is_missing(self):
+        props = self.project / "local.properties"
+        for content in ("sdk.dir=\n", "sdk.dir=   \n", "sdk.dir=first\nsdk.dir=\n"):
+            props.write_text(content, encoding="latin-1")
+            self.assertIsNone(deps.read_sdk_dir(self.project), repr(content))
+
+    def test_empty_sdk_dir_falls_back_and_is_rewritten(self):
+        self._write_sdk_dir("")
+        sdk = deps.resolve_sdk(self.project, self.detected, self.logger)
+        self.assertEqual(sdk.root, self.detected.root)
+        self.assertTrue(deps.ensure_local_properties(self.project, sdk, self.logger))
+        self.assertEqual(deps.read_sdk_dir(self.project), str(self.detected.root))
 
 
 class RustTargetWithoutRustupTest(unittest.TestCase):

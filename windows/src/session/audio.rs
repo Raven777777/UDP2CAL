@@ -59,6 +59,73 @@ pub(super) fn fec_peek_allowed(plc_ts: u64, next_ts_after_pull: u64) -> bool {
     next_ts_after_pull != plc_ts
 }
 
+/// 阶跃吸收单次裁剪的帧数上限（与 `PLC_MAX_MS / FRAME_MS` 一致）。
+const TRIM_MAX_FRAMES: usize = (protocol::rtp::PLC_MAX_MS / protocol::rtp::FRAME_MS) as usize;
+
+/// `Pull::Wait` 的兜底 `park_timeout`。
+///
+/// 正常状态变化都有显式唤醒：网络线程每收一个 RTP 包 `wake_decoder()`、音频
+/// 回调每轮 `unpark()`、jitter reset/epoch 变化与 `reset_to_ready` 也都唤醒。
+/// 这个超时只兜底“没有回调/没有包”时仍须重查的本地条件（输出流失效重建、
+/// 托盘改目标水位、会话运行标志变化），20 ms 足够及时且轮询频率降到 50/s。
+const PULL_WAIT_FALLBACK_MS: u64 = 20;
+
+/// 帧 → 毫秒的**向上取整**换算。
+///
+/// `JitterBuffer::pull` 的判据是 `ring_ms >= DECODE_LIMIT_MS`（到顶停产）与
+/// `ring_ms > PLC_LEAD_MS`（只有提交余量见底才补 PLC）。向下取整会把 1919 帧
+/// @48 kHz（39.98 ms）算成 39 ms 而绕过 40 ms 上限，再拉一帧把环推到 ~50 ms；
+/// 同样 961 帧（20.02 ms）会被算成 20 ms 而越过 PLC 提前量。向上取整保证两个
+/// 判据都是**实际时长的上界**：实际 ≤20 ms 才 PLC、实际未超前 40 ms 才生产。
+fn frames_to_ms_ceil(frames: u64, device_rate: u32) -> u32 {
+    let rate = device_rate.max(1) as u64;
+    frames
+        .saturating_mul(1000)
+        .div_ceil(rate)
+        .min(u32::MAX as u64) as u32
+}
+
+/// 同一时刻的总水位快照：`jb_water_before_pull` 必须取自 `jb.pull` **之前**，
+/// 与 `ring_frames` / `dev_frames` 同一时刻取值。
+///
+/// `pull` 把即将消费的一帧从整体水位搬进 PCM 环（`write_pull` 随后写入），总量
+/// 守恒：`jb_before + ring + dev == jb_after + ring_after + dev_after`。若拿
+/// `pull` 之后的 `jb.water_ms()` 去配 `pull` 之前的 `ring/dev`，每轮都少算一帧
+/// （10 ms），PI 稳态会把真实水位钉在 target + 10 ms。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaterSnapshot {
+    /// `pull` 之前的 `jb.water_ms()`（与 `ring_frames` / `dev_frames` 同一时刻）
+    jb_water: u32,
+    ring_ms: u32,
+    pipe_ms: u32,
+    water_ms: u32,
+    queued_media: u64,
+}
+
+fn water_snapshot(
+    jb_water_before_pull: u32,
+    ring_frames: u64,
+    dev_frames: u64,
+    device_rate: u32,
+    current_ratio: f64,
+) -> WaterSnapshot {
+    let pipe_frames = ring_frames.saturating_add(dev_frames);
+    let pipe_ms = frames_to_ms_ceil(pipe_frames, device_rate);
+    WaterSnapshot {
+        jb_water: jb_water_before_pull,
+        ring_ms: frames_to_ms_ceil(ring_frames, device_rate),
+        pipe_ms,
+        water_ms: jb_water_before_pull.saturating_add(pipe_ms),
+        queued_media: (pipe_frames as f64 * current_ratio) as u64,
+    }
+}
+
+/// FEC 帧是否计入 `FEC_FRAMES`：只有 `decode_fec` 成功且该包**真的**带 LBRR
+/// 才算；无 LBRR 的 SILK 包会退化成 PLC 同样返回 480，不能凭返回值计数。
+fn fec_frame_counted(decoded: bool, carries_lbrr: bool) -> bool {
+    decoded && carries_lbrr
+}
+
 /// 解码线程的 PCM 输出：统一维护 RMS 统计、淡出接缝电平与写环。
 ///
 /// 借用的是 [`DecodeCtx`] 的字段，必须在每次 `match pull` 前构造、结束后释放，
@@ -74,10 +141,7 @@ struct PcmOut<'a> {
 impl PcmOut<'_> {
     /// 写入一帧成功解码/PLC 的 PCM，并按原顺序更新统计与接缝电平。
     fn write_pcm(&mut self, pcm: &[f32]) {
-        *self.rms_sum += pcm
-            .iter()
-            .map(|&x| (x as f64) * (x as f64))
-            .sum::<f64>();
+        *self.rms_sum += pcm.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
         *self.rms_count += pcm.len() as u64;
         *self.last_pcm = pcm.last().copied();
         self.aw.write(pcm, protocol::rtp::OPUS_SAMPLE_RATE);
@@ -99,6 +163,7 @@ impl PcmOut<'_> {
 struct PullOutcome {
     pull: protocol::rtp::Pull,
     jb_water: u32,
+    pipe_ms: u32,
     water: u32,
     arrival: Option<Instant>,
     playing: bool,
@@ -120,6 +185,10 @@ struct DecodeCtx {
     water_target: u32,
     payload: [u8; protocol::rtp::OPUS_MAX_PAYLOAD],
     trim_payload: [u8; protocol::rtp::OPUS_MAX_PAYLOAD],
+    /// 阶跃裁剪的帧序列（锁内只拷负载，锁外才解码，避免网络入槽被 Opus 解码阻塞）。
+    /// kind：0 = 真实包、1 = PLC、2 = Silence。
+    trim_ops: [(u16, u8); TRIM_MAX_FRAMES],
+    trim_frames: Vec<u8>,
     silence_frame: [f32; protocol::rtp::FRAME_SAMPLES as usize],
     last_epoch: u64,
     idle: bool,
@@ -172,10 +241,8 @@ impl DecodeCtx {
         // 但这里是解码线程顶层，除零 = 线程 panic = 整条音频链死亡，
         // 必须栅位而不是赌。
         let device_rate = aw.device_rate.max(1);
-        let drift = protocol::rtp::DriftController::with_target(
-            device_rate,
-            session.water_target_ms(),
-        );
+        let drift =
+            protocol::rtp::DriftController::with_target(device_rate, session.water_target_ms());
         // 前馈只看**声卡设备进度 vs QPC**：网络攒批/重排不进入比率。
         // 发送端媒体时间线 vs Instant 的旧 RateEstimator 已从比率路径移除。
         let device_rate_est = protocol::rtp::DeviceRateEstimator::with_rate(device_rate);
@@ -199,6 +266,8 @@ impl DecodeCtx {
             water_target,
             payload: [0u8; protocol::rtp::OPUS_MAX_PAYLOAD],
             trim_payload: [0u8; protocol::rtp::OPUS_MAX_PAYLOAD],
+            trim_ops: [(0, 0); TRIM_MAX_FRAMES],
+            trim_frames: vec![0u8; TRIM_MAX_FRAMES * protocol::rtp::OPUS_MAX_PAYLOAD],
             silence_frame: [0.0f32; protocol::rtp::FRAME_SAMPLES as usize],
             last_epoch: 0,
             idle: false,
@@ -226,8 +295,10 @@ impl DecodeCtx {
     /// 复位估计器与 ASRC 接缝状态（单一路径，避免字段列表在多个复位点漂移）。
     ///
     /// `reinit=true`：输出流重建后设备时钟/播放头从 0 重新开始，
-    /// 按当前 `self.device_rate` 重新构造估计器；
-    /// `reinit=false`：空闲 / epoch 变化，沿用原实例只清历史。
+    /// 按当前 `self.device_rate` 重新构造估计器（含设备速率前馈）。
+    /// `reinit=false`：空闲 / epoch 变化，只清与媒体时间线相关的反馈状态
+    /// （`drift`/`step`）；`device_rate_est` 观测的是声卡进度 vs QPC，与 RTP
+    /// 时间线无关，不清零（否则每次重同步前馈归零约 6–30 s）。
     /// 两条路径都清掉接缝电平与欠载时刻。
     fn reset_estimators(&mut self, reinit: bool) {
         if reinit {
@@ -235,12 +306,10 @@ impl DecodeCtx {
                 self.device_rate,
                 self.session.water_target_ms(),
             );
-            self.device_rate_est =
-                protocol::rtp::DeviceRateEstimator::with_rate(self.device_rate);
+            self.device_rate_est = protocol::rtp::DeviceRateEstimator::with_rate(self.device_rate);
             self.step = protocol::rtp::StepAbsorber::new();
         } else {
             self.drift.reset();
-            self.device_rate_est.reset();
             self.step.reset();
         }
         self.last_pcm = None;
@@ -253,6 +322,8 @@ impl DecodeCtx {
             self.idle = false;
             return false;
         }
+        // 未运行：回调整批补静音不计欠载
+        self.aw.set_playback_active(false);
         if !self.idle {
             self.idle = true;
             self.session.jitter().reset();
@@ -295,6 +366,7 @@ impl DecodeCtx {
         match rebuilt {
             Some(a) => {
                 self.aw = a;
+                self.aw.set_playback_active(false);
                 // 重建期间解码线程停止 pull，但网络线程仍在持续入包：
                 // 不清空会留下一个“旧播放头 … 最新包”之间永不闭合的空洞，
                 // 恢复后只能靠 ASRC + PLC 慢慢排水。epoch 变化会让下一轮
@@ -315,26 +387,48 @@ impl DecodeCtx {
         }
     }
 
-    /// 新会话 / 重同步：epoch 变化 → 重建解码器与全部估计器。
+    /// 新会话 / 重同步：epoch 变化 → 重建解码器与相关估计器。
     fn reset_on_epoch_change(&mut self) {
-        // 速率估计器必须在这里一并复位：resync 会重建 highest_ts 基准。
+        // 重同步会重建 highest_ts 基准；设备速率前馈不依赖 RTP 时间线，保留。
         let epoch = self.session.jitter().epoch;
         if epoch != self.last_epoch {
             self.last_epoch = epoch;
             self.dec.reset();
             self.reset_estimators(false);
             self.aw.flush();
+            // 播放头被清空：重同步后的预缓冲期不计欠载
+            self.aw.set_playback_active(false);
         }
     }
 
     /// 在抖动缓冲锁内完成阶跃裁剪与 pull，随后更新欠载/新包时刻并发布
     /// 阶跃吸收统计。返回后续写出与漂移控制所需的结果。
-    fn pull_and_trim(&mut self, ring_ms: u32, pipe_ms: u32, queued_media: u64) -> PullOutcome {
-        let (pull, jb_water, newest_ts, arrival, trims, step_hit, playing, fec_ok) = {
+    ///
+    /// `ring_frames` / `dev_frames` / `current_ratio` 由调用方进入前读取；
+    /// 水位快照（含 `jb.water_ms()`）在锁内 `pull` **之前**生成，保证
+    /// `water` / `jb_water` / `pipe_ms` / `queued_media` 是同一时刻口径。
+    /// 裁剪帧只在锁内拷贝负载，Opus 解码移到锁外（减少网络线程入槽阻塞）。
+    fn pull_and_trim(
+        &mut self,
+        ring_frames: u64,
+        dev_frames: u64,
+        current_ratio: f64,
+    ) -> PullOutcome {
+        let mut trim_count = 0usize;
+        let (pull, snap, newest_ts, arrival, trims, step_hit, playing, fec_ok) = {
             let mut jb = self.session.jitter();
             // 播放头在 pull / 裁剪之前取值：它们都会推进 next_ts，
             // 用推进后的值扣 queued_media 会把可听点算新一帧。
             let play_ts = jb.next_ts();
+            // 同一时刻快照：jb 水位取 pull 之前，与 ring/dev 配对；pull 消费的一帧
+            // 随后写进环，总水位守恒（见 WaterSnapshot）。
+            let snap = water_snapshot(
+                jb.water_ms(),
+                ring_frames,
+                dev_frames,
+                self.device_rate,
+                current_ratio,
+            );
 
             // ── 阶跃吸收（方案 C）：持续超额才裁，且逐帧解码后再丢 PCM ──
             // 判据：总水位持续 STEP_TRIM_HOLD_MS 超过 target+STEP_TRIM_EXCESS_MS。
@@ -342,7 +436,7 @@ impl DecodeCtx {
             // Opus 解码器（PLC 缺口走 conceal），只丢弃解码后的 PCM；
             // 直接清槽位会让有状态解码器与发送端错位，接缝处爆音。
             let before_water = jb.occupancy_ms();
-            let before_total = before_water.saturating_add(pipe_ms);
+            let before_total = before_water.saturating_add(snap.pipe_ms);
             // `StepAbsorber` 契约：刚发生 PLC/欠载时的水位回升多半是
             // 恢复回填，不是真实积压。恢复期长度取步进判据自己的确认
             // 窗口（STEP_TRIM_HOLD_MS），过后才重新允许裁剪。
@@ -350,41 +444,47 @@ impl DecodeCtx {
                 t.elapsed() < Duration::from_millis(protocol::rtp::STEP_TRIM_HOLD_MS as u64)
             });
             let can_trim = jb.is_playing() && !in_recovery;
-            let decision = self
-                .step
-                .decide(before_water, pipe_ms, can_trim, self.water_target);
+            let decision =
+                self.step
+                    .decide(before_water, snap.pipe_ms, can_trim, self.water_target);
             let mut hit: Option<(u32, u32, u32, bool)> = None;
             if decision.frames > 0 {
                 let mut trimmed = 0u32;
                 if !decision.limited {
                     for _ in 0..decision.frames {
-                        match jb.pull_trim(&mut self.trim_payload) {
-                            protocol::rtp::Pull::Packet { len, .. } => {
-                                // 解码只为推进状态；PCM 不写环 = 裁掉
-                                let _ = self.dec.decode(&self.trim_payload[..len]);
-                            }
-                            protocol::rtp::Pull::Plc { .. } => {
-                                let _ = self.dec.conceal();
-                            }
-                            protocol::rtp::Pull::Silence { .. } => {}
-                            protocol::rtp::Pull::Wait => break,
+                        if trim_count >= TRIM_MAX_FRAMES {
+                            break;
                         }
+                        // 锁内只取帧与拷负载；解码在锁外统一按顺序做
+                        let op = match jb.pull_trim(&mut self.trim_payload) {
+                            protocol::rtp::Pull::Packet { len, .. } => {
+                                let base = trim_count * protocol::rtp::OPUS_MAX_PAYLOAD;
+                                self.trim_frames[base..base + len]
+                                    .copy_from_slice(&self.trim_payload[..len]);
+                                (len as u16, 0u8)
+                            }
+                            protocol::rtp::Pull::Plc { .. } => (0, 1),
+                            protocol::rtp::Pull::Silence { .. } => (0, 2),
+                            protocol::rtp::Pull::Wait => break,
+                        };
+                        self.trim_ops[trim_count] = op;
+                        trim_count += 1;
                         trimmed += 1;
                     }
                 }
                 hit = Some((before_total, decision.frames, trimmed, decision.limited));
             }
 
-            let r = jb.pull(ring_ms, pipe_ms, &mut self.payload);
+            let r = jb.pull(snap.ring_ms, snap.pipe_ms, &mut self.payload);
             let fec_ok = match r {
                 protocol::rtp::Pull::Plc { ts } => fec_peek_allowed(ts, jb.next_ts()),
                 _ => false,
             };
             let highest = jb.highest_ts();
-            let audible_ts = play_ts.saturating_sub(queued_media);
+            let audible_ts = play_ts.saturating_sub(snap.queued_media);
             (
                 r,
-                jb.water_ms(),
+                snap,
                 highest,
                 jb.arrival_of(audible_ts),
                 jb.stats.step_trims,
@@ -393,7 +493,10 @@ impl DecodeCtx {
                 fec_ok,
             )
         };
-        let water = jb_water.saturating_add(pipe_ms);
+        // 锁已释放：按原播放顺序把被裁掉的帧喂给解码器推进状态
+        self.decode_trimmed(trim_count);
+
+        let water = snap.water_ms;
         // 本次 tick 是 PLC/静音（丢包、迟到、尾部洞），或可播放水位已经
         // 触底（≤1 帧）：都意味着刚欠载，随后到达的攒批是恢复回填。
         if matches!(
@@ -435,11 +538,40 @@ impl DecodeCtx {
 
         PullOutcome {
             pull,
-            jb_water,
+            jb_water: snap.jb_water,
+            pipe_ms: snap.pipe_ms,
             water,
             arrival,
             playing,
             fec_ok,
+        }
+    }
+
+    /// 锁外把阶跃裁剪的帧按原播放顺序交给解码器（只推进状态，PCM 丢弃）。
+    ///
+    /// `decode` 失败时与主路径一致补一帧 `conceal`：时间线已经前进了一帧，
+    /// 不解码就会让后续真实包与解码器状态错位。
+    fn decode_trimmed(&mut self, count: usize) {
+        let Self {
+            dec,
+            trim_ops,
+            trim_frames,
+            ..
+        } = self;
+        for (i, &(len, kind)) in trim_ops.iter().take(count).enumerate() {
+            match kind {
+                0 => {
+                    let base = i * protocol::rtp::OPUS_MAX_PAYLOAD;
+                    let payload = &trim_frames[base..base + len as usize];
+                    if dec.decode(payload).is_none() {
+                        let _ = dec.conceal();
+                    }
+                }
+                1 => {
+                    let _ = dec.conceal();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -506,19 +638,24 @@ impl DecodeCtx {
         DECODE_DEVICE_MS.store(self.aw.device_latency_ms(), Ordering::Relaxed);
         DECODE_DU_PPM_BITS.store(du.to_bits(), Ordering::Relaxed);
         DECODE_FF_PPM_BITS.store(ff.to_bits(), Ordering::Relaxed);
-        DECODE_SIGMA_PPM_BITS.store(self.device_rate_est.sigma_ppm().to_bits(), Ordering::Relaxed);
+        DECODE_SIGMA_PPM_BITS.store(
+            self.device_rate_est.sigma_ppm().to_bits(),
+            Ordering::Relaxed,
+        );
         DECODE_BUCKETS.store(self.device_rate_est.buckets() as u32, Ordering::Relaxed);
 
         // ── 总延迟估算 ──
         // `audible_ts` 已经扣掉了“PCM 环 + 声卡排队”对应的媒体量，
         // 因此 now − arrival(audible_ts) **本身**就是听感延迟，不能再加
         // device_latency（旧公式把声卡等待算了两遍）。
-        // 两个量都必须每次都写：否则停止/重启后 UI 会一直显示上一次会话的旧值。
+        // `DEVICE_LATENCY_MS` 每次都写；`LATENCY_MS` 只在查到 `audible_ts` 的
+        // 到达记录时更新——查不到（重同步/记录已被覆盖）时保持上次值，
+        // 按规范“跳过本次估算”，不能伪造 0 让 UI 闪一下。
         DEVICE_LATENCY_MS.store(self.aw.device_latency_ms(), Ordering::Relaxed);
-        let age_ms = arrival.map_or(0, |at| {
-            at.elapsed().as_millis().min(u32::MAX as u128) as u32
-        });
-        LATENCY_MS.store(age_ms, Ordering::Relaxed);
+        if let Some(at) = arrival {
+            let age_ms = at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            LATENCY_MS.store(age_ms, Ordering::Relaxed);
+        }
     }
 
     /// 按 pull 结果解码/PLC/静音并写入 PCM 环；统计顺序与接缝电平由
@@ -557,16 +694,26 @@ impl DecodeCtx {
                 // in-band FEC 时 libopus 会自动退化成 PLC，故不会更差。
                 // 现实中这正好覆盖"包迟到/被 AP 攒批挤掉"的短洞：
                 // 过去每洞必 PLC（30 ms 听起来就是一下音量塌陷）。
-                let fec_n = if fec_ok {
+                // 锁外解码：peek 只读负载，拷完立刻释放 jitter 锁再 decode_fec，
+                // 避免 Opus 解码期间网络线程无法入槽。
+                let peek_len = if fec_ok {
                     let jb = self.session.jitter();
-                    match jb.peek_current(&mut self.payload) {
-                        Some(len) => self.dec.decode_fec(&self.payload[..len]),
-                        None => None,
-                    }
+                    jb.peek_current(&mut self.payload)
                 } else {
                     None
                 };
-                if fec_n.is_some() {
+                let (fec_n, carries_lbrr) = match peek_len {
+                    Some(len) => {
+                        // 上一包为 CELT-only 时 libopus 会退化为 PLC（即使本包带
+                        // LBRR），由解码器按上一包模式判定是否真的可计 FEC。
+                        let lbrr = self.dec.fec_lbrr_eligible(&self.payload[..len]);
+                        (self.dec.decode_fec(&self.payload[..len]), lbrr)
+                    }
+                    None => (None, false),
+                };
+                // 无 LBRR 的 SILK 包 decode_fec 会退化成 PLC 并同样返回 480，
+                // 只有真的带 LBRR 的重建才计入 FEC 统计。
+                if fec_frame_counted(fec_n.is_some(), carries_lbrr) {
                     FEC_FRAMES.fetch_add(1, Ordering::Relaxed);
                 }
                 match fec_n.or_else(|| self.dec.conceal()) {
@@ -600,8 +747,10 @@ impl DecodeCtx {
                 }
             }
             protocol::rtp::Pull::Wait => {
-                // 现在不该生产：生产节奏由声卡消费节奏约束
-                std::thread::park_timeout(Duration::from_millis(4));
+                // 现在不该生产：生产节奏由声卡消费节奏约束。
+                // 新包到达 / 音频回调消费都会 unpark；20 ms 只是兜底重查
+                // 输出流失效、目标水位变化等无显式唤醒的本地状态。
+                std::thread::park_timeout(Duration::from_millis(PULL_WAIT_FALLBACK_MS));
             }
         }
     }
@@ -639,22 +788,24 @@ impl DecodeCtx {
 
             // ── 水位（唯一观测量）──
             // ring = 已解码、已写进 PCM 环、还没被声卡接手的媒体量
-            // pipe = ring + 声卡已接手还没播完的（= 可听点之前压着的总量）
+            // 设备在途量由回调按“本批写入后”口径发布（含刚搬进驱动的那批）；
+            // 与 ring 一起在 pull 前取值，`pull_and_trim` 在锁内补齐 pull 前的
+            // jb.water_ms() 生成同一时刻快照（见 water_snapshot）。
             let ring_frames = self.aw.filled_frames() as u64;
             let dev_frames = self.aw.device_latency_frames();
-            let pipe_frames = ring_frames + dev_frames;
-            let ring_ms = ((ring_frames * 1000) / self.device_rate as u64) as u32;
-            let pipe_ms = ((pipe_frames * 1000) / self.device_rate as u64) as u32;
-            // 把解码缓冲折回媒体样本，才知道"此刻出声的那一帧"是哪个时间戳
-            let queued_media = (pipe_frames as f64 * self.aw.current_ratio()) as u64;
+            let current_ratio = self.aw.current_ratio();
 
-            let outcome = self.pull_and_trim(ring_ms, pipe_ms, queued_media);
+            let outcome = self.pull_and_trim(ring_frames, dev_frames, current_ratio);
 
             let (ff, du) = self.apply_drift(outcome.water, outcome.playing);
 
-            self.publish_pipeline_stats(outcome.jb_water, pipe_ms, du, ff, outcome.arrival);
+            self.publish_pipeline_stats(outcome.jb_water, outcome.pipe_ms, du, ff, outcome.arrival);
 
-            self.write_pull(outcome.pull, outcome.fec_ok);
+            let playing = outcome.playing;
+            let fec_ok = outcome.fec_ok;
+            self.write_pull(outcome.pull, fec_ok);
+            // 只有解码线程处于播放态时回调的欠载才计数（预缓冲/空闲为 false）
+            self.aw.set_playback_active(playing);
 
             self.publish_periodic_stats();
         }
@@ -693,5 +844,168 @@ pub(crate) fn init_audio_worker(session: Arc<Session>) {
     if let Err(e) = spawn_result {
         logf!("[Audio] 解码线程创建失败: {e}");
         session.set_audio_state(AudioInitState::DeviceFailed);
+    }
+}
+
+#[cfg(test)]
+impl DecodeCtx {
+    /// 仅测试：用不打开真实声卡的 AudioWriter 构造解码上下文。
+    fn for_test(session: Arc<Session>) -> Self {
+        let stats = session.audio_stats().clone();
+        let water_target = session.water_target_ms();
+        let now = Instant::now();
+        Self {
+            session,
+            stats,
+            aw: audio::AudioWriter::for_test(48_000),
+            dec: decoder::OpusDecoder::new().expect("test decoder"),
+            device_rate: 48_000,
+            drift: protocol::rtp::DriftController::with_target(48_000, water_target),
+            device_rate_est: protocol::rtp::DeviceRateEstimator::with_rate(48_000),
+            step: protocol::rtp::StepAbsorber::new(),
+            water_target,
+            payload: [0u8; protocol::rtp::OPUS_MAX_PAYLOAD],
+            trim_payload: [0u8; protocol::rtp::OPUS_MAX_PAYLOAD],
+            trim_ops: [(0, 0); TRIM_MAX_FRAMES],
+            trim_frames: vec![0u8; TRIM_MAX_FRAMES * protocol::rtp::OPUS_MAX_PAYLOAD],
+            silence_frame: [0.0f32; protocol::rtp::FRAME_SAMPLES as usize],
+            last_epoch: 0,
+            idle: false,
+            rms_sum: 0.0,
+            rms_count: 0,
+            last_stats: now,
+            last_packet_at: now,
+            last_newest_ts: 0,
+            underrun_at: None,
+            idle_feedback: false,
+            last_pcm: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diag::LATENCY_MS;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn frames_to_ms_rounds_up_so_gates_use_actual_duration() {
+        // 48 kHz：1919 帧 = 39.98 ms 必须算 40（不得截成 39 绕过 DECODE_LIMIT）
+        assert_eq!(frames_to_ms_ceil(1919, 48_000), 40);
+        assert_eq!(frames_to_ms_ceil(1920, 48_000), 40);
+        // PLC 提前量边界：960 帧 = 20 ms 恰在允许内；961 帧 = 20.02 ms 必须 >20
+        assert_eq!(frames_to_ms_ceil(960, 48_000), 20);
+        assert_eq!(frames_to_ms_ceil(961, 48_000), 21);
+        // 44.1 kHz：40 ms = 1764 帧
+        assert_eq!(frames_to_ms_ceil(1764, 44_100), 40);
+        assert_eq!(frames_to_ms_ceil(1763, 44_100), 40);
+        assert_eq!(frames_to_ms_ceil(882, 44_100), 20);
+        assert_eq!(frames_to_ms_ceil(883, 44_100), 21);
+        assert_eq!(frames_to_ms_ceil(0, 48_000), 0);
+        // 速率 0 防除零；极大值防溢出
+        assert_eq!(frames_to_ms_ceil(480, 0), 480_000);
+        assert_eq!(frames_to_ms_ceil(u64::MAX, 48_000), u32::MAX);
+    }
+
+    #[test]
+    fn water_snapshot_conserves_total_across_pull_and_write() {
+        // pull 前：jb=120 ms，环 480 帧（10 ms），设备在途 480（10 ms）
+        let before = water_snapshot(120, 480, 480, 48_000, 1.0);
+        assert_eq!(before.jb_water, 120);
+        assert_eq!(before.ring_ms, 10);
+        assert_eq!(before.pipe_ms, 20);
+        assert_eq!(before.water_ms, 140);
+        assert_eq!(before.queued_media, 960);
+        // pull 消费一帧（-10 ms）并写进环（+10 ms）：同一时刻总量仍是 140
+        let after = water_snapshot(110, 960, 480, 48_000, 1.0);
+        assert_eq!(after.pipe_ms, 30);
+        assert_eq!(after.water_ms, 140);
+        assert_eq!(after.water_ms, before.water_ms);
+        // Pull::Wait 不消费不写：不变
+        assert_eq!(water_snapshot(120, 480, 480, 48_000, 1.0), before);
+        // 旧口径（pull 后 jb + pull 前 pipe）跨时刻拼接恰少一帧（10 ms）
+        let torn = water_snapshot(110, 480, 480, 48_000, 1.0);
+        assert_eq!(torn.water_ms, 130);
+        // ring 1919 帧 @48k 在快照里也按 40 ms 计（不绕过 DECODE_LIMIT_MS）
+        let full = water_snapshot(120, 1919, 0, 48_000, 1.0);
+        assert_eq!(full.ring_ms, protocol::rtp::DECODE_LIMIT_MS);
+        assert_eq!(full.pipe_ms, protocol::rtp::DECODE_LIMIT_MS);
+    }
+
+    #[test]
+    fn epoch_reset_keeps_device_rate_estimator() {
+        let mut ctx = DecodeCtx::for_test(Session::for_test());
+        let t0 = Instant::now();
+        // 攒满 6 个 1 s 桶（48 kHz 标称速率）
+        for i in 0..=6u64 {
+            ctx.device_rate_est
+                .observe(i * 48_000, t0 + Duration::from_secs(i));
+        }
+        assert_eq!(ctx.device_rate_est.buckets(), 6);
+        assert!(ctx.device_rate_est.feedforward().is_some());
+        // 让反馈控制器的 adjust 非零，便于确认 reset 生效
+        ctx.drift.update(200, 1_000);
+        let du = ctx.drift.update(200, 2_000);
+        assert!(du != 0.0);
+
+        // 重同步 / 空闲：只清反馈状态，保留设备前馈
+        ctx.reset_estimators(false);
+        assert_eq!(
+            ctx.device_rate_est.buckets(),
+            6,
+            "epoch 变化/空闲不得清设备速率前馈"
+        );
+        assert!(ctx.device_rate_est.feedforward().is_some());
+        assert_eq!(ctx.drift.adjust(), 0.0, "反馈状态必须复位");
+
+        // 输出流重建：设备时钟原点变了，前馈必须重建
+        ctx.reset_estimators(true);
+        assert_eq!(ctx.device_rate_est.buckets(), 0);
+        assert!(ctx.device_rate_est.feedforward().is_none());
+    }
+
+    #[test]
+    fn fec_stat_counts_only_real_lbrr_rebuilds() {
+        assert!(fec_frame_counted(true, true));
+        assert!(
+            !fec_frame_counted(true, false),
+            "无 LBRR 时 decode_fec 退化成 PLC，不得计入 FEC"
+        );
+        assert!(!fec_frame_counted(false, true));
+    }
+
+    #[test]
+    fn trimmed_decode_falls_back_to_conceal_on_invalid_packet() {
+        let mut ctx = DecodeCtx::for_test(Session::for_test());
+        // 一个非法负载：decode 失败后必须补一帧 conceal 推进解码器状态
+        ctx.trim_ops[0] = (3, 0);
+        ctx.trim_frames[..3].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+        ctx.decode_trimmed(1);
+        assert_eq!(
+            ctx.dec.last_packet_duration(),
+            Some(protocol::rtp::FRAME_SAMPLES),
+            "decode 失败后必须补 conceal（10 ms），否则解码器时间线少一帧"
+        );
+    }
+
+    #[test]
+    fn latency_keeps_last_value_when_arrival_is_missing() {
+        let mut ctx = DecodeCtx::for_test(Session::for_test());
+        LATENCY_MS.store(77, Ordering::Relaxed);
+        ctx.publish_pipeline_stats(10, 10, 0.0, 0.0, None);
+        assert_eq!(
+            LATENCY_MS.load(Ordering::Relaxed),
+            77,
+            "查不到到达记录时不得写入 0（保持上次估算）"
+        );
+        // 第二次调用前清零：若“有到达记录却不更新”的分支回归，值会停在 0，
+        // 下面的下界断言才能捕获（原值 77 >= 50 会让未更新也恒真通过）。
+        LATENCY_MS.store(0, Ordering::Relaxed);
+        let at = Instant::now() - Duration::from_millis(55);
+        ctx.publish_pipeline_stats(10, 10, 0.0, 0.0, Some(at));
+        let v = LATENCY_MS.load(Ordering::Relaxed);
+        // 只断言下界：elapsed 依真实时钟，并行调度/抢占超过 10 ms 会让上界假失败
+        assert!(v >= 50, "查到后应正常更新（应不早于 50 ms）：{v}");
     }
 }

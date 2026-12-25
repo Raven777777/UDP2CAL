@@ -12,10 +12,10 @@ udp2cal/
 │  └─ app/src/main/
 │     ├─ java/com/udp2cal/app/
 │     │  ├─ MainActivity.kt          # Compose UI + 运行时权限申请
-│     │  ├─ DiscoveryManager.kt      # 局域网广播发现
+│     │  ├─ DiscoveryManager.kt      # 局域网发现（广播 DISCOVER_REQ / 单播 DISCOVER_REPLY）
 │     │  ├─ UdpSender.kt             # 主 socket：CONNECT + 正向 RTP；独立 ACK 线程；反向 socket 只收 RTP
 │     │  ├─ Udp2CalProtocol.kt       # 协议常量与 DTO 胶水（行为全部由 Rust 提供，见「协议单一实现」）
-│     │  ├─ AudioPlayer.kt           # 反向播放（48kHz 立体声，最小缓冲 + low-latency）
+│     │  ├─ AudioPlayer.kt           # 反向播放（48kHz 立体声，最小缓冲 + low-latency；AudioRouteController 进程级路由所有权）
 │     │  ├─ StreamResampler.kt       # 反向流重采样的 JNI 胶水（实现见 protocol/resampler.rs）
 │     │  ├─ Prefs.kt                 # SharedPreferences 配置（含界面语言）
 │     │  ├─ AppLocale.kt             # 应用内语言覆盖：attachBaseContext / Service 取词
@@ -35,19 +35,19 @@ udp2cal/
 │  │  ├─ main.rs       # 入口：模块声明与 app::run()
 │  │  ├─ app.rs        # iced 应用状态、消息处理与启动编排
 │  │  ├─ ui.rs         # iced 界面渲染（view / 样式 / 窗口 Task）
-│  │  ├─ net.rs        # 发现/广播状态机与 UDP 接收流
+│  │  ├─ net.rs        # 发现监听（44043 单播应答）与 UDP 接收流
 │  │  ├─ session/      # 控制面状态机 + 接收侧音频（状态收敛在 Arc<Session>）
-│  │  │  ├─ mod.rs     # Session 状态容器、P2P 绑定、反向发送器、CONNECT 处理
-│  │  │  ├─ audio.rs   # 抖动缓冲、解码/播放线程（含两级漂移校正）
+│  │  │  ├─ mod.rs     # Session 状态容器、P2pState/generation、CONNECT 处理、RestartQueue
+│  │  │  ├─ audio.rs   # 抖动缓冲、解码/播放线程（含两级漂移校正、FEC 前瞻、阶跃吸收）
 │  │  │  └─ tests.rs   # 控制面纯逻辑与独立 Session 实例测试
 │  │  ├─ tray.rs       # 系统托盘、图标加载、原生窗口激活、语言切换菜单
 │  │  ├─ i18n.rs       # 内嵌语言表解析、当前语言、t()/tf() 取词
 │  │  ├─ diag.rs       # 诊断计数器与周期统计日志
 │  │  ├─ audio.rs      # cpal 输出 + 无锁 PCM 环 + played_frames + 可微调比率重采样
-│  │  ├─ capture.rs    # WASAPI Loopback（事件驱动）+ Opus 10 ms + RTP 发送
-│  │  ├─ config.rs     # 注册表配置读写
+│  │  ├─ capture.rs    # WASAPI Loopback（事件驱动/轮询回退）+ Opus 10 ms + RTP 发送
+│  │  ├─ config.rs     # 注册表配置读写（事务回滚、设备 ID 文件回退）
 │  │  ├─ decoder.rs    # Opus 解码器封装（48 kHz 单声道，480 采样/帧；含带内 FEC 重建）
-│  │  ├─ firewall.rs   # 防火墙规则
+│  │  ├─ firewall.rs   # 防火墙规则（COM 校验、增删失败回滚与复核）
 │  │  ├─ power.rs      # 电源守卫（SetThreadExecutionState/EcoQoS）+ MMCSS 线程注册
 │  │  ├─ hires.rs      # 高精度可等待定时器（反向发送节拍）
 │  │  ├─ logger.rs     # 日志文件 + 轮转 + panic hook
@@ -78,24 +78,27 @@ v1.4.0 及之前的 `Udp2CalProtocol.kt` 是 `protocol/rtp.rs` + `protocol/proto
 | 位置 | 角色 |
 | --- | --- |
 | `protocol/protocol.rs`、`protocol/rtp/`（`header` / `jitter` / `step` / `drift` / `device_rate`） | **唯一实现**（控制面 / RTP / 抖动缓冲 / 水位与比率控制） |
-| `protocol/resampler.rs` | **唯一实现**：32 相 × 48 抽头多相 FIR 重采样。Windows 播放（`audio.rs`）、Windows 采集（`capture.rs`）直接调用；Android 经 JNI 调用同一段机器码 |
+| `protocol/resampler.rs` | **唯一实现**：多相 FIR 重采样（`RESAMPLE_CUTOFF=0.5`、`RESAMPLE_BETA=6.0`；截止/抽头按最坏比率动态扩展：44.1→48 为 48 抽头、48→44.1 为 54、96→48 为 96、192→48 为 194、384→48 为 386，历史长度随表动态；降采样截止按 `0.5/max(1,worst_ratio)` 量化；`max_output_frames(frames)` 按次给出紧上界）。Windows 播放（`audio.rs`）、Windows 采集（`capture.rs`）直接调用；Android 经 JNI 调用同一段机器码 |
 | `protocol/jni/mod.rs` | `#[cfg(feature = "jni")]` 的 JNI 表面，全部 `Java_com_udp2cal_app_native_ProtocolNative_*` 符号 |
 | `android/.../native/ProtocolNative.kt` | `external fun` 声明 + `System.loadLibrary("udp2cal_protocol")` |
-| `android/.../Udp2CalProtocol.kt` | 只剩常量、DTO 打包/解包与 `get()` 转发（565 行） |
+| `android/.../Udp2CalProtocol.kt` | 只剩常量、DTO 打包/解包与 `get()` 转发（574 行） |
 | `android/.../StreamResampler.kt` | 重采样的 JNI 胶水：句柄 + 输出缓冲，不含 DSP 逻辑 |
 
 三个接线点：
 
-1. **句柄**：`JitterBuffer` / `StepAbsorber` / `DriftController` 在 Kotlin 侧只是一个
-   `Long`；Rust 用 `Box::into_raw` 造对象、`*Destroy` 收回。`JitterBuffer` 会被接收线程
-   （`insert`）与播放线程（`pull`）同时使用，故内部包一层 `Mutex`——纯 Kotlin 版本在这里是
-   数据竞争。Kotlin 侧 `AutoCloseable.close()`（句柄清零）+ `finalize()` 兜底
-   （minSdk 29 没有 `java.lang.ref.Cleaner`），`CaptureService` 在停机时主动 `close()`。
+1. **句柄**：`JitterBuffer` / `StepAbsorber` / `DriftController` / `DeviceRateEstimator` / `Resampler` 在 Kotlin 侧只是一个
+   `Long`。Rust 使用**类型化全局注册表**分配单调正 `jlong` ID（非零、不复用），按类型校验；0/负/过期/错类型句柄安全返回默认值。
+   `destroy` 原子摘除、幂等，在途调用持有 `Arc` 与 destroy 竞争也不会悬垂释放。Kotlin 侧
+   `AtomicLong.getAndSet(0)` 保证并发 `close()` 幂等（minSdk 29 没有 `java.lang.ref.Cleaner`，`finalize()` 兜底），
+   `CaptureService` 在停机时主动 `close()`。`JitterBuffer.pull/pullTrim/peek` 要求输出数组 ≥ `OPUS_MAX_PAYLOAD(1275)`，
+   不足时 pull/pullTrim 返回 `Pull.WAIT`、peek 返回 0 且不消费状态；`read_device_id` 要求精确 8 字节，各读入口先按协议上限预校验长度。
 2. **时钟桥**：Rust 的到达时刻用 `Instant`，Kotlin 用 `System.nanoTime()`。`clockSync(System.nanoTime())`
    在库加载时记下 `(Instant, java_nanos)` 基准，`arrivalNanosAt` 与原生到达时刻双向换算——
    两端都是单调时钟，不需要 `GetJavaVM`。
 3. **常量**：Kotlin 仍需 `const val`（编译期），但值由测试看守：`nativeConstantsMatchKotlinConstants`
-   与 `nativeRealConstantsMatchKotlinConstants` 把 Rust 导出的整数 + 浮点常量逐项比对。
+   与 `nativeRealConstantsMatchKotlinConstants` 把 Rust 导出的 57 个整数 + 7 个浮点常量逐项比对
+   （`ConnectPayload/ConnectAckPayload.encode()` 返回 `ByteArray?`：非法/`!isValid()`/native 拒绝即为 null；
+   `connectEncode`/`ackEncode` 复用 `ConnectPayload::validate()` 与 `ConnectAckPayload::validate()` 语义校验）。
 
 构建接线（`android/app/build.gradle.kts`）：
 
@@ -109,8 +112,9 @@ v1.4.0 及之前的 `Udp2CalProtocol.kt` 是 `protocol/rtp.rs` + `protocol/proto
   `udp2cal_protocol.dll`，单元测试用 `java.library.path` 指向 `protocol/target/release`——
   **同一套符号直接跑在 JVM 上**。
 
-好处不只是"少写代码"，而是**测试也统一了**：`Udp2CalProtocolTest` 的用例验证的是 Rust 实现，
+好处不只是"少写代码"，而是**测试也统一了**：`Udp2CalProtocolTest`（当前 65 例）验证的是 Rust 实现，
 桌面 JVM 与 Android 真机跑的是同一份机器码，协议回归不再需要"两端各跑一遍再人工比对"。
+`android/app/build.gradle.kts` 的 `cargoBuildAndroidProtocol` / `cargoBuildHostProtocol` 已声明 `inputs`/`outputs`，增量构建可复用到 UP-TO-DATE。
 
 **边界：共享的是线格式与协议算法，不是连接状态机或身份安全。** Android 的 ACK 生命周期在
 `UdpSender.kt` / `ControlLoop.kt`，Windows 的会话绑定在 `windows/src/session/mod.rs`；设备选择、重连、超时、
@@ -221,6 +225,8 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 
 > 反向编码器"仅在变化时应用"是为了避免不必要的瞬时重配开销；并不是因为每个
 > `OPUS_SET_*` 都会重置编码器——真正重置状态的是 `OPUS_RESET_STATE` 与少数隐式模式切换。
+>
+> DTX 口径（两端一致）：libopus 在 DTX 静音时返回 1–2 字节精简静音帧，两端按 `n > 0` 正常发送并占序列号（§4.2/§4.4）；Android 设置里 FEC 以 `2` 为开启哨兵，`opus_jni.c` 的 `normalize_fec_config` 在编码器 create/update 时归一为 `1` 再传给 `OPUS_SET_INBAND_FEC`，与 Windows 布尔 `1` 等价。
 
 ---
 
@@ -234,6 +240,10 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 双击托盘图标 | 恢复并置顶主窗口 |
 | 托盘右键 → 预期延迟 → 80/120/160/200/300 ms | 切换 PC 正向接收目标水位，写注册表并立即生效 |
 | 托盘右键 → 退出 | 退出程序 |
+| 重复启动（第二实例） | 通过命名事件唤醒并聚焦第一实例后退出；`CreateMutexW` 返回 `ERROR_ACCESS_DENIED`（已有高权限实例）同样按已有实例处理；单实例判定在 `logger::init()`/i18n/启动横幅日志之前，重复实例不写/不轮转共享日志 |
+| 启动（点击开始） | 防火墙检查/添加移出 UI 线程（`spawn_offline` + `Task::perform` + `FIREWALL_LOCK` 串行 + `FirewallGate` 代次/端口校验）；pending 期间 Start 禁用、IP/端口输入锁定并显示 applying；`netsh` 有界执行（`NETSH_TIMEOUT=6 s`，超时 kill+wait 并返回 `error.firewall_timeout`），后台等锁用 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`（清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 并可立即重试）；pending 总超时 12 s 提示 `notice.start_timeout`；持锁任务返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期任务最多一次把规则收敛到当前有效端口/回退旧端口；成功仅清瞬时 Info 提示、保留托盘降级告警；失败保留局部错误；瞬时 Error 通过 `NoticeContent::Combined` 合并展示（同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 不覆盖未解决 Error） |
+| `UDP2CAL_AUTOSTART=1` | 无人值守启动直接进入运行态（自动化/测试；值为 `0` 则不启用） |
+| 音频初始化失败/超时 | 3 s 超时经 `Pending→DeviceFailed` 原子 CAS（`fail_audio_if_pending`），不覆盖已 `Ready`；下次 Start 重建 |
 
 ### 日志
 
@@ -256,49 +266,63 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
   与 RTP 统计（收包/迟到/重复/溢出/重同步/PLC/水位/SSRC）
 - UI 底部为**单行**状态行，按连接状态切换内容（三种状态互斥，永远只占一行）：
   - 未启动：`广播地址: 255.255.255.255:44043`
-  - 已启动未连上：`广播地址…` + `● 广播中`（被占用静默时显示 `● 已静音`）
+  - 已启动未连上：`广播地址…` + `● 可被发现`（占用/静默时显示 `● 已静音`；`footer.discoverable` / `footer.muted`）
   - 已连接：`延迟 N ms · 丢样 N · 欠载 N` + `● 反向串流已启用`（反向关闭时 `○ 反向串流未启用`）
-  - 「延迟」= 正在播放那一帧的"到达本机 → 出声"时长，口径见协议 7.14
-- 连接状态（已连接/已断开）**只在顶部状态点显示**，底部提示行仅承载错误与警告，避免同屏重复
+  - 「延迟」= 正在播放那一帧的"到达本机 → 出声"时长，口径见协议 7.14；`延迟/丢样/欠载` 位于 `footer.latency`
+- 连接状态（已连接/已断开/等待连接）由**控制面绑定状态** `p2p().is_busy()` 驱动：已连接/占用时显示连接态，释放后显示断开/等待；**不是**用“是否收到音频数据”判定（DTX/静音期无 RTP 不能误判断连）
+- 顶部状态点承载连接/占用/空闲/VB-Cable，底部提示行仅承载错误与警告，避免同屏重复
 - 排查用户问题时优先索取该文件（**仅 debug 构建有该文件**）
 
 ### UI 状态指示
 
 | 指示器 | 含义 |
 |--------|------|
-| `● 等待连接 / ● 已断开` | 红色 — 正在监听但无数据流 |
-| `● 已连接` | 绿色 — 收到音频数据 |
-| `● 已占用` | 橙色 — 已绑定设备 TYPE_CONNECT 独占绑定；占用中异设备 CONNECT 将被静默拒绝（不显示设备识别码） |
+| `● 已停止` | 灰色 — 未启动 |
+| `● 等待连接 / ● 已断开` | 红色 — 已启动无绑定（`disconnected` 为 false/true；英文 `● Waiting` / `● Offline`，日文 `● 接続待ち` / `● 切断`） |
+| `● 已连接` | 绿色 — 控制面绑定存在（`p2p.is_busy()`，不是“收到音频数据”） |
+| `● 已占用` | 橙色 — 已绑定设备 TYPE_CONNECT 独占绑定；占用中异设备 CONNECT 静默拒绝 |
 | `● 空闲` | 绿色 — 已启动但无绑定连接 |
-| `● VB-Cable` / `● VB-Cable 未安装` | 绿色/橙色 — 虚拟声卡检测状态 |
-| `● 广播中` / `● 已静音` | 绿色/灰色 — 广播状态机 Ready/Silent |
-| `[停止] [开机自启] [反向串流]` | 反向串流按钮 — 停止时可用点击切换，运行时锁定。开启后显示 `● 反向串流已启用` |
+| `● VB-Cable` / `● VB-Cable 未安装` | 绿色/橙色 — 虚拟声卡检测状态（日文 `● VB-Cable なし`） |
+| `● 可被发现` / `● 已静音` | 绿色/灰色 — 运行且 P2P 空闲可被发现 / 占用时静默（不再有“广播中”） |
+| `[停止] [开机自启] [反向串流]` | 反向串流按钮 — 停止时可用点击切换，运行时锁定。开启后显示 `● 反向串流已启用`（日文 `● 逆方向オン`/`○ 逆方向オフ`） |
+| 提示区 | 固定预留 2 行高度，超长在区域内滚动（内嵌滚动条 4px+间距 4px，文字宽 284px）；新增 `notice.applying_firewall`、`notice.start_timeout`、`notice.start_interrupted`、`notice.firewall_and_tray_failed`、`notice.firewall_and_config_save_failed` 与 `error.firewall_timeout` 三语文案；已移除未使用的旧托盘合并提示键（保留 `notice.firewall_and_tray_failed`）；多条未解决 Error 由 `NoticeContent::Combined` 合并渲染（按当前语言重译、同类模板 key/相同 Raw 文本去重） |
+
+> 窗口固定 320×290（内容区 292×262）；字号/间距：tagline 16px、状态 9px、顶行间距 3px、底栏 8.8px、按钮 15px。所有文案在保守宽度估算下需放进 292px（有表测试）。
 
 ### 配置持久化
 
-- 配置存储在注册表 `HKCU\Software\UDP2CAL`
-- 监听 IP、端口在点击「启动」时保存；设备 ID 首次运行时自动生成（8 字节 u64）
-- 开机自启开关保存到 `HKCU\...\Run` 键 + 配置键
+- 配置存储在注册表 `HKCU\Software\UDP2CAL`；`Config::save` 为多键事务，失败时按旧值回滚。
+- 监听 IP、端口在点击「启动」时保存；启动校验 `listen_ip` 经 `sanitize_listen_ip`：先按 IP 字面量判定（合法 IPv4/IPv6 直接接受，IPv6 文本最长 45 字符含内嵌 IPv4 形式，不受主机名长度限制）；只有**非 IP** 才套用“`localhost` 或 ≤40 字符、多段 `[A-Za-z0-9-]`（每段不以 `-` 开头/结尾）主机名”限制，非法回退 `0.0.0.0`。
+- 设备 ID 首次运行时自动生成（8 字节 u64，固定按 16 位 hex 读写）。读取兼容注册表 `REG_QWORD`/`REG_DWORD`/`REG_DWORD_BIG_ENDIAN`/`REG_BINARY(8)`/`REG_SZ`/`REG_EXPAND_SZ`；通用字符串（`REG_SZ`/`REG_EXPAND_SZ`）仅 `0x` 前缀或含 `a-f`/`A-F` 的串按十六进制解析，16 位纯数字仍按十进制（兼容历史十进制 REG_SZ，避免升级后设备 ID 漂移）；类型异常/读取失败回退文件 `%LOCALAPPDATA%\UDP2CAL\device_id`（严格按 16 位无前缀 hex 解析，可带 `0x`）。
+- 开机自启开关保存到 `HKCU\...\Run` 键 + 配置键；`set_auto_start` 用 `create_subkey`（Run 键可能不存在），成功后更新内存状态。
 - 反向串流开关在停止时切换并保存到注册表，Win 重启后自动恢复
 - 接收目标水位（“预期延迟”）保存为 `water_target_ms`；0 表示未设置，回退
   `UDP2CAL_WATER_TARGET_MS` / 默认 120
-- 每次启动均从停止状态开始（`is_running` 为运行时状态，不持久化）
+- 每次启动均从停止状态开始（`is_running` 为运行时状态，不持久化；`UDP2CAL_AUTOSTART=1` 时直接进入运行态）
 
 ### 局域网自动发现
 
-- Windows 端常驻监听 UDP 端口 44043（独立线程 `start_broadcast_listener`）
-- **v3 控制包**：手机端 `TYPE_DISCOVER_REQ`（空负载）→ PC 回复 `TYPE_DISCOVER_REPLY`（`listen_port` + 设备名 ≤254 字节，UTF-8 不截断字符）
-- **广播状态机**（`start_broadcast_state_machine`）：READY 时每秒向 `255.255.255.255:44043` 广播 `TYPE_DISCOVER_REPLY`；BUSY 时自动静音
+- Windows 端常驻监听 UDP 端口 44043（独立线程 `start_broadcast_listener`，绑定 `0.0.0.0:44043`），**仅对收到的 DISCOVER_REQ 单播回复**；历史上每秒向 `255.255.255.255:44043` 广播 `DISCOVER_REPLY` 的线程已移除（该广播无接收方）。
+- **v3 控制包**：手机端 `TYPE_DISCOVER_REQ`（空负载）→ PC 回复 `TYPE_DISCOVER_REPLY`（`listen_port` + 设备名 ≤254 字节，UTF-8 不截断字符），回复源端口 44043。
+- **校验与限流顺序**：源地址必须为单播且端口非零 → 解析控制头 → `is_valid_discover_request`（类型 2、空负载、`device_id` 非全零）→ running/Busy 检查（Busy 不回复不扣令牌）→ 按源令牌（每源 5 次/秒，表上限 1024 项、条目 TTL 5 s、表满先清过期再淘汰最旧，无 30 s 周期清理）→ 全进程回复上限 64 次/秒。先校验后扣令牌，垃圾包不能烧掉合法源的配额。
 - `listen_port` 取自当前监听端口（`Session::listen_port`，用户修改后立即生效）
-- 发现请求按来源 IP 限速 5 次/秒；限流状态最多跟踪 1024 个源，防止伪造源地址在周期清理前无界占用内存
+- Android 侧发现回复校验源端口必须为 44043 且 `device_id` 非全零。
 
 ### 防火墙规则与路径绑定（设计取舍）
 
 - 启动与改端口时 `windows/src/firewall.rs` 先经 COM API（`INetFwPolicy2`）枚举规则，
   要求恰好一条同名 `UDP2CAL-In-UDP` 完全匹配：当前 EXE 完整路径、端口集合
-  `44043 + listen_port`、UDP、入站、Allow、已启用、`Profiles=all`、
-  `RemoteAddresses=LocalSubnet`、`LocalAddresses=*`；命中则不动防火墙，否则 `netsh`
-  先删后加（需要管理员权限）。
+  `44043 + listen_port`、UDP、入站、Allow、已启用、`Profiles=all`（`profile=any`）、
+  `RemoteAddresses=LocalSubnet`、`LocalAddresses=*`；同时要求 `remote_ports` 为不限
+  （空/`*`/`any`）且 `service` 为空（绑定服务的同名规则不适用于本程序）。命中则不动防火墙，
+  否则 `netsh` 先删后加（需要管理员权限）。
+- **失败回滚与复核**：增删前保存旧规则快照；add 失败按 COM 快照恢复旧规则，delete 失败或
+  存在旧快照时，add 后再经 `verify_added_rule` 复核唯一完全匹配。
+- **超时与过期收敛**：`firewall.rs` 所有 `netsh` 调用改为有界执行（`NETSH_TIMEOUT = 6 s`，每 25 ms `try_wait`，超时 kill + wait 回收并返回 `error.firewall_timeout`），不再因 COM/netsh 挂起永久占锁；后台任务等待 `FIREWALL_LOCK` 改为 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT = 10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`：Start 路径清 pending、推进代次、回退 `FirewallGate` 端口并显示 `notice.start_timeout` 可重试，启动路径返回 `error.firewall_timeout` 写入持续告警。持锁调用 `add_firewall_rule` 返回后、释放锁前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`）：若期间已超时/改端口/换代次，最多一次重新收敛到当前有效端口（无效时回退旧端口/本次端口），旧任务副作用不再残留。
+- **提示合并**：瞬时 Error 写入经 `NoticeContent::Combined` 合并（渲染按当前语言、同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 可被 Error 替换但不覆盖未解决 Error）；`persist_config` 成功时定向清除 `notice.config_save_failed`（不影响其它 Error），`finish_start`/`PortChangeFailed`/`start_interrupted`/`start_timeout` 均走合并写入。
+- **UI 线程隔离**：防火墙检查/添加/恢复在 `spawn_offline` + `Task::perform` 中执行，
+  由 `FIREWALL_LOCK` 串行，并经 `FirewallGate` 校验代次与端口，过期任务跳过；pending 期间
+  Start 禁用、地址输入锁定；12 s 无结果提示超时并允许重试。
 - **取舍**：规则限定程序 + 精确端口 + 本地子网，遵循最小权限；不采用“仅按端口”的宽
   规则，也不在失配时自动弹 UAC 提权。代价是 Windows 按 EXE 完整路径匹配应用规则，
   移动 EXE 或换到新路径/文件名更新后旧规则失配（同路径原地覆盖不受影响）。普通双击
@@ -321,15 +345,17 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 
 | 角色 | 行为 |
 |------|------|
-| **Windows 端** | `device_id` 不匹配 → 不回复 `CONNECT_ACK`，静默丢弃；`Session::p2p` 记录的绑定关系（设备 ID / 源地址 / 双向 SSRC）**完全不变** |
-| **第三方 Android 端** | 收不到新 `CONNECT_ACK` → `isAckFresh()` 恒为 false → **不编码不发送任何正向 RTP**；持续发 CONNECT 等待（由 Win 端静默丢弃，不影响已有连接） |
+| **Windows 端** | Ready 时收到合法 CONNECT 直接绑定并回 ACK（无本机确认/配对）；Busy 时仅同一 `device_id` 且源 IP+端口完全一致的 CONNECT 可刷新，异设备或端点迁移静默丢弃；`Session::p2p` 绑定关系不变 |
+| **第三方 Android 端** | 收不到 `CONNECT_ACK` → `isAckFresh()` 恒为 false → **不编码不发送任何正向 RTP**；持续发 CONNECT 等待（由 Win 端静默丢弃，不影响已有连接） |
 | **已有 Android 端** | 正常收到 `CONNECT_ACK`（device_id + forward_ssrc 匹配保活分支），RTP 正常解码播放，**完全不受影响** |
 
-全零 `device_id` 在进入状态机前即被丢弃，不能建立绑定，也不能触发发现回复。
+全零 `device_id` 在进入状态机前即被丢弃，不能建立绑定，也不能触发发现回复。源地址必须为单播、端口非零（拒绝未指定/广播/组播及 IPv4-mapped）；反向发送目标由同一已验证单播源 IP + `reverse_port` 派生。
 
-> 唯一例外：极低概率的 8 字节 device_id 碰撞会导致 Windows 误判为同设备保活，回复 `CONNECT_ACK` 到第三方。但由于第三方无合法音频采集流，仍无法发送音频数据。
+> 旧描述“8 字节 device_id 碰撞会让 Windows 误判同设备并回复 CONNECT_ACK 给第三方”已不成立：
+> `handle_control` 对同设备但源 IP+端口不匹配的 CONNECT 直接丢弃（静默），不会回 ACK；只有同时伪造到绑定源 IP+端口才可能。
 >
-> **威胁模型**：Windows 端已无首次连接确认与配对持久化，Ready 时任何能发送合法 CONNECT 的局域网主机都可直接建立绑定并收到反向音频。`device_id` 随 `DISCOVER_REPLY` 明文广播，**不是凭据**；占用期对异设备 CONNECT 的静默忽略只防抢占现有会话，同设备端点迁移校验也只是比对明文 `(device_id, 源端点)`，不构成身份认证。需要抗同网段主动冒充时应引入一次性 nonce 或预共享密钥 HMAC。
+> **威胁模型与已知残留风险**：Windows 端已无首次连接确认与配对持久化，Ready 时任何能发送合法 CONNECT 的局域网主机都可直接建立绑定并收到反向音频。`device_id` 随 `DISCOVER_REPLY` 明文发送，**不是凭据**；占用期对异设备 CONNECT 的静默忽略只防抢占现有会话，同设备端点校验也只是比对明文 `(device_id, 源端点)`，不构成身份认证。
+> **已知残留风险（v3 不修复）**：无认证 CONNECT + 伪造单播源 IP 仍可让 Windows 在 Ready 绑定，并把环回音频 RTP 发往任意单播 `IP:port`（UDP 反射/音频泄露）。当前缓解为 CONNECT 参数变更限流（突发 4、稳定 2/s）、重启合并队列与绑定代号、单播源校验、发现限流/输入校验、4.5 s 超时；彻底修复需协议 v4 带 cookie/认证的握手。
 
 ### 释放独占的途径
 
@@ -371,11 +397,12 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 
 | 线程 | 职责 | 明令禁止 |
 | --- | --- | --- |
-| tokio 接收流（iced subscription） | `recv_from`、解复用、校验、插抖动缓冲、回 ACK | 解码、阻塞等待播放 |
-| `udp2cal-decode` | 按播放头拉取、解码/PLC、两级漂移校正、重采样、写环 | 网络 IO、用定时器当节拍 |
-| `udp2cal-audio`（cpal 回调） | pop PCM、补静音、发布 `played_frames` 与声卡延迟、unpark | 加锁、分配、调用 Opus、写日志 |
-| `reverse-capture` | WASAPI 环回 → 10 ms 组帧 → 1 帧节拍整形（队列上限 2 帧，超额丢最旧） → Opus → RTP | 无界应用层积压、等待 ACK |
-| 广播 / 发现线程 | 每秒 `DISCOVER_REPLY`、应答 `DISCOVER_REQ` | 触碰音频路径 |
+| tokio 接收流（iced subscription） | `recv_from`（65535 字节缓冲、错误分类退避）、解复用、校验、插抖动缓冲、回 ACK；每 500 ms 在所有路径（含超时/丢弃）发 `StatusUpdate` | 解码、阻塞等待播放 |
+| `udp2cal-decode` | 按播放头拉取、解码/PLC、FEC 前瞻与 trim 解码（锁外）、两级漂移校正、重采样、写环；仅在 `ring_ms < DECODE_LIMIT_MS` 时生产；`underrun` 仅在 `playback_active` 计数；输出缓冲只给 480 样本 | 网络 IO、用定时器当节拍 |
+| `udp2cal-audio`（cpal 回调） | pop PCM、补静音、发布 `played_frames` 与**写入后** `device_latency`、seqlock 发布设备时钟采样、unpark | 加锁、分配、调用 Opus、写日志 |
+| `reverse-capture` | WASAPI 环回（事件驱动，`SetEventHandle` 失败用无 EVENTCALLBACK 重建回退轮询）→ 10 ms 组帧 → 1 帧节拍整形（`advance_slot` + `next_slot_after_send`；队列上限 2 帧，超额丢最旧）→ `PendingDiscontinuities` 兑现 `M=1` → Opus → RTP | 无界应用层积压、等待 ACK |
+| 发现监听线程（`start_broadcast_listener`，绑定 `0.0.0.0:44043`） | 仅应答 `DISCOVER_REQ`（先校验再按源/全局限流，单播回复） | 触碰音频路径、周期广播 |
+| `reverse-stop` / restart worker | `ReverseSender::stop()` 2.5 s 有界等待后分离；`RestartQueue` 合并最新重启请求并按代号校验；仅 `worker_active` 为真时 `pending` 才算在途，孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 重新调度 | 阻塞 UI 线程、触碰过期代号发送器、死线程检测/配置更新被永久压制 |
 
 ### 关键实现点（规则本身见协议第七章）
 
@@ -385,21 +412,27 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 
 | 机制 | 位置 | 为什么必须这样 |
 | --- | --- | --- |
-| 水位只用**一个口径** | `session/audio.rs` 解码线程：`water = jb.water_ms() + ring_ms + device_latency_ms` | 抖动缓冲、解码环、声卡缓冲三段都是"可听点之前压着的媒体量"，加在一起才等于真实排队时长；分开算就会互相打架，需要偏移记账去补 |
-| 设备延迟实测 | `audio.rs` 回调：`timestamp().playback − .callback` | 声卡自报，是唯一可信来源。请求的缓冲值不可信：`BufferSize::Fixed` 只是请求值：帧数→hns 换算有 ±1 帧以内的舍入误差，共享模式下 WASAPI 还会把过小的周期向上取整到引擎最小周期 |
-| 预解码深度 ≤40 ms | `rtp::JitterBuffer::pull`：`ring_ms >= DECODE_LIMIT_MS` 就返回 `Wait` | 不设上限时，断流期解码线程会以 CPU 速度灌 PLC，`next_ts` 跑到可听点前面几百毫秒，恢复后真包全被判迟到 |
+| 水位只用**一个口径** | `session/audio.rs` 解码线程：`water = jb.water_ms() + ring_ms + device_latency_ms`；`WaterSnapshot` 在 `jb.pull` 前同一时刻取 `jb.water_ms()`/`ring_frames`/`dev_frames` | 抖动缓冲、解码环、声卡缓冲三段都是"可听点之前压着的媒体量"，加在一起才等于真实排队时长；分开算就会互相打架，需要偏移记账去补。`pull` 后读水位每轮少算一帧（10 ms） |
+| 毫秒换算向上取整 | `session/audio.rs::frames_to_ms_ceil` | `ring_ms`/`pipe_ms` 向下取整会让 `DECODE_LIMIT_MS=40`/`PLC_LEAD_MS=20` 实际超出不足 1 ms；向上取整后成为真实时长上界 |
+| 设备延迟实测（写入后口径） | `audio.rs` 回调：`buffered_before + 本回调 need_frames + stream_latency`（`playback − callback` 再加本批时长） | 声卡自报，是唯一可信来源。写入前口径会系统性少算一整批（典型 10 ms），且 `played_frames − device_latency` 提前一个批次；`played_after − device_latency_post` 才等于回调开始时的可听位置。`BufferSize::Fixed` 只是请求值：帧数→hns 换算有 ±1 帧以内的舍入误差，共享模式下 WASAPI 还会把过小的周期向上取整到引擎最小周期 |
+| 预解码深度 ≤40 ms | `rtp::JitterBuffer::pull`：`ring_ms >= DECODE_LIMIT_MS` 就返回 `Wait`（解码线程每轮也检查） | 不设上限时，断流期解码线程会以 CPU 速度灌 PLC，`next_ts` 跑到可听点前面几百毫秒，恢复后真包全被判迟到 |
 | 回调唤醒解码线程 | `audio.rs`：`thread.unpark()` | 播放头前移本身就是"该拉下一帧"的信号，不需要定时器 |
-| 前馈管设备钟差 + 反馈管长期残差 | `rtp::DeviceRateEstimator` / `rtp::DriftController` | 前馈观测 `(设备帧, QPC)`，测的是媒体时钟相对**声卡设备时钟**的频差；反馈对 4 s 低通后的水位做慢 PI，只修长期残差。网络攒批不进入前馈，因此不会变成变调 |
+| 前馈管设备钟差 + 反馈管长期残差 | `rtp::DeviceRateEstimator` / `rtp::DriftController` | 前馈观测 `(设备帧, QPC)`，测的是媒体时钟相对**声卡设备时钟**的频差；反馈对 4 s 低通后的水位做慢 PI，只修长期残差。前馈斜率的限速按真实 `dt_ms / FRAME_MS` 缩放（5 ms 间隔为 0.5×步进，不取 `max(1.0)` 放大 2 倍）；观测间隔超过 `RATE_OBS_GAP_RESET_S=3 s` 整窗重置 |
 | 没有播放头，也没有偏移记账 | 旧 `PlayheadClock`（base/余数/offset/`note_*`）已删除 | 一旦存在"设备帧↔媒体时间戳"换算，就必须记住偏移；改为纯水位口径后，`played_frames` 不参与任何播放判定，换算链与三处补丁一起消失 |
+| 尾部洞 hold 与信用 | `jitter.rs` `HoldState::Active{left,credit}`/`TimedOut{credit}` | 超时后保留已输出 hold 帧数；恢复时按 `min(credit, gap_frames)` 抵扣并失效被跳过槽位，避免重复 PLC；`pull_trim` 每推进一帧消耗一帧 credit |
+| 重同步阈值按样本精确比较 | `RESYNC_GAP_SAMPLES = 9600`，`gap_samples > 9600` | 200.02 ms（9601）不被向下取整漏判；非整帧走相位分支，对齐的 10080 样本走 `M=1` 分支 |
 | flush 只投递请求 | `audio.rs::Ring::request_flush` | `tail` 归消费者所有；生产者直接写会让 `len()` 回绕成 `usize::MAX`，解码线程永久停产（静默死锁） |
-| 1 帧节拍整形 | `capture.rs`：发送时刻钉在 10 ms 网格；队列上限 2 帧，超额丢最旧 | 环回事件成簇交货，直接发会让接收端水位呈锯齿；落后不补发（补发就是突发），卡顿积压丢最旧而不是永久抬高延迟 |
+| 1 帧节拍整形 | `capture.rs`：开始发送按半帧重锚（`advance_slot`），发送完成后仅当 `completed > slot + gap` 才重锚（`next_slot_after_send`）；队列上限 2 帧，超额丢最旧 | 环回事件成簇交货，直接发会让接收端水位呈锯齿；按完成时刻半帧重锚会把正常耗时 6 ms 的发送周期永久拉长，所以只用完成时刻防跨周期 |
+| 采集不连续性兑现 | `capture.rs::PendingDiscontinuities` | `DATA_DISCONTINUITY` 提前于帧边界到达时不能直接置 marker；按帧计数在新段首包（含静音段后）兑现为 `M=1` |
 | 节拍等待用高精度定时器 | `hires.rs::HiResTimer`（`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`） | Windows 默认定时器分辨率 15.6 ms，会把 10 ms 网格量化成 15.6 ms 的稳定偏移（实测 avg 迟到 15.8 ms）。不调 `timeBeginPeriod`：那是进程级全局状态 |
-| 迟到半个帧就重锚 | `capture.rs::slot_is_late` + `advance_slot`（重锚值 `now + gap`） | 偏移一旦形成会被每帧复制、永远到不了"落后 4 帧"的旧阈值；重锚返回 `now` 又会让积压帧当轮连发 |
 | 重锚帧不计入迟到统计 | `capture.rs::ReverseStats.reanchors` | 迟到量描述"网格多准"，不是"停顿多久"：一次 8 s 无声间隔曾把窗口均值从 0.3 ms 拉到 4.2 ms |
 | PCM 环满丢最旧 | `audio.rs::Ring::push_latest` + 既有 flush 通道 | 只丢新样本等于把满载延迟永久保留；丢掉未播的旧数据才能把水位压回目标（`满丢旧数据=` 计数） |
+| 欠载只在活跃播放计数 | `audio.rs::underrun_frames(filled, need, playback_active)`；解码线程在拉取后发布 `playback_active` | 空闲/预缓冲/停止时回调补静音不是欠载 |
 | 反馈只在出声时评估 | `session/audio.rs` 解码线程 `feedback_on = !rtp_idle && playing` | 预缓冲阶段水位必然低于目标，PI 会把积分压到负饱和（实测 -1100 ppm），起播后要花 ~80 s 退饱和 |
-| Opus 带内 FEC 重建 | `rtp::JitterBuffer::peek_current` → `decoder.rs::OpusDecoder::decode_fec`（Android 侧 `ProtocolNative.jbPeek` → `decoderDecodeFec`） | 丢帧的 LBRR 冗余在**下一个包**里，所以补洞前必须能前瞻而不消费；FEC 模式下 `opus_decode` 会填满调用方容量，只能给一帧 |
-| 收发缓冲放大到 1 MiB | `capture.rs` 反向 send、`net.rs` 正向 recv、`UdpSender.kt` 双向 | 突发补齐时让内核吸收峰峰差，用户态少一次丢包 |
+| Opus 带内 FEC 重建 | `rtp::JitterBuffer::peek_current` → `decoder.rs::OpusDecoder::decode_fec`（Android 侧 `ProtocolNative.jbPeek` → `decoderDecodeFec`） | 丢帧的 LBRR 冗余在**下一个包**里，所以补洞前必须能前瞻而不消费；FEC 模式下 `opus_decode` 会填满调用方容量，只能给一帧（480 样本）。解码输出缓冲统一只给 480 样本，非 480 帧（2.5/5/20/40 ms）在调用前拒绝；`FEC_FRAMES` 仅统计真实带 LBRR 且解码成功、上一包非 CELT-only 的帧；`decode`/`decode_fec` 失败或 PLC 之后上一包模式记为未知，保守不计 FEC，直到下一次成功解码恢复；FEC 前瞻/trim 解码移到抖动缓冲锁外，trim 解码失败补 `conceal` |
+| 阶跃裁剪与欠载恢复门控 | `rtp/step.rs` + 两端解码循环：`can_trim = playing && !恢复期`（`STEP_TRIM_HOLD_MS=1500 ms`） | 刚补过 PLC/欠载后水位回升多是恢复回填，不应立刻裁剪；限额命中时不清 `over_since`，由 `take_limited_log()` 每 60 s 节流日志 |
+| 收发缓冲放大到 1 MiB / 接收 65535 | `capture.rs` 反向 send、`net.rs` 正向 recv、`UdpSender.kt` 双向；主/发现 UDP 接收缓冲取最大数据报 65535 | 突发补齐时让内核吸收峰峰差，用户态少一次丢包；65535 缓冲避免大于旧缓冲的数据报触发 `WSAEMSGSIZE` |
+| 接收错误分类与周期统计 | `net.rs::classify_udp_recv_error` + 500 ms `StatusUpdate` 在所有路径末尾执行 | `WSAEMSGSIZE`/中断不睡眠，`WSAECONNRESET` 10 ms，其它 50 ms；避免错误路径忙等或跳过统计。仅被接纳/超时 reset 的 RTP 唤醒解码线程 |
 
 ### 快速双击防抖
 
@@ -410,6 +443,35 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
     return Task::none();
 }
 ```
+
+### 关键状态与并发原语（Windows）
+
+| 名称 | 位置 | 职责 |
+| --- | --- | --- |
+| `P2pState` / `generation` | `session/mod.rs` | 绑定状态（设备 ID/源地址/SSRC/反向端口）与单调绑定代号；超时/停止/换绑递增代号，过期任务按代号丢弃 |
+| `RestartQueue` / `ReverseRequest` | `session/mod.rs` | 参数变更重启请求的合并队列（单 worker，最新请求覆盖旧请求；请求带 `seq`、`generation`、`restart_epoch`；过期请求不触碰当前发送器）；仅 `worker_active` 为真时 `pending` 才算在途重启，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 识别并重新调度，不再永久压制死线程检测或配置更新 |
+| `ReverseSender::stop` / `Drop` | `capture.rs` | `stop()` 最多等待 2.5 s 后分离；`Drop` 只置取消标志并唤醒、绝不阻塞 join。UI 停止用 `stop_before_generation` 阈值区分新会话安装的更高代号发送器 |
+| `FirewallGate` / `FirewallOutcome` / `NoticeContent::Combined` / `PersistentNotices` / `PendingStart` | `app.rs` | 防火墙异步任务代次/端口校验、`FIREWALL_LOCK_WAIT=10 s` `try_lock` 等锁超时返回 `Busy` 并允许重试、释放锁前经 `stale_correction`/`reconcile_stale_firewall` 收敛过期任务规则；`FIREWALL_LOCK` 保护 `netsh` 串行，`firewall.rs` 单次 `NETSH_TIMEOUT=6 s` 有界执行；持续告警拆分 `tray` 与 `startup_firewall` 两类（启动成功只清启动防火墙告警，保留托盘降级）；`Combined` 按模板 key/Raw 文本去重合并瞬时 Error，`persist_config` 成功定向清 `notice.config_save_failed`；`PENDING_START_TIMEOUT = 12 s` 超时按代次判断 |
+| `WaterSnapshot` / `playback_active` / `device_clock_sample` | `session/audio.rs`、`audio.rs` | 同一时刻水位快照；活跃播放标志（欠载计数门控）；设备时钟采样 seqlock 成对发布 |
+| `PendingDiscontinuities` | `capture.rs` | 采集 `DATA_DISCONTINUITY` 在帧边界兑现为 `M=1`（含静音段） |
+| `LoopbackCapture` 回退 | `capture.rs` | `SetEventHandle` 失败时释放 client，以无 `EVENTCALLBACK` flags 重建走轮询 |
+| `Config` 事务/设备 ID | `config.rs` | `save` 回滚、`set_auto_start` 用 `create_subkey` 后更新内存；`DeviceIdValue` + 文件回退 `%LOCALAPPDATA%\UDP2CAL\device_id`；`sanitize_listen_ip` 先判 IP 字面量再套主机名限制；`REG_SZ` 仅 `0x`/含 `a-f` 按 hex，16 位纯数字仍十进制，回退文件严格 16 位 hex |
+| `firewall::rule_matches` / `verify_added_rule` / `wait_bounded` | `firewall.rs` | 纯谓词校验全部规则属性（含 `remote_ports` 不限、`service` 为空）；添加后复核唯一完全匹配，失败按 COM 快照恢复旧规则；`netsh` 子进程 `NETSH_TIMEOUT=6 s` 有界轮询（25 ms），超时 kill+wait 返回 `error.firewall_timeout` |
+
+### 关键并发与生命周期命名（Android）
+
+| 名称 | 位置 | 职责 |
+| --- | --- | --- |
+| `ForegroundGate` / `ShutdownGate` / `createSupervisedScope` / `guardedLoop` | `service/CaptureService.kt`、`service/CaptureStatus.kt` | 会话 token 与后台采集/前台通知串行（`cancelSession` 撤销未启动 token）；`MainActivity` 用 `startService` 启动，迟到的 `onStartCommand` 若会话已结束/被撤销直接返回 `Ended`、不调用 `startForeground`（不闪前台通知），由 `runServiceStartCommand` 执行 `stopSelf(startId)`（若未来改用 `startForegroundService`，须先满足 5 s 内 `startForeground` 的契约再停）；`onDestroy` 在后台 daemon 线程 join 协程与停止线程后才 `closeNative`；协程异常由 `CoroutineExceptionHandler` 兜底并监督循环重启 |
+| `WifiRecoveryState` / `recoveryRetryJob` / `requestLinkRestartLocked` / `stopExecutor` | `service/CaptureLifecycle.kt` | Wi-Fi 丢失时 parked 释放采集/锁；恢复期失败指数退避 500 ms→5 s，仅新 `onAvailable` 立即重试；`requestLinkRestartLocked` 把重启决策、`pendingRestart`/`restartPending` 写入、取消 `captureJob`、取消恢复退避定时器放在同一 `lifecycleLock` 临界区，锁内若 `captureJob == null && hasNewCapture && activeParams != null` 直接 `doStartCapture`（不留无人消费的 pending/parked 死锁），仅在重启确实排队或直接启动后调用 `cancelRecoveryRetryLocked`；`onWifiLost` 保留 `PARK_WAIT` 语义；停止动作专用单线程线程池，`reverse.stop` 绑定反向会话代次 |
+| `SenderSessionGuard` / `resolveHostBlocking` | `UdpSender.kt` | 会话 `closed/generation/ACK/SSRC` 同锁提交；`close()` 与 ACK 提交互斥；DNS 解析 3 s 超时可中断（`DNS_RESOLVE_TIMEOUT_MS`） |
+| `DeferredStopper` / `AudioRouteController` / `TxFrameState` | `AudioPlayer.kt`、`service/ReverseLink.kt`、`service/ForwardLink.kt` | `AudioRouteController` 进程级共享、活跃 owner 引用计数：仅首个语音 owner 捕获应用外原始 `AudioManager.mode`/speakerphone 基线，后续 owner 复用基线，仅最后一个 owner 释放时且当前路由仍等于控制器最后设置值才恢复；`AudioPlayer` 不再各自保存/恢复全局路由快照，旧 play 协程延后 `stop()`（`DeferredStopper`）只释放自身 owner，不破坏新会话的 `VOICE_COMMUNICATION`/听筒/AEC 路由，也不会让系统残留 `IN_COMMUNICATION`；发送帧状态（序号只在真实发出后 +1，时间戳无条件推进） |
+| `ReverseLink` `sessionLock` / `applyRemoteSsrc` / `resetSession` | `service/ReverseLink.kt` | `sessionLock`（锁序 `sessionLock → linkLock`）把 `startSession` 代次递增与 `stop(expectedGeneration)` 的“代次校验 + 取消 playJob + 清缓冲 + 状态更新”放进同一临界区；`stopAndJoinForGeneration` 在等待旧播放退出后按代次丢弃后续 `clearBuffered`/`flush`/状态；`applyRemoteSsrc`/`resetSession` 捕获进入时代次，代次变化则丢弃后续动作；`DeferredStopper` 延后停止 AudioTrack 并在停机排空，仅当旧播放协程卡在 `AudioTrack.write` 时启用 |
+| `connectOpusFlags` / `buildConnectPayloadFor` | `service/ControlLoop.kt` | 从 `EncoderCfg` 生成 CONNECT 保留位/Opus 标志与负载，校验与 Rust 一致 |
+| `HomeNoticeState` / `HomeBanner` / `normalizeTargetPortInput` | `MainScreen.kt` | 提示条 3 s 定时快照、显式重试清抑制、发现成功复位错误；端口失焦回写归一值 |
+| `AppLocale` 缓存 / `SettingSwitchRow` / `Prefs` | `AppLocale.kt`、`UiCommon.kt`、`Prefs.kt` | 本地化 Context 按 (基准 Context, tag, 基准 locale) 缓存；开关整行切换；配置读写统一钳制与档位吸附；语言滑块松手（`onValueChangeFinished`）只提交一次 |
+| `CaptureStatus.afterSessionStopped` / `afterPlaybackExit` / `reverseUnavailable` | `service/CaptureStatus.kt` | 会话结束清运行时字段；反向异常退出置 `reverseUnavailable`/`reverseAudio=false`，不写全局 `errorRes`；2 s 冷却后受控重建 |
+| `opus_jni.c` 校验 | `cpp/opus_jni.c`、`cpp/opus_jni_decoder.c` | ctl 返回值逐个检查（DRED OFF 时容忍 `OPUS_UNIMPLEMENTED`）；`normalize_fec_config`；null 参数检查；解码器帧长不符返回 -1（原 0），调用方按 PLC 处理 |
 
 ---
 
@@ -439,8 +501,8 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
   `HKCU\Software\UDP2CAL\language`（空串 = 跟随系统）选择；托盘「语言」子菜单可即时切换。
   新增语言 = 放入一个 `.lang` 文件并重新编译，无需改 Rust 代码。
 - **Android**：`res/values/`（英文默认）+ `res/values-<tag>/strings.xml`。
-  `AppLocale` 通过 `attachBaseContext` 覆盖 locale，Service 侧用 `AppLocale.s()` 取词；
-  高级设置「语言」卡片写入 `SharedPreferences.language`。新增语言 = 增加
+  `AppLocale` 通过 `attachBaseContext` 覆盖 locale（本地化 Context 按基准 Context/语言/locale 缓存），Service 侧用 `AppLocale.s()` 取词；
+  高级设置「语言」卡片（滑块松手 `onValueChangeFinished` 只提交一次）写入 `SharedPreferences.language`。新增语言 = 增加
   `values-<tag>/strings.xml` 并在 `values/arrays.xml` 的 `language_tags` 加一项。
 - 运行时状态（模式 / 音源 / AEC / VBR）使用枚举而非中文子串，翻译后不会破坏状态判断。
 - `scripts/tests/test_i18n.py` 校验中英文资源 key 与占位符一致。

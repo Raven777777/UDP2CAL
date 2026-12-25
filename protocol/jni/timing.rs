@@ -12,25 +12,16 @@ struct DeviceRateHandle {
     inner: Mutex<DeviceRateEstimator>,
 }
 
-unsafe fn step_ref(h: Handle) -> Option<&'static StepHandle> {
-    if h == 0 {
-        return None;
-    }
-    (h as *const StepHandle).as_ref()
+fn step_ref(h: Handle) -> Option<Arc<StepHandle>> {
+    lookup_handle(h)
 }
 
-unsafe fn drift_ref(h: Handle) -> Option<&'static DriftHandle> {
-    if h == 0 {
-        return None;
-    }
-    (h as *const DriftHandle).as_ref()
+fn drift_ref(h: Handle) -> Option<Arc<DriftHandle>> {
+    lookup_handle(h)
 }
 
-unsafe fn device_rate_ref(h: Handle) -> Option<&'static DeviceRateHandle> {
-    if h == 0 {
-        return None;
-    }
-    (h as *const DeviceRateHandle).as_ref()
+fn device_rate_ref(h: Handle) -> Option<Arc<DeviceRateHandle>> {
+    lookup_handle(h)
 }
 
 // ═══════════════════════ StepAbsorber ═══════════════════════
@@ -40,9 +31,9 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_saCreat
     _env: Env,
     _this: jobject,
 ) -> Handle {
-    Box::into_raw(Box::new(StepHandle {
+    register_handle(StepHandle {
         inner: Mutex::new(StepAbsorber::new()),
-    })) as Handle
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -51,9 +42,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_saDestr
     _this: jobject,
     h: Handle,
 ) {
-    if h != 0 {
-        drop(Box::from_raw(h as *mut StepHandle));
-    }
+    let _ = unregister_handle::<StepHandle>(h);
 }
 
 #[unsafe(no_mangle)]
@@ -167,9 +156,9 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_deCreat
     _env: Env,
     _this: jobject,
 ) -> Handle {
-    Box::into_raw(Box::new(DeviceRateHandle {
+    register_handle(DeviceRateHandle {
         inner: Mutex::new(DeviceRateEstimator::new()),
-    })) as Handle
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -178,9 +167,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_deDestr
     _this: jobject,
     h: Handle,
 ) {
-    if h != 0 {
-        drop(Box::from_raw(h as *mut DeviceRateHandle));
-    }
+    let _ = unregister_handle::<DeviceRateHandle>(h);
 }
 
 #[unsafe(no_mangle)]
@@ -255,9 +242,9 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_dcCreat
     } else {
         water_target_ms()
     };
-    Box::into_raw(Box::new(DriftHandle {
+    register_handle(DriftHandle {
         inner: Mutex::new(DriftController::with_target(rate, target)),
-    })) as Handle
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -266,9 +253,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_dcDestr
     _this: jobject,
     h: Handle,
 ) {
-    if h != 0 {
-        drop(Box::from_raw(h as *mut DriftHandle));
-    }
+    let _ = unregister_handle::<DriftHandle>(h);
 }
 
 #[unsafe(no_mangle)]

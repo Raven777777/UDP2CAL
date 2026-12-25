@@ -106,9 +106,30 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_constan
 
 // ═══════════════════════ 控制面（纯函数） ═══════════════════════
 
+/// 控制数据报长度上界：固定头 + 最大负载（解析要求精确相等）。
+fn control_packet_len_ok(len: jint) -> bool {
+    len_within_limit(len, CONTROL_HEADER_SIZE + CONTROL_MAX_PAYLOAD)
+}
+
+/// CONNECT 负载长度必须恰好 15 字节。
+fn connect_payload_len_ok(len: jint) -> bool {
+    len == CONNECT_PAYLOAD_SIZE as jint
+}
+
+/// CONNECT_ACK 负载长度必须恰好 10 字节。
+fn ack_payload_len_ok(len: jint) -> bool {
+    len == CONNECT_ACK_PAYLOAD_SIZE as jint
+}
+
+/// DISCOVER_REPLY 负载长度范围：2 字节端口 + 最多 254 字节设备名。
+fn discover_payload_len_ok(len: jint) -> bool {
+    len >= 2 && len_within_limit(len, 2 + DEVICE_NAME_MAX)
+}
+
 /// `[msg_type, payload_len, id0..id7]`，解析失败返回 null。
 ///
 /// 要求数据报长度精确等于 `15 + payload_len`（只校验头部的入口已删除）。
+/// 入口先按协议上界拒绝超大 `len`，再拷贝与解析。
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_parseControl(
     env: Env,
@@ -116,8 +137,18 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_parseCo
     buf: jbyteArray,
     len: jint,
 ) -> jlongArray {
+    if !control_packet_len_ok(len) {
+        return null();
+    }
     let mut data = Vec::new();
-    if !read_bytes(env, buf, 0, len, &mut data) {
+    if !read_bytes(
+        env,
+        buf,
+        0,
+        len,
+        CONTROL_HEADER_SIZE + CONTROL_MAX_PAYLOAD,
+        &mut data,
+    ) {
         return null();
     }
     let hdr = match parse_control(&data) {
@@ -181,7 +212,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_buildCo
         return null();
     }
     let mut body = Vec::new();
-    if !read_bytes(env, payload, 0, payload_len, &mut body) {
+    if !read_bytes(env, payload, 0, payload_len, CONTROL_MAX_PAYLOAD, &mut body) {
         return null();
     }
     let out = build_control(msg_type as u8, &id, &body);
@@ -198,8 +229,11 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_connect
     offset: jint,
     len: jint,
 ) -> jintArray {
+    if !connect_payload_len_ok(len) {
+        return null();
+    }
     let mut data = Vec::new();
-    if !read_bytes(env, buf, offset, len, &mut data) {
+    if !read_bytes(env, buf, offset, len, CONNECT_PAYLOAD_SIZE, &mut data) {
         return null();
     }
     let p = match ConnectPayload::decode(&data) {
@@ -273,6 +307,11 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_connect
         bitrate_kbps,
         packet_loss,
     };
+    // 协议语义校验：与接收端 `ConnectPayload::validate()` 同一条规则；
+    // 不合法时不编码（返回 null），避免发出必被对端整包拒绝的 CONNECT。
+    if p.validate().is_err() {
+        return null();
+    }
     new_bytes(env, &p.encode())
 }
 
@@ -285,8 +324,11 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_ackDeco
     offset: jint,
     len: jint,
 ) -> jintArray {
+    if !ack_payload_len_ok(len) {
+        return null();
+    }
     let mut data = Vec::new();
-    if !read_bytes(env, buf, offset, len, &mut data) {
+    if !read_bytes(env, buf, offset, len, CONNECT_ACK_PAYLOAD_SIZE, &mut data) {
         return null();
     }
     let p = match ConnectAckPayload::decode(&data) {
@@ -321,6 +363,10 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_ackEnco
         frame_ms,
         forward_ssrc: forward_ssrc as u32,
     };
+    // ACK 与 CONNECT 同样做语义校验：PT=111、frame_ms=10 是对端解码硬条件
+    if p.validate().is_err() {
+        return null();
+    }
     new_bytes(env, &p.encode())
 }
 
@@ -333,8 +379,11 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_discove
     offset: jint,
     len: jint,
 ) -> jint {
+    if !discover_payload_len_ok(len) {
+        return 0;
+    }
     let mut data = Vec::new();
-    if !read_bytes(env, buf, offset, len, &mut data) {
+    if !read_bytes(env, buf, offset, len, 2 + DEVICE_NAME_MAX, &mut data) {
         return 0;
     }
     match DiscoverReply::decode(&data) {
@@ -352,8 +401,11 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_discove
     offset: jint,
     len: jint,
 ) -> jstring {
+    if !discover_payload_len_ok(len) {
+        return null();
+    }
     let mut data = Vec::new();
-    if !read_bytes(env, buf, offset, len, &mut data) {
+    if !read_bytes(env, buf, offset, len, 2 + DEVICE_NAME_MAX, &mut data) {
         return null();
     }
     match DiscoverReply::decode(&data) {
@@ -383,6 +435,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_snapBit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OPUS_FLAG_VBR;
 
     /// `buildControl` 的入参守卫：非法值必须在进 `build_control` 之前被拦下。
     /// 漏拦的后果是 debug 构建 panic 逃出 `extern "system"` = 进程 abort。
@@ -452,5 +505,258 @@ mod tests {
             )
         };
         assert!(ack(300).is_null());
+    }
+
+    /// 语义校验：仅靠整数宽度校验会放行对端必拒的损坏配置（packet_loss=150、
+    /// complexity=11、signal=3、bandwidth=5、保留 flag 位、非法 PT/frame_ms）。
+    /// 这些拒绝路径不触碰 `JNIEnv`，可用空 `Env` 走完。
+    #[test]
+    fn connect_and_ack_encode_reject_semantically_invalid_params() {
+        let env: Env = std::ptr::null_mut();
+        let this: jobject = std::ptr::null_mut();
+        #[allow(clippy::too_many_arguments)]
+        let connect = |reverse_port: jint,
+                       forward_ssrc: jint,
+                       payload_type: jint,
+                       frame_ms: jint,
+                       complexity: jint,
+                       signal: jint,
+                       bandwidth: jint,
+                       opus_flags: jint,
+                       bitrate_kbps: jint,
+                       packet_loss: jint| unsafe {
+            Java_com_udp2cal_app_native_ProtocolNative_connectEncode(
+                env,
+                this,
+                reverse_port,
+                forward_ssrc,
+                payload_type,
+                frame_ms,
+                complexity,
+                signal,
+                bandwidth,
+                opus_flags,
+                bitrate_kbps,
+                packet_loss,
+            )
+        };
+        let base = || {
+            (
+                0,
+                1,
+                OPUS_PAYLOAD_TYPE as jint,
+                OPUS_FRAME_MS as jint,
+                0,
+                0,
+                4,
+                OPUS_FLAG_VBR as jint,
+                128,
+                0,
+            )
+        };
+        let invalid = [
+            (
+                1,
+                OPUS_PAYLOAD_TYPE as jint,
+                OPUS_FRAME_MS as jint,
+                0,
+                0,
+                4,
+                OPUS_FLAG_VBR as jint,
+                128,
+                150,
+            ),
+            (
+                0,
+                OPUS_PAYLOAD_TYPE as jint,
+                OPUS_FRAME_MS as jint,
+                11,
+                0,
+                4,
+                OPUS_FLAG_VBR as jint,
+                128,
+                0,
+            ),
+            (
+                0,
+                OPUS_PAYLOAD_TYPE as jint,
+                OPUS_FRAME_MS as jint,
+                0,
+                3,
+                4,
+                OPUS_FLAG_VBR as jint,
+                128,
+                0,
+            ),
+            (
+                0,
+                OPUS_PAYLOAD_TYPE as jint,
+                OPUS_FRAME_MS as jint,
+                0,
+                0,
+                5,
+                OPUS_FLAG_VBR as jint,
+                128,
+                0,
+            ),
+            (
+                0,
+                OPUS_PAYLOAD_TYPE as jint,
+                OPUS_FRAME_MS as jint,
+                0,
+                0,
+                4,
+                0x10,
+                128,
+                0,
+            ),
+            (
+                0,
+                110,
+                OPUS_FRAME_MS as jint,
+                0,
+                0,
+                4,
+                OPUS_FLAG_VBR as jint,
+                128,
+                0,
+            ),
+            (
+                0,
+                OPUS_PAYLOAD_TYPE as jint,
+                20,
+                0,
+                0,
+                4,
+                OPUS_FLAG_VBR as jint,
+                128,
+                0,
+            ),
+            (
+                0,
+                OPUS_PAYLOAD_TYPE as jint,
+                OPUS_FRAME_MS as jint,
+                0,
+                0,
+                4,
+                OPUS_FLAG_VBR as jint,
+                128,
+                0,
+            ),
+        ];
+        for (forward_ssrc, pt, frame, complexity, signal, bandwidth, flags, bitrate, loss) in
+            invalid
+        {
+            let (rp, _, _, _, _, _, _, _, _, _) = base();
+            assert!(
+                connect(
+                    rp,
+                    forward_ssrc,
+                    pt,
+                    frame,
+                    complexity,
+                    signal,
+                    bandwidth,
+                    flags,
+                    bitrate,
+                    loss
+                )
+                .is_null(),
+                "invalid CONNECT accepted: ssrc={forward_ssrc} pt={pt} frame={frame} \
+                 complexity={complexity} signal={signal} bw={bandwidth} flags={flags} loss={loss}"
+            );
+        }
+
+        let ack = |payload_type: jint, frame_ms: jint| unsafe {
+            Java_com_udp2cal_app_native_ProtocolNative_ackEncode(
+                env,
+                this,
+                0x1122_3344,
+                payload_type,
+                frame_ms,
+                0x5566_7788,
+            )
+        };
+        assert!(ack(110, OPUS_FRAME_MS as jint).is_null());
+        assert!(ack(OPUS_PAYLOAD_TYPE as jint, 20).is_null());
+        assert!(ack(0x1_00, OPUS_FRAME_MS as jint).is_null());
+    }
+
+    /// 入口长度守卫：超大 `len` 在触碰 `JNIEnv` / 分配前被拒绝（空 `Env` 可验）。
+    #[test]
+    fn jni_length_guards_reject_oversized_inputs() {
+        let env: Env = std::ptr::null_mut();
+        let this: jobject = std::ptr::null_mut();
+        let max_ctl = (CONTROL_HEADER_SIZE + CONTROL_MAX_PAYLOAD) as jint;
+
+        assert!(control_packet_len_ok(0));
+        assert!(control_packet_len_ok(max_ctl));
+        assert!(!control_packet_len_ok(-1));
+        assert!(!control_packet_len_ok(max_ctl + 1));
+        assert!(!control_packet_len_ok(jint::MAX));
+
+        assert!(connect_payload_len_ok(CONNECT_PAYLOAD_SIZE as jint));
+        assert!(!connect_payload_len_ok(CONNECT_PAYLOAD_SIZE as jint + 1));
+        assert!(!connect_payload_len_ok(CONNECT_PAYLOAD_SIZE as jint - 1));
+        assert!(ack_payload_len_ok(CONNECT_ACK_PAYLOAD_SIZE as jint));
+        assert!(!ack_payload_len_ok(CONNECT_ACK_PAYLOAD_SIZE as jint + 1));
+        assert!(discover_payload_len_ok(2));
+        assert!(discover_payload_len_ok((2 + DEVICE_NAME_MAX) as jint));
+        assert!(!discover_payload_len_ok(1));
+        assert!(!discover_payload_len_ok((2 + DEVICE_NAME_MAX) as jint + 1));
+        assert!(!discover_payload_len_ok(jint::MAX));
+
+        unsafe {
+            // 入口先用长度守卫拒绝，不读取 env；空数组指针也先于 env 校验
+            assert!(
+                Java_com_udp2cal_app_native_ProtocolNative_parseControl(
+                    env,
+                    this,
+                    std::ptr::null_mut(),
+                    max_ctl + 1
+                )
+                .is_null()
+            );
+            assert!(
+                Java_com_udp2cal_app_native_ProtocolNative_connectDecode(
+                    env,
+                    this,
+                    std::ptr::null_mut(),
+                    0,
+                    CONNECT_PAYLOAD_SIZE as jint + 1
+                )
+                .is_null()
+            );
+            assert!(
+                Java_com_udp2cal_app_native_ProtocolNative_ackDecode(
+                    env,
+                    this,
+                    std::ptr::null_mut(),
+                    0,
+                    CONNECT_ACK_PAYLOAD_SIZE as jint + 1
+                )
+                .is_null()
+            );
+            assert_eq!(
+                Java_com_udp2cal_app_native_ProtocolNative_discoverPort(
+                    env,
+                    this,
+                    std::ptr::null_mut(),
+                    0,
+                    jint::MAX
+                ),
+                0
+            );
+            assert!(
+                Java_com_udp2cal_app_native_ProtocolNative_discoverName(
+                    env,
+                    this,
+                    std::ptr::null_mut(),
+                    0,
+                    jint::MAX
+                )
+                .is_null()
+            );
+        }
     }
 }

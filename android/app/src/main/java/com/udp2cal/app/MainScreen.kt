@@ -63,6 +63,79 @@ import com.udp2cal.app.service.CaptureService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/** 提示条内容：statusKey 非空时表示该提示来自服务状态错误（可被定时器抑制重弹）。 */
+internal data class HomeBanner(
+    val message: String = "",
+    val isError: Boolean = false,
+    val statusKey: String = "",
+)
+
+/** 服务状态错误 key：资源 id + 参数；0 表示无错误。 */
+internal fun statusErrorKey(errorRes: Int, errorArgs: List<Any>): String =
+    if (errorRes == 0) "" else "$errorRes|${errorArgs.joinToString(",")}"
+
+/**
+ * 主页提示条状态机（纯逻辑，便于 JVM 单测）。
+ *
+ * 持续存在的服务错误只在首次出现时提示，3 秒自动消失后按 key 抑制重弹；
+ * 用户显式重试后清空抑制，让同一条错误可以再次提示。本地消息（发现/选择设备）
+ * 不携带 statusKey，定时消失不会误抑制无关的服务错误。
+ */
+internal data class HomeNoticeState(
+    val banner: HomeBanner = HomeBanner(),
+    val dismissedStatusErrorKey: String = "",
+) {
+    fun onServiceStatus(
+        errorRes: Int,
+        errorArgs: List<Any>,
+        resolve: (Int, List<Any>) -> String,
+    ): HomeNoticeState {
+        if (errorRes == 0) {
+            val cleared = if (banner.isError) HomeBanner() else banner
+            return copy(banner = cleared, dismissedStatusErrorKey = "")
+        }
+        val key = statusErrorKey(errorRes, errorArgs)
+        if (key == dismissedStatusErrorKey) return this
+        return copy(
+            banner = HomeBanner(
+                message = resolve(errorRes, errorArgs),
+                isError = true,
+                statusKey = key,
+            ),
+        )
+    }
+
+    /** 本地提示（发现结果 / 选择设备等）：不关联服务状态错误 key。 */
+    fun onLocalMessage(message: String, isError: Boolean): HomeNoticeState =
+        copy(banner = HomeBanner(message = message, isError = isError, statusKey = ""))
+
+    /** 用户显式开始/重试：清除上一条服务错误和抑制记录，允许同一条错误再次提示。 */
+    fun onUserRetry(): HomeNoticeState = copy(
+        banner = if (banner.statusKey.isNotEmpty()) HomeBanner() else banner,
+        dismissedStatusErrorKey = "",
+    )
+
+    /**
+     * 提示条 3 秒到期：仅当当前显示的仍是 [shown] 时才清除；
+     * 期间到达的新提示不能被旧定时器吞掉，且只抑制 [shown] 自己的服务错误 key。
+     */
+    fun onBannerTimeout(shown: HomeBanner): HomeNoticeState {
+        if (banner != shown) return this
+        val dismissed =
+            if (shown.isError && shown.statusKey.isNotEmpty()) shown.statusKey
+            else dismissedStatusErrorKey
+        return copy(banner = HomeBanner(), dismissedStatusErrorKey = dismissed)
+    }
+}
+
+/** 连接目标输入框失焦时归一化：IP 去首尾空白。 */
+internal fun normalizeTargetIpInput(text: String): String = text.trim()
+
+/** 端口输入框失焦时归一化：非法/越界回退默认端口（1..65535）。 */
+internal fun normalizeTargetPortInput(text: String): Int =
+    text.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+        ?: Udp2CalProtocol.DEFAULT_LISTEN_PORT
+
 /**
  * 主页（Material 3）。
  *
@@ -86,11 +159,8 @@ fun MainScreen(
     var targetPort by remember { mutableStateOf(Prefs.targetPort.toString()) }
     var isRunning by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("") }
-    var messageIsError by remember { mutableStateOf(false) }
     // 服务状态错误可能持续存在并在后续状态刷新时重复发射；自动消失后按 key 抑制重弹
-    var statusErrorKey by remember { mutableStateOf("") }
-    var dismissedStatusErrorKey by remember { mutableStateOf("") }
+    var notice by remember { mutableStateOf(HomeNoticeState()) }
     var isSearching by remember { mutableStateOf(false) }
     var showManualConfig by remember { mutableStateOf(false) }
     // 设备发现列表
@@ -107,48 +177,36 @@ fun MainScreen(
         service?.status?.collect { status ->
             isRunning = status.isRunning
             connected = status.connected
-            if (status.errorRes != 0) {
-                val key = "${status.errorRes}|${status.errorArgs.joinToString(",")}"
-                statusErrorKey = key
-                if (key != dismissedStatusErrorKey) {
-                    message = ctx.getString(status.errorRes, *status.errorArgs.toTypedArray())
-                    messageIsError = true
-                }
-            } else {
-                statusErrorKey = ""
-                dismissedStatusErrorKey = ""
-                if (messageIsError) {
-                    message = ""
-                    messageIsError = false
-                }
+            notice = notice.onServiceStatus(status.errorRes, status.errorArgs) { res, args ->
+                ctx.getString(res, *args.toTypedArray())
             }
         }
     }
 
-    // 提示条出现后 3 秒自动消失；新提示（message 变化）会重新计时
-    LaunchedEffect(message) {
-        if (message.isNotEmpty()) {
+    // 提示条出现后 3 秒自动消失；新提示（banner 变化）会取消旧计时并重新开始
+    val shownBanner = notice.banner
+    LaunchedEffect(shownBanner) {
+        if (shownBanner.message.isNotEmpty()) {
             delay(3_000)
-            if (messageIsError) dismissedStatusErrorKey = statusErrorKey
-            message = ""
-            messageIsError = false
+            notice = notice.onBannerTimeout(shownBanner)
         }
     }
 
     val discover: () -> Unit = {
         scope.launch {
             isSearching = true
-            message = ctx.getString(R.string.discover_searching)
-            messageIsError = false
+            notice = notice.onLocalMessage(ctx.getString(R.string.discover_searching), isError = false)
             val devices = DiscoveryManager.discoverServers()
             if (devices.isEmpty()) {
-                message = ctx.getString(R.string.discover_not_found)
-                messageIsError = true
+                notice = notice.onLocalMessage(ctx.getString(R.string.discover_not_found), isError = true)
             } else {
                 discoveredDevices = devices
                 showDeviceDialog = true
-                message = ctx.resources.getQuantityString(
-                    R.plurals.discover_found, devices.size, devices.size
+                notice = notice.onLocalMessage(
+                    ctx.resources.getQuantityString(
+                        R.plurals.discover_found, devices.size, devices.size
+                    ),
+                    isError = false,
                 )
             }
             isSearching = false
@@ -213,7 +271,10 @@ fun MainScreen(
                         if (isRunning) {
                             onStop()
                         } else {
-                            target?.let { onStart(it.first, it.second) }
+                            target?.let {
+                                notice = notice.onUserRetry()
+                                onStart(it.first, it.second)
+                            }
                         }
                     }
                 )
@@ -284,7 +345,11 @@ fun MainScreen(
                                 singleLine = true,
                                 enabled = !isRunning,
                                 modifier = Modifier.fillMaxWidth().onFocusChanged { fs ->
-                                    if (!fs.isFocused) { Prefs.targetIp = targetIp.trim() }
+                                    if (!fs.isFocused) {
+                                        val normalized = normalizeTargetIpInput(targetIp)
+                                        if (normalized != targetIp) targetIp = normalized
+                                        Prefs.targetIp = normalized
+                                    }
                                 }
                             )
                             OutlinedTextField(
@@ -298,9 +363,10 @@ fun MainScreen(
                                 enabled = !isRunning,
                                 modifier = Modifier.fillMaxWidth().onFocusChanged { fs ->
                                     if (!fs.isFocused) {
-                                        Prefs.targetPort = targetPort.trim().toIntOrNull()
-                                            ?.takeIf { it in 1..65535 }
-                                            ?: Udp2CalProtocol.DEFAULT_LISTEN_PORT
+                                        val port = normalizeTargetPortInput(targetPort)
+                                        Prefs.targetPort = port
+                                        val text = port.toString()
+                                        if (text != targetPort) targetPort = text
                                     }
                                 }
                             )
@@ -310,18 +376,19 @@ fun MainScreen(
             }
 
             // ── 状态 / 错误提示条（发现提示紧贴目标设备卡片下方） ──
-            if (message.isNotEmpty()) {
+            val banner = notice.banner
+            if (banner.message.isNotEmpty()) {
                 item {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.medium,
-                        color = if (messageIsError) MaterialTheme.colorScheme.errorContainer
+                        color = if (banner.isError) MaterialTheme.colorScheme.errorContainer
                         else MaterialTheme.colorScheme.secondaryContainer
                     ) {
                         Text(
-                            text = message,
+                            text = banner.message,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = if (messageIsError) MaterialTheme.colorScheme.onErrorContainer
+                            color = if (banner.isError) MaterialTheme.colorScheme.onErrorContainer
                             else MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
                         )
@@ -447,13 +514,15 @@ fun MainScreen(
                                     Prefs.targetIp = device.ip
                                     Prefs.targetPort = device.port
                                     Prefs.targetDeviceId = Udp2CalProtocol.deviceIdToString(device.deviceId)
-                                    message = ctx.getString(
-                                        R.string.device_selected,
-                                        device.ip,
-                                        device.port,
-                                        device.deviceName,
+                                    notice = notice.onLocalMessage(
+                                        ctx.getString(
+                                            R.string.device_selected,
+                                            device.ip,
+                                            device.port,
+                                            device.deviceName,
+                                        ),
+                                        isError = false,
                                     )
-                                    messageIsError = false
                                     showDeviceDialog = false
                                     showManualConfig = false
                                 })

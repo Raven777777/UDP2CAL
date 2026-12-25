@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import List, Optional
@@ -45,29 +46,51 @@ def _write_init_script(logger) -> Optional[Path]:
     config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
     path = config.CACHE_DIR / "init-mirrors.gradle"
     lines = "\n".join("    '{}',".format(url) for _, url in config.MAVEN_MIRRORS)
+    content = _INIT_SCRIPT.format(mirrors=lines)
     try:
-        path.write_text(_INIT_SCRIPT.format(mirrors=lines), encoding="utf-8")
+        with config.file_lock(path):
+            # 唯一临时名 + os.replace，并发构建不会读到半写文件
+            config.atomic_write_text(path, content, encoding="utf-8")
     except OSError as exc:
         logger.warn("无法写入镜像配置脚本: {}".format(exc))
         return None
     return path
 
 
+def _merge_gradle_opts(existing: str, extra: List[str]) -> str:
+    """保留用户已有的 GRADLE_OPTS（如 -Xmx），再追加本次需要的参数。"""
+    parts = []
+    if existing and existing.strip():
+        parts.append(existing.strip())
+    parts.extend(extra)
+    return " ".join(parts)
+
+
 def _gradle_env(java: envmod.JavaInfo, sdk: envmod.SdkInfo, proxy) -> dict:
     jvm_args = proxymod.jvm_args(proxy)
-    gradle_opts = ["-Dfile.encoding=UTF-8"] + jvm_args
+    gradle_opts = _merge_gradle_opts(
+        os.environ.get("GRADLE_OPTS", ""), ["-Dfile.encoding=UTF-8"] + jvm_args
+    )
+    try:
+        java_home = Path(java.home).resolve()
+    except OSError:
+        java_home = Path(os.path.abspath(str(java.home)))
+    try:
+        sdk_root = Path(sdk.root).resolve()
+    except OSError:
+        sdk_root = Path(os.path.abspath(str(sdk.root)))
     env = runner.clean_env(
         {
-            "JAVA_HOME": str(java.home),
-            "ANDROID_HOME": str(sdk.root),
-            "ANDROID_SDK_ROOT": str(sdk.root),
-            "GRADLE_OPTS": " ".join(gradle_opts),
+            "JAVA_HOME": str(java_home),
+            "ANDROID_HOME": str(sdk_root),
+            "ANDROID_SDK_ROOT": str(sdk_root),
+            "GRADLE_OPTS": gradle_opts,
             "GRADLE_USER_HOME": _gradle_home(),
         },
         unset=("_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"),
     )
     proxymod.apply_env(env, proxy)
-    return runner.prepend_path(env, java.home / "bin", sdk.root / "platform-tools", sdk.root / "cmake" / config.ANDROID_CMAKE_VERSION / "bin")
+    return runner.prepend_path(env, java_home / "bin", sdk_root / "platform-tools", sdk_root / "cmake" / config.ANDROID_CMAKE_VERSION / "bin")
 
 
 def _auto_mirror_args(logger) -> Optional[List[str]]:
@@ -79,24 +102,34 @@ def _auto_mirror_args(logger) -> Optional[List[str]]:
 
 
 def _gradle_home() -> str:
-    """沿用当前 Gradle 用户目录，避免重复下载发行版。"""
-    import os
-
-    return os.environ.get("GRADLE_USER_HOME") or str(Path.home() / ".gradle")
+    """沿用当前 Gradle 用户目录，避免重复下载发行版（展开 ~ 并绝对化）。"""
+    raw = os.environ.get("GRADLE_USER_HOME", "").strip().strip('"')
+    if raw:
+        try:
+            return str(Path(raw).expanduser().resolve())
+        except OSError:
+            return os.path.abspath(os.path.expanduser(raw))
+    return str((Path.home() / ".gradle").resolve())
 
 
 def find_apk(project_dir: Path, build_type: str) -> Optional[Path]:
-    """在 AGP 的输出目录中定位目标 APK（目录名大小写因 AGP 版本而异）。"""
-    apk_root = project_dir / "app" / "build" / "outputs" / "apk"
-    if not apk_root.exists():
-        return None
+    """在 AGP 的 `outputs/apk/<build_type>/` 中定位目标 APK。
+
+    只查精确的 build_type 目录，避免把 androidTest 等子目录中的
+    `*-androidTest.apk` 当成应用产物；优先精确的 `app-<type>.apk`。
+    """
     lowered = build_type.lower()
-    candidates: List[Path] = []
-    for path in apk_root.rglob("*.apk"):
-        parent = path.parent.name.lower()
-        name = path.name.lower()
-        if lowered in parent or lowered in name:
-            candidates.append(path)
+    apk_dir = project_dir / "app" / "build" / "outputs" / "apk" / lowered
+    if not apk_dir.is_dir():
+        return None
+    exact = apk_dir / "app-{}.apk".format(lowered)
+    if exact.is_file():
+        return exact
+    candidates: List[Path] = [
+        path
+        for path in apk_dir.iterdir()
+        if path.is_file() and path.suffix.lower() == ".apk"
+    ]
     if not candidates:
         return None
     return max(candidates, key=lambda p: p.stat().st_mtime)

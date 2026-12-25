@@ -18,8 +18,14 @@
 //! 4. `p2p` —— 绑定关系；
 //! 5. `jitter` —— 正向抖动缓冲；
 //! 6. `reverse_shared.config` —— 反向 Opus 配置；
-//! 7. `decode_thread` / `retry_at` / `reject_log` / `event_log` —— 叶子锁，
-//!    不与任何其它锁嵌套。
+//! 7. 叶子锁（`decode_thread` / `retry_at` / `connect_rate` / `reject_log` /
+//!    `event_log` / `reverse.queue`）不与任何其它锁嵌套；唯一例外是
+//!    `p2p` 临界区内只读查询 `reverse.queue`（保持 4 → 7 的小号先拿顺序，
+//!    反向路径只在释放 `reverse.queue` 后才获取 `p2p`/`restart`）。
+//!
+//! `p2p` 临界区内允许获取 `jitter`、`decode_thread`、`retry_at`、`connect_rate`、
+//! `reverse.queue`（均为 #4 之后的叶子），这样“提交绑定 + 重置时间线”是一次
+//! 原子操作，旧流的过期 CONNECT 无法在提交后把新会话的时间线清掉。
 //!
 //! 实践上绝大多数路径只取一把锁：需要多步时先拿快照、放锁、再操作。
 //! 唯一有意的嵌套是 `reverse.restart → reverse.sender` /
@@ -34,7 +40,7 @@ use crate::config;
 use crate::logf;
 use crate::protocol;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -69,11 +75,40 @@ pub(crate) struct P2pState {
     reverse_ssrc: u32,
     reverse_port: u16,
     last_connect: Option<Instant>,
+    /// 绑定代号：每次绑定建立/释放与反向参数变更都单调递增。
+    ///
+    /// 反向重启任务与 ACK 提交都携带代号；拿锁/发送前复核当前绑定仍是该代号，
+    /// 使 `spawn_blocking`/工作线程里排队的过期任务无法停掉或覆盖新会话。
+    generation: u64,
+    /// 最近一次被接受的 CONNECT 携带的反向编码配置（用于识别配置变更并限流）。
+    reverse_config: Option<capture::OpusReverseConfig>,
 }
 
 impl P2pState {
     pub(crate) fn is_busy(&self) -> bool {
         self.state == DEVICE_BUSY
+    }
+}
+
+/// 源地址是否可用于建立绑定/反向目标：必须是端口非零的单播地址。
+///
+/// 未指定地址、广播与组播都不能作为合法的对端（`reverse_target` 会用同一 IP
+/// 写反向 RTP 目标；把环回音频发往广播/组播地址既无效也会被用作反射放大）。
+pub(crate) fn is_valid_peer_source(addr: &SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+        }
+        std::net::IpAddr::V6(ip) => {
+            // IPv4-mapped 地址按内嵌 IPv4 的类别判断，避免绕过广播/组播限制
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return !v4.is_unspecified() && !v4.is_broadcast() && !v4.is_multicast();
+            }
+            !ip.is_unspecified() && !ip.is_multicast()
+        }
     }
 }
 
@@ -95,8 +130,22 @@ pub(crate) fn is_valid_control_header(header: &protocol::ControlHeader) -> bool 
     header.is_known_type() && protocol::is_valid_device_id(&header.device_id)
 }
 
+/// 发现请求的完整校验：合法控制头、类型为 DISCOVER_REQ、负载为空。
+///
+/// 必须在消耗限流令牌**之前**调用，否则任意垃圾包就能烧掉某源 IP 的配额。
+pub(crate) fn is_valid_discover_request(header: &protocol::ControlHeader, payload: &[u8]) -> bool {
+    is_valid_control_header(header)
+        && header.msg_type == protocol::TYPE_DISCOVER_REQ
+        && payload.is_empty()
+}
+
 const DISCOVERY_RATE_PER_SOURCE: u32 = 5;
 const DISCOVERY_MAX_TRACKED_SOURCES: usize = 1024;
+/// 源条目无新请求时的保留时长：超过后被视为过期，表满时优先清理。
+const DISCOVERY_ENTRY_TTL: Duration = Duration::from_secs(5);
+/// 全进程发现回复速率上限：每个源另有 5/s 配额，但伪造大量源地址时可绕过
+/// 按源限制；全局上限把整体反射放大倍数压到常量级。
+pub(crate) const DISCOVERY_GLOBAL_REPLIES_PER_SEC: u32 = 64;
 
 /// RTP 连续空闲超过该值：下一个通过校验的包到达时先 reset 抖动缓冲。
 ///
@@ -109,15 +158,15 @@ pub(crate) const RTP_IDLE_RESET_MS: u64 = 1_000;
 /// 发现请求的按源限流，并为流量状态表设置硬上限。
 ///
 /// UDP 源地址可被伪造；只按 30 s 周期清理而不限制表大小，会让持续到达的
-/// 不同源地址在清理前无界占用内存。达到上限后拒绝新源，已有的合法源仍按
-/// 原令牌桶规则工作，直到下一轮清理回收过期项。
+/// 不同源地址在清理前无界占用内存。表满时先清掉过期条目，仍满则淘汰最旧
+/// （最久没有刷新窗口）的条目，避免 1024 个伪造源把合法手机永久拒之门外。
 pub(crate) fn allow_discovery_request(
     bucket: &mut std::collections::HashMap<std::net::IpAddr, (u32, Instant)>,
     source: std::net::IpAddr,
     now: Instant,
 ) -> bool {
     if let Some((count, window_start)) = bucket.get_mut(&source) {
-        if now.duration_since(*window_start) >= Duration::from_secs(1) {
+        if now.saturating_duration_since(*window_start) >= Duration::from_secs(1) {
             *count = 0;
             *window_start = now;
         }
@@ -128,16 +177,68 @@ pub(crate) fn allow_discovery_request(
         return true;
     }
     if bucket.len() >= DISCOVERY_MAX_TRACKED_SOURCES {
-        return false;
+        bucket.retain(|_, (_, start)| now.saturating_duration_since(*start) < DISCOVERY_ENTRY_TTL);
+    }
+    if bucket.len() >= DISCOVERY_MAX_TRACKED_SOURCES
+        && let Some(oldest) = bucket
+            .iter()
+            .min_by_key(|(_, (_, start))| *start)
+            .map(|(ip, _)| *ip)
+    {
+        bucket.remove(&oldest);
     }
     bucket.insert(source, (1, now));
     true
 }
 
+/// 简单令牌桶（CONNECT 参数变更、发现回复等速率控制共用）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    pub(crate) fn new(capacity: u32, refill_per_sec: u32, now: Instant) -> Self {
+        let capacity = capacity as f64;
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec: refill_per_sec as f64,
+            last: now,
+        }
+    }
+
+    pub(crate) fn try_take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 同一设备 CONNECT 参数变更（含反向配置）的令牌桶。
+///
+/// 保活（参数不变）不受限；只有真正改写绑定/编码器状态的 CONNECT 消耗令牌。
+/// 正常 Android 每秒一次保活、极少改参数；把变更限制在突发 4 次、稳定 2 次/秒，
+/// 高频交替 `forward_ssrc` 的抖动客户端/攻击者只会被丢弃，无法反复重置抖动
+/// 缓冲、解码器与反向 WASAPI 链路。
+const CONNECT_CHANGE_BURST: u32 = 4;
+const CONNECT_CHANGE_REFILL_PER_SEC: u32 = 2;
+
 /// 会话级状态容器。见模块头部的「状态与锁顺序」。
 pub(crate) struct Session {
     // ── 控制面 ──
     p2p: Mutex<P2pState>,
+    /// 同一设备 CONNECT 参数变更限流（仅在 `p2p` 临界区内作为叶子锁获取）。
+    connect_rate: Mutex<TokenBucket>,
     /// 非法控制包的日志闸门：控制面与 RTP 共用一个接收任务，攻击者/故障设备
     /// 刷非法 CONNECT 时不能让它用文件 I/O 拖慢实时音频接收。每秒最多一条。
     reject_log: Mutex<Option<Instant>>,
@@ -177,6 +278,104 @@ pub(crate) struct Session {
     device_id: [u8; protocol::DEVICE_ID_SIZE],
     /// 本机设备名（系统主机名，进程内只读一次）
     device_name: String,
+    /// 单元测试不启动真实 WASAPI 反向发送线程（只验证控制面/队列/代数）。
+    #[cfg(test)]
+    disable_reverse_capture: AtomicBool,
+    /// 单元测试注入：模拟反向重启工作线程创建失败（极端资源耗尽路径）。
+    #[cfg(test)]
+    force_reverse_spawn_fail: AtomicBool,
+}
+
+/// 一次反向发送器重启请求：携带提交时的绑定代号与完整目标参数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReverseRequest {
+    generation: u64,
+    src: SocketAddr,
+    reverse_port: u16,
+    ssrc: u32,
+    /// 本次重启是否由“发送线程已死”触发（决定重试窗口的清除时机）。
+    sender_dead: bool,
+    /// 入队时分配的单调请求序号（由 [`Session::schedule_reverse_restart`] 填写）。
+    seq: u64,
+}
+
+/// 请求是否精确对应当前绑定（代号、源端点、反向端口、SSRC 全一致）。
+fn reverse_request_matches(
+    r: &ReverseRequest,
+    generation: u64,
+    src: SocketAddr,
+    reverse_port: u16,
+    ssrc: u32,
+) -> bool {
+    r.generation == generation && r.src == src && r.reverse_port == reverse_port && r.ssrc == ssrc
+}
+
+/// 纯决策：请求是否仍属于当前绑定，以及应停止还是（重新）启动发送器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReversePlan {
+    /// 请求已过期（绑定释放/换代/参数变化/已停止），不得触碰当前发送器。
+    Ignore,
+    /// 当前绑定明确不需要反向发送（`ssrc == 0` 或端口 0）：只停止旧发送器。
+    Stop,
+    /// 以给定目标地址启动发送器。
+    Start(SocketAddr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartOutcome {
+    /// 请求已过期，未触碰发送器槽位。
+    Stale,
+    /// 已停止旧发送器且当前无需启动。
+    Stopped,
+    /// 已启动并安装新发送器。
+    Started,
+}
+
+/// 合并式重启队列：同一时刻只保留**最新**请求，避免高频 CONNECT 堆积任务。
+#[derive(Default)]
+struct RestartQueue {
+    pending: Option<ReverseRequest>,
+    /// 工作线程已取走、正在执行的请求（阻塞重启期间槽位可能为空；保活据此
+    /// 不得把空槽位误判为 sender_dead 入队，worker 也据此确认自己是否最新）。
+    active: Option<ReverseRequest>,
+    /// 单调递增请求序号：pending 被新请求覆盖后，worker 完成旧请求时能判断
+    /// 是否仍有更晚/同代号的请求在排队。
+    next_seq: u64,
+    worker_active: bool,
+}
+
+/// 槽位里的反向发送器及其所属绑定代号（用于迟到的停止收尾线程精确判定）。
+struct InstalledSender {
+    sender: capture::ReverseSender,
+    generation: u64,
+}
+
+/// 一次 CONNECT 在 `p2p` 临界区内做出的完整决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlDecision {
+    /// 未绑定设备占用期间无视，或会话未运行：静默丢弃，不回 ACK。
+    SilentDrop,
+    /// 同设备但源端点与绑定不符：拒绝未认证端点迁移。
+    EndpointMismatch,
+    /// 参数变更超过令牌桶配额：整包丢弃，不刷新保活、不 ACK。
+    RateLimited,
+    /// 已原子提交绑定并算出后续动作。
+    Accepted(ControlOutcome),
+}
+
+/// `ControlDecision::Accepted` 的后续动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ControlOutcome {
+    generation: u64,
+    forward_ssrc: u32,
+    reverse_ssrc: u32,
+    new_binding: bool,
+    new_session: bool,
+    reverse_request: Option<ReverseRequest>,
+    /// 本次重启由发送线程已死触发，需要立即设置重试窗口。
+    set_retry: bool,
+    /// 无需重启且发送线程仍存活，可清除重试窗口。
+    clear_retry: bool,
 }
 
 struct ReverseState {
@@ -191,20 +390,26 @@ struct ReverseState {
     /// [`Session::spawn_stop_after_restart`]）。
     restart: Arc<Mutex<()>>,
     /// 反向音频发送器句柄
-    sender: Arc<Mutex<Option<capture::ReverseSender>>>,
+    sender: Arc<Mutex<Option<InstalledSender>>>,
     /// 异步 stop 后由后台线程 join 的旧发送器线程句柄。
     ///
     /// restart 的同步路径在安装新线程前先等它们退出：旧线程可能卡在 WASAPI
     /// 初始化，若不等就启动新采集线程，会出现两个环回端点短暂并存
     /// （旧的还持有设备，新的已开始发送）。
     detached: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
-    /// UI 停止请求。restart 持锁同步 join 期间 UI 拿不到 `restart` 锁，
-    /// 只能先置位；restart 在安装新发送器前检查它，后台收尾线程随后补一次
-    /// stop，覆盖“restart 已越过检查点、即将安装”的窗口。
-    stop_requested: Arc<AtomicBool>,
-    /// 死发送线程的最小重试间隔状态：1 Hz CONNECT 若每次都完整 stop/join +
-    /// 重建设备/Opus，会持续阻塞 RTP 接收。地址/SSRC/端口真实变化仍立即重启。
-    retry_at: Mutex<Option<Instant>>,
+    /// 停止阈值：所有代号小于该值的发送器都必须被停止。
+    ///
+    /// `reset_to_ready` 递增绑定代号后把新代号写入这里；restart 持锁 join 期间
+    /// UI 拿不到 `restart` 锁时，后台收尾线程据此只停旧代号的发送器，不会误杀
+    /// 随后新会话安装的发送器，也不依赖会被新 restart 清除的布尔请求标志。
+    stop_before_generation: Arc<AtomicU64>,
+    /// 合并重启队列（见 [`RestartQueue`]）。
+    queue: Mutex<RestartQueue>,
+    /// 重启开始/结束各递增一次；保活用它检测“读槽位快照到提交绑定判断”
+    /// 之间是否发生过重启状态切换（否则刚完成的重启可能被误判为空槽位）。
+    restart_epoch: AtomicU64,
+    /// 死发送线程的最小重试间隔状态（按绑定代号隔离）。
+    retry_at: Mutex<Option<(u64, Instant)>>,
 }
 
 impl Session {
@@ -229,6 +434,11 @@ impl Session {
     ) -> Self {
         Self {
             p2p: Mutex::new(P2pState::default()),
+            connect_rate: Mutex::new(TokenBucket::new(
+                CONNECT_CHANGE_BURST,
+                CONNECT_CHANGE_REFILL_PER_SEC,
+                Instant::now(),
+            )),
             reject_log: Mutex::new(None),
             event_log: Mutex::new(None),
             jitter: Mutex::new(protocol::rtp::JitterBuffer::new()),
@@ -239,7 +449,9 @@ impl Session {
                 restart: Arc::new(Mutex::new(())),
                 sender: Arc::new(Mutex::new(None)),
                 detached: Arc::new(Mutex::new(Vec::new())),
-                stop_requested: Arc::new(AtomicBool::new(false)),
+                stop_before_generation: Arc::new(AtomicU64::new(0)),
+                queue: Mutex::new(RestartQueue::default()),
+                restart_epoch: AtomicU64::new(0),
                 retry_at: Mutex::new(None),
             },
             reverse_shared: Arc::new(capture::ReverseShared::new()),
@@ -249,19 +461,28 @@ impl Session {
             water_target_ms: AtomicU32::new(water_target_ms),
             device_id,
             device_name,
+            #[cfg(test)]
+            disable_reverse_capture: AtomicBool::new(false),
+            #[cfg(test)]
+            force_reverse_spawn_fail: AtomicBool::new(false),
         }
     }
 
     /// 独立实例，供单元测试使用：不读注册表、不生成设备 ID。
     #[cfg(test)]
     pub(crate) fn for_test() -> Arc<Self> {
-        Arc::new(Self::with_parts(
+        let session = Self::with_parts(
             [1u8; protocol::DEVICE_ID_SIZE],
             "test".into(),
             protocol::DEFAULT_LISTEN_PORT as u32,
             false,
             protocol::rtp::WATER_TARGET_MS,
-        ))
+        );
+        // 测试只验证控制面/队列/代数，绝不启动真实 WASAPI 反向采集线程。
+        session
+            .disable_reverse_capture
+            .store(true, Ordering::Relaxed);
+        Arc::new(session)
     }
 
     // ── 身份与运行开关 ──
@@ -316,6 +537,21 @@ impl Session {
         self.audio_state.store(state as u8, Ordering::Release);
     }
 
+    /// 音频初始化 3 s 超时后的原子收尾：仅当状态仍是 `Pending` 时置为
+    /// `DeviceFailed` 并返回 true。若初始化线程已抢先写入 `Ready`（或失败态），
+    /// 返回 false 且不覆盖新状态——无条件 store 会把 `Ready` 改回失败，触发
+    /// EngineError 并在下次 Start 再起一个解码线程，形成两个解码线程。
+    pub(crate) fn fail_audio_if_pending(&self) -> bool {
+        self.audio_state
+            .compare_exchange(
+                AudioInitState::Pending as u8,
+                AudioInitState::DeviceFailed as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     pub(crate) fn audio_stats(&self) -> &Arc<AudioStats> {
         &self.audio_stats
     }
@@ -353,35 +589,71 @@ impl Session {
     }
 
     /// 重建媒体时间线：清空抖动缓冲并唤醒解码线程。
+    ///
+    /// 调用方若持有 `p2p` 锁，遵循 `p2p → jitter/decode_thread` 锁序。
     fn reset_media_timeline(&self) {
         self.jitter().reset();
         self.wake_decoder();
     }
 
+    /// 在 `p2p` 临界区内完成“清空绑定 + 代号递增 + 重置时间线”，返回新代号。
+    fn clear_binding_locked(&self, st: &mut P2pState) -> u64 {
+        let generation = st.generation.wrapping_add(1);
+        *st = P2pState {
+            generation,
+            ..P2pState::default()
+        };
+        self.reset_media_timeline();
+        generation
+    }
+
+    /// 释放锁后收尾：清理重试状态并按新代号停止旧反向发送器。
+    fn finish_reset(&self, generation: u64) {
+        self.clear_reverse_retry();
+        self.stop_reverse_sender(generation);
+    }
+
     /// 释放绑定：回到 READY，停反向发送，清空抖动缓冲。
     /// 控制面唯一的状态回退路径（超时 / 停止 / 引擎错误都走这里）。
     pub(crate) fn reset_to_ready(&self) {
-        self.with_p2p(|st| *st = P2pState::default());
-        self.stop_reverse_sender();
-        self.reset_media_timeline();
+        let generation = self.with_p2p(|st| self.clear_binding_locked(st));
+        self.finish_reset(generation);
+    }
+
+    /// 当前绑定仍是指定代号且会话仍在运行。
+    fn is_generation_current(&self, generation: u64) -> bool {
+        self.running() && self.with_p2p(|st| st.is_busy() && st.generation == generation)
+    }
+
+    /// 同一设备 CONNECT 参数变更令牌桶（必须在 `p2p` 临界区内调用）。
+    fn take_connect_change_token(&self, now: Instant) -> bool {
+        self.connect_rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_take(now)
     }
 
     /// 控制面超时：绑定设备 4.5 s 没有 CONNECT → 释放绑定、停止反向、回到 Ready。
     /// 只依据控制面保活判断（DTX 静音期间可能长时间没有 RTP）。
     pub(crate) fn check_peer_timeout(&self) -> bool {
-        let expired = {
-            let st = self.p2p.lock().unwrap_or_else(|e| e.into_inner());
+        // 超时判定与清空在同一 `p2p` 临界区内完成：否则 CONNECT 刚好在两者
+        // 之间刷新/重建的绑定会被随后的 reset 误清。
+        let expired = self.with_p2p(|st| {
             if !st.is_busy() {
-                return false;
+                return None;
             }
-            st.last_connect
+            let timed_out = st
+                .last_connect
                 .map(|t| t.elapsed() > Duration::from_millis(protocol::PEER_TIMEOUT_MS))
-                .unwrap_or(true)
-        };
-        if expired {
-            self.reset_to_ready();
+                .unwrap_or(true);
+            timed_out.then(|| self.clear_binding_locked(st))
+        });
+        if let Some(generation) = expired {
+            self.finish_reset(generation);
+            true
+        } else {
+            false
         }
-        expired
     }
 
     // ── 反向配置 / 统计 ──
@@ -409,7 +681,7 @@ impl Session {
             .sender
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(|s| s.is_alive()))
+            .and_then(|slot| slot.as_ref().map(|s| s.sender.is_alive()))
             .unwrap_or(false)
     }
 
@@ -427,38 +699,227 @@ impl Session {
         }
     }
 
-    /// 启动/重启反向发送器：先停旧的，保证同一时刻只有一个线程持有环回端点。
+    /// 把重启请求放进合并队列：只保留最新一条，串行执行，避免每次 CONNECT
+    /// 都向阻塞线程池投递一个任务。入队时分配单调序号，供 worker 判断自己
+    /// 是否仍是最新请求。
+    fn schedule_reverse_restart(self: &Arc<Self>, mut req: ReverseRequest) {
+        {
+            let mut q = self.reverse.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.next_seq = q.next_seq.wrapping_add(1);
+            req.seq = q.next_seq;
+            q.pending = Some(req);
+            if q.worker_active {
+                return;
+            }
+            q.worker_active = true;
+        }
+        let mut last_err = None;
+        for _ in 0..2 {
+            match self.spawn_reverse_restart_worker() {
+                Ok(_) => return,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        // 线程创建失败（极端资源耗尽）：清除活动标志但保留 latest pending 供
+        // 保活发现“pending 存在但无 worker”后重新调度。pending 此时不再算
+        // 在途重启（见 reverse_restart_pending_for），不会孤立地压制死线程检测
+        // 或端点/参数变更后的重启。
+        self.reverse
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker_active = false;
+        if let Some(e) = last_err {
+            logf!("[Reverse] 重启工作线程连续创建失败（{e}），留待后续 CONNECT 重新调度");
+        }
+    }
+
+    /// 启动一个反向重启工作线程；测试注入失败以覆盖线程创建失败路径。
+    fn spawn_reverse_restart_worker(
+        self: &Arc<Self>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self.force_reverse_spawn_fail.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other(
+                "induced reverse-restart spawn failure",
+            ));
+        }
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("reverse-restart".into())
+            .spawn(move || this.reverse_restart_worker())
+    }
+
+    /// 是否有针对该绑定（代号 + 目标参数完全一致）的重启请求正在排队或执行。
+    /// 重启阻塞期间槽位被取空，保活不得据此把发送线程误判为已死并再入队。
     ///
-    /// 本函数在 `spawn_blocking` 里排队执行，从入队到真正拿锁之间，会话可能
-    /// 已被停止 / 超时释放 / 被新的 CONNECT 改写参数。因此拿锁后必须重新
-    /// 校验当前绑定：不匹配就只停旧、绝不安装，否则会出现“UI 已停止但仍在
-    /// 采集环回并发送”，或旧参数覆盖新参数。
-    fn restart_reverse_sender(&self, addr: SocketAddr, ssrc: u32) {
-        // 中毒恢复：槽里只有 Option<ReverseSender>，取回内部值继续操作；
+    /// 只有工作线程确实活跃（`worker_active`）时 `pending` 才代表在途重启；
+    /// 线程创建失败留下的 `pending` 是等待重新调度的孤立请求，必须视为
+    /// “无在途重启”，否则保活会永久压制死线程检测与配置/端点变更重启。
+    fn reverse_restart_pending_for(
+        &self,
+        generation: u64,
+        src: SocketAddr,
+        reverse_port: u16,
+        ssrc: u32,
+    ) -> bool {
+        let q = self.reverse.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_in_flight = q.worker_active
+            && q.pending
+                .as_ref()
+                .is_some_and(|r| reverse_request_matches(r, generation, src, reverse_port, ssrc));
+        let active_in_flight = q
+            .active
+            .as_ref()
+            .is_some_and(|r| reverse_request_matches(r, generation, src, reverse_port, ssrc));
+        pending_in_flight || active_in_flight
+    }
+
+    /// 最新重启请求仍在队列里但已无工作线程处理（线程创建失败或 worker 提前
+    /// 退出）：保活需要据此重新调度，避免请求被永久搁置。
+    fn reverse_restart_orphan_for(
+        &self,
+        generation: u64,
+        src: SocketAddr,
+        reverse_port: u16,
+        ssrc: u32,
+    ) -> bool {
+        let q = self.reverse.queue.lock().unwrap_or_else(|e| e.into_inner());
+        !q.worker_active
+            && q.pending
+                .as_ref()
+                .is_some_and(|r| reverse_request_matches(r, generation, src, reverse_port, ssrc))
+    }
+
+    /// worker 完成重启后能否清除重试窗口：仅当本次不是死线程重试、且自己
+    /// 仍是最新请求（没有更晚的 pending，也没有同代号 pending）时才清除。
+    /// 否则会清掉重启期间保活为同代号新请求设置的 2 s 重试窗口，随后立刻
+    /// 消费同代号请求做二次 stop+start（二次断音），新线程秒退时还破坏最小
+    /// 重试间隔形成 1 Hz 抖动。
+    fn should_clear_reverse_retry(&self, req: ReverseRequest) -> bool {
+        if req.sender_dead {
+            return false;
+        }
+        let q = self.reverse.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending
+            .is_none_or(|pending| pending.seq <= req.seq && pending.generation != req.generation)
+    }
+
+    /// 合并队列的工作循环：当前任务完成后立刻取走期间到来的最新请求。
+    fn reverse_restart_worker(&self) {
+        loop {
+            let req = {
+                let mut q = self.reverse.queue.lock().unwrap_or_else(|e| e.into_inner());
+                match q.pending.take() {
+                    Some(req) => {
+                        q.active = Some(req);
+                        self.reverse.restart_epoch.fetch_add(1, Ordering::Release);
+                        req
+                    }
+                    None => {
+                        q.worker_active = false;
+                        return;
+                    }
+                }
+            };
+            let outcome = self.restart_reverse_sender(req);
+            // 安装/停止完成后才清除 active：保活若在重启期间读到空槽位，
+            // 只要 active 仍在就会抑制 sender_dead 误判。epoch 在锁内递增，
+            // 让跨过收尾瞬间的槽位快照也被识别为“重启刚切换过”而保守抑制。
+            {
+                let mut q = self.reverse.queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.active = None;
+                self.reverse.restart_epoch.fetch_add(1, Ordering::Release);
+            }
+            match outcome {
+                RestartOutcome::Started => {
+                    // 只有非死线程重试且自己仍是最新请求时才立即清限流；死线程
+                    // 重启要等它活过一个 CONNECT 周期后由保活路径清除（见
+                    // handle_control）。有同代号/更晚 pending 时保留重试窗口。
+                    if self.should_clear_reverse_retry(req) {
+                        self.clear_reverse_retry_for(req.generation);
+                    }
+                    if self.should_log_control_event() {
+                        if req.sender_dead {
+                            logf!(
+                                "[P2P] 反向发送线程已退出，已重启：ssrc={:#010x} port={}",
+                                req.ssrc,
+                                req.reverse_port
+                            );
+                        } else {
+                            logf!(
+                                "[P2P] 反向发送更新：ssrc={:#010x} port={}",
+                                req.ssrc,
+                                req.reverse_port
+                            );
+                        }
+                    }
+                }
+                RestartOutcome::Stopped => {
+                    if self.should_log_control_event() {
+                        logf!(
+                            "[P2P] 反向发送更新：ssrc={:#010x} port={}",
+                            req.ssrc,
+                            req.reverse_port
+                        );
+                    }
+                }
+                RestartOutcome::Stale => {}
+            }
+        }
+    }
+
+    /// 按请求安装/停止反向发送器。调用方必须持有 `reverse.restart`。
+    ///
+    /// 拿锁后先用完整的 `(generation, 源端点, reverse_port, reverse_ssrc)`
+    /// 复核请求仍属于当前绑定；过期请求直接返回，**不得触碰**当前发送器槽位。
+    /// 只有有效请求才会停旧并安装新；启动前后各复核一次，覆盖启动期间被停止/
+    /// 换代/改写参数的窗口。
+    fn restart_reverse_sender(&self, req: ReverseRequest) -> RestartOutcome {
+        // 中毒恢复：槽里只有 Option<InstalledSender>，取回内部值继续操作；
         // 若因中毒直接跳过，旧发送线程会继续跑而日志一无所知。
         let serial = self
             .reverse
             .restart
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // 新的 restart 代表新的启动意图：清掉上一个停止请求。若 UI 在本函数
-        // 持锁期间再次停止，会因 `try_lock` 失败重新置位，安装前的检查能看到。
-        self.reverse.stop_requested.store(false, Ordering::Release);
-        self.stop_reverse_sender_under(&serial, true);
+        let plan = plan_reverse_restart(self.running(), &self.p2p(), req);
+        if plan == ReversePlan::Ignore {
+            return RestartOutcome::Stale;
+        }
+        self.stop_reverse_sender_under(&serial, true, None);
+        let ReversePlan::Start(target) = plan else {
+            return RestartOutcome::Stopped;
+        };
         // 先等此前异步 stop 的旧线程退出，再安装新线程：旧线程可能卡在
         // WASAPI 初始化，不等就会与新采集线程短暂并存。
         self.wait_detached_reverse_senders();
-        if !self.reverse.stop_requested.load(Ordering::Acquire)
-            && should_start_reverse(self.running(), &self.p2p(), addr, ssrc)
-        {
-            let sender =
-                capture::ReverseSender::start(addr, ssrc, Arc::clone(&self.reverse_shared));
-            *self
-                .reverse
-                .sender
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(sender);
+        // 等待期间绑定可能已被释放/换代/改参数：安装前再复核一次。
+        if plan_reverse_restart(self.running(), &self.p2p(), req) != plan {
+            return RestartOutcome::Stale;
         }
+        // 测试只验证控制面与队列，不启动真实 WASAPI 反向采集线程。
+        #[cfg(test)]
+        if self.disable_reverse_capture.load(Ordering::Relaxed) {
+            return RestartOutcome::Started;
+        }
+        let sender =
+            capture::ReverseSender::start(target, req.ssrc, Arc::clone(&self.reverse_shared));
+        // start() 返回后仍需复核（启动期间可能发生停止/新会话）。过期时丢弃刚
+        // 启动的线程，由随后排队的有效请求重新安装。
+        if plan_reverse_restart(self.running(), &self.p2p(), req) != plan {
+            spawn_sender_join(sender, &self.reverse.detached);
+            return RestartOutcome::Stale;
+        }
+        *self
+            .reverse
+            .sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(InstalledSender {
+            sender,
+            generation: req.generation,
+        });
+        RestartOutcome::Started
     }
 
     /// 停止反向发送器（`stop()` 的 `join` 在槽位锁之外完成）。
@@ -471,27 +932,27 @@ impl Session {
     /// （restart 路径仍同步 join，见 [`Self::stop_reverse_sender_under`]。）
     ///
     /// 若 restart 正持锁同步 join 旧线程，**不能阻塞等锁**（那正是 UI 在
-    /// “驱动挂起、restart 等 join”时冻结的场景）：置停止请求并交给后台
-    /// 收尾线程，等 restart 释放锁后补一次 stop。
-    fn stop_reverse_sender(&self) {
+    /// “驱动挂起、restart 等 join”时冻结的场景）：提高停止阈值并交给后台
+    /// 收尾线程，等 restart 释放锁后只停掉代号低于阈值的旧发送器。
+    fn stop_reverse_sender(&self, stop_generation: u64) {
+        self.reverse
+            .stop_before_generation
+            .fetch_max(stop_generation, Ordering::AcqRel);
         match self.reverse.restart.try_lock() {
-            Ok(serial) => self.stop_reverse_sender_under(&serial, false),
+            Ok(serial) => self.stop_reverse_sender_under(&serial, false, Some(stop_generation)),
             Err(TryLockError::Poisoned(e)) => {
                 let serial = e.into_inner();
-                self.stop_reverse_sender_under(&serial, false);
+                self.stop_reverse_sender_under(&serial, false, Some(stop_generation));
             }
-            Err(TryLockError::WouldBlock) => {
-                self.reverse.stop_requested.store(true, Ordering::Release);
-                self.spawn_stop_after_restart();
-            }
+            Err(TryLockError::WouldBlock) => self.spawn_stop_after_restart(),
         }
     }
 
     /// restart 持锁期间收到的 UI 停止请求：在锁释放后补一次异步 stop。
     ///
-    /// 只置位不够：restart 可能已经越过安装前的 `stop_requested` 检查，
-    /// 随后才执行 install。收尾线程拿到锁后先复核请求，若期间已有新 restart
-    /// 清除请求（新会话已启动）则不得误杀。join 在锁外完成，不阻塞后续 restart。
+    /// 收尾线程只取走代号**小于停止阈值**的发送器：新会话随后安装的发送器
+    /// 代号更高，不会被误杀；旧 restart 即使越过检查点把旧代号的发送器装进
+    /// 槽位，也会在这里被精确回收。join 在锁外完成，不阻塞后续 restart。
     fn spawn_stop_after_restart(&self) {
         // 线程创建失败（极端资源耗尽）重试一次；仍失败则留日志，由下一次
         // restart 同步停止。不能静默丢失这次停止意图。
@@ -500,15 +961,16 @@ impl Session {
             let restart = Arc::clone(&self.reverse.restart);
             let sender = Arc::clone(&self.reverse.sender);
             let detached = Arc::clone(&self.reverse.detached);
-            let stop_requested = Arc::clone(&self.reverse.stop_requested);
+            let threshold = Arc::clone(&self.reverse.stop_before_generation);
             let spawned = std::thread::Builder::new()
                 .name("reverse-stop-late".into())
                 .spawn(move || {
                     let _serial = restart.lock().unwrap_or_else(|e| e.into_inner());
-                    if !stop_requested.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let old = sender.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let stop_generation = threshold.load(Ordering::Acquire);
+                    let old = take_installed_sender(
+                        &mut sender.lock().unwrap_or_else(|e| e.into_inner()),
+                        Some(stop_generation),
+                    );
                     if let Some(old) = old {
                         // 登记必须在 restart 锁内完成：否则排队中的新 restart
                         // 可能在“取走 sender”与“入表”之间拿到锁，看到空表
@@ -570,16 +1032,25 @@ impl Session {
     /// - 阻塞 UI 线程（`reset_to_ready` 路径），整个窗口冻结；
     /// - 把每次 keepalive 都要抢同一把锁的 `reverse_sender_alive()` 一起串住。
     ///
-    /// `wait` 为 true 时同步 join（restart 路径，已在 `spawn_blocking` 里，且
-    /// 必须等旧线程释放环回端点后才能安装新线程）；false 时交给后台线程 join。
-    fn stop_reverse_sender_under(&self, _serial: &MutexGuard<'_, ()>, wait: bool) {
+    /// `wait` 为 true 时同步 join（restart 路径，已在工作线程里，且必须等旧
+    /// 线程释放环回端点后才能安装新线程）；false 时交给后台线程 join。
+    /// `below` 为 `Some(g)` 时只停止代号小于 `g` 的旧发送器（UI 停止路径），
+    /// `None` 表示无条件替换槽位（restart 路径）。
+    fn stop_reverse_sender_under(
+        &self,
+        _serial: &MutexGuard<'_, ()>,
+        wait: bool,
+        below: Option<u64>,
+    ) {
         // 临时守卫在语句结束即释放，`stop()` 在锁外执行。
-        let old = self
-            .reverse
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let old = take_installed_sender(
+            &mut self
+                .reverse
+                .sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            below,
+        );
         let Some(old) = old else {
             return;
         };
@@ -591,20 +1062,39 @@ impl Session {
         spawn_sender_join(old, &self.reverse.detached);
     }
 
-    fn reverse_retry_at(&self) -> Option<Instant> {
-        *self
-            .reverse
+    fn reverse_retry_at_for(&self, generation: u64) -> Option<Instant> {
+        self.reverse
             .retry_at
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .and_then(|(g, at)| (g == generation).then_some(at))
     }
 
-    fn set_reverse_retry_at(&self, at: Option<Instant>) {
+    fn set_reverse_retry_at(&self, generation: u64, at: Instant) {
         *self
             .reverse
             .retry_at
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = at;
+            .unwrap_or_else(|e| e.into_inner()) = Some((generation, at));
+    }
+
+    fn clear_reverse_retry_for(&self, generation: u64) {
+        let mut retry = self
+            .reverse
+            .retry_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if retry.is_some_and(|(g, _)| g == generation) {
+            *retry = None;
+        }
+    }
+
+    fn clear_reverse_retry(&self) {
+        *self
+            .reverse
+            .retry_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     // ── 控制包处理 ──
@@ -632,6 +1122,10 @@ impl Session {
     ///
     /// 校验顺序（规范 5.7 第 5–7 步）：类型 → 负载布局 → 绑定关系。
     /// 任何一步失败都静默丢弃：控制面不回显错误，也不修改绑定状态。
+    ///
+    /// 绑定校验、参数变更限流、状态写入与时间线重置在同一个 `p2p` 临界区内
+    /// 原子完成；发送 ACK 前再次确认提交的代号仍有效且仍在运行，避免 UI 停止/
+    /// 快速重启与接收任务交错时旧流 CONNECT 覆盖新会话或对已失效绑定回 ACK。
     pub(crate) async fn handle_control(
         self: &Arc<Self>,
         header: &protocol::ControlHeader,
@@ -644,6 +1138,13 @@ impl Session {
             || !is_valid_control_header(header)
             || header.msg_type != protocol::TYPE_CONNECT
         {
+            return;
+        }
+        // 非单播/未指定/广播源既不是合法对端，也会让反向目标指向非单播地址。
+        if !is_valid_peer_source(src_addr) {
+            if self.should_log_control_reject() {
+                logf!("[P2P] CONNECT 源地址非法（{src_addr}），丢弃");
+            }
             return;
         }
 
@@ -660,134 +1161,216 @@ impl Session {
             return;
         }
         let now = Instant::now();
-        let peer = self.p2p();
-        let same_device = peer.is_busy() && peer.device_id == header.device_id;
+        let new_config = capture::OpusReverseConfig::from(&cfg);
+        // 槽位存活状态在其他锁下读取；在 p2p 临界区外先取快照，避免反向锁序。
+        // 先读重启纪元再读槽位：若两者之间/提交判断前重启开始或收尾，纪元会变化，
+        // 保活按“重启中”保守处理，避免把刚切换的槽位误判为死亡。
+        let sender_epoch = self.reverse.restart_epoch.load(Ordering::Acquire);
+        let sender_alive = self.reverse_sender_alive();
 
-        // v3 device_id 是公开标识，不是认证凭据。绑定期间固定完整源端点；
-        // 未认证的地址/端口变化不能迁移绑定或刷新保活。合法网络切换需等待超时后重连。
-        if same_device && !is_bound_peer_source(&peer, header.device_id, *src_addr) {
-            if self.should_log_control_reject() {
-                logf!("[P2P] 已绑定设备从新端点发起 CONNECT，拒绝未认证的端点迁移");
+        let decision = self.with_p2p(|st| {
+            if !self.running() {
+                return ControlDecision::SilentDrop;
             }
-            return;
-        }
+            let same_device = st.is_busy() && st.device_id == header.device_id;
 
-        // ── 已被其它设备占用：静默忽略，不回 ACK ──
-        // 注意：反向编码器配置的更新必须放在这道门之后。否则同网段任意主机
-        // 发一个参数合法的 CONNECT 就能改写当前会话的反向编码参数（码率/DTX/FEC），
-        // 属于最小权限缺陷（规范 5.7 第 7 步要求先校验绑定关系）。
-        if peer.is_busy() && !same_device {
-            return;
-        }
+            // v3 device_id 是公开标识，不是认证凭据。绑定期间固定完整源端点；
+            // 未认证的地址/端口变化不能迁移绑定或刷新保活。合法网络切换需等待超时后重连。
+            if same_device && !is_bound_peer_source(st, header.device_id, *src_addr) {
+                return ControlDecision::EndpointMismatch;
+            }
 
-        // 反向编码器配置只描述 Windows → Android；内容相同则不下发（避免每秒重置编码器）
-        self.reverse_shared.update_config(capture::OpusReverseConfig::from(&cfg));
+            // ── 已被其它设备占用：静默忽略，不回 ACK ──
+            // 注意：反向编码器配置的更新必须放在这道门之后。否则同网段任意主机
+            // 发一个参数合法的 CONNECT 就能改写当前会话的反向编码参数（码率/DTX/FEC），
+            // 属于最小权限缺陷（规范 5.7 第 7 步要求先校验绑定关系）。
+            if st.is_busy() && !same_device {
+                return ControlDecision::SilentDrop;
+            }
 
-        if !same_device {
-            // ── 建立绑定 ──
-            let reverse_ssrc = self.desired_reverse_ssrc(cfg.reverse_port);
-            self.with_p2p(|st| {
-                st.state = DEVICE_BUSY;
-                st.device_id = header.device_id;
-                st.addr = Some(*src_addr);
-                st.forward_ssrc = cfg.forward_ssrc;
-                st.reverse_ssrc = reverse_ssrc;
-                st.reverse_port = cfg.reverse_port;
-                st.last_connect = Some(now);
-            });
-            // 新会话：抖动缓冲与解码器状态全部重建
-            self.reset_media_timeline();
-            // restart 里的 stop 是同步 join，旧线程卡在启动段时可达几百 ms；
-            // 移出接收任务（spawn_blocking），避免顶住 RTP/CONNECT 入栈。
-            // ACK 不等线程起来：反向包晚 ~百 ms 到达只多喂几帧 PLC。
-            let addr = reverse_target(src_addr, cfg.reverse_port.max(1));
-            let this = Arc::clone(self);
-            tokio::task::spawn_blocking(move || this.restart_reverse_sender(addr, reverse_ssrc));
-            if self.should_log_control_event() {
-                logf!(
-                    "[P2P] 手机端 {} 已绑定（forward_ssrc={:#010x} reverse_ssrc={:#010x} reverse_port={}）",
-                    src_addr.ip(),
-                    cfg.forward_ssrc,
+            if !st.is_busy() {
+                // ── 建立绑定 ──
+                // 新绑定视为一次参数变更，消耗令牌桶配额（避免 Stop→Start 抖动刷绑定）。
+                if !self.take_connect_change_token(now) {
+                    return ControlDecision::RateLimited;
+                }
+                let reverse_ssrc = self.desired_reverse_ssrc(cfg.reverse_port);
+                let generation = st.generation.wrapping_add(1);
+                *st = P2pState {
+                    state: DEVICE_BUSY,
+                    device_id: header.device_id,
+                    addr: Some(*src_addr),
+                    forward_ssrc: cfg.forward_ssrc,
                     reverse_ssrc,
-                    cfg.reverse_port
-                );
+                    reverse_port: cfg.reverse_port,
+                    last_connect: Some(now),
+                    generation,
+                    reverse_config: Some(new_config),
+                };
+                // 新会话：抖动缓冲与解码器状态在绑定提交的同一临界区内重建。
+                self.reset_media_timeline();
+                return ControlDecision::Accepted(ControlOutcome {
+                    generation,
+                    forward_ssrc: cfg.forward_ssrc,
+                    reverse_ssrc,
+                    new_binding: true,
+                    new_session: true,
+                    // 反向关闭时新绑定不需要启动线程；旧发送器已由 reset 路径
+                    // 按代号阈值停止，迟到的收尾线程也只会回收旧代号。
+                    reverse_request: (reverse_ssrc != 0).then_some(ReverseRequest {
+                        generation,
+                        src: *src_addr,
+                        reverse_port: cfg.reverse_port,
+                        ssrc: reverse_ssrc,
+                        sender_dead: false,
+                        seq: 0,
+                    }),
+                    set_retry: false,
+                    clear_retry: false,
+                });
             }
-            self.send_connect_ack(socket, src_addr, reverse_ssrc, cfg.forward_ssrc)
-                .await;
-            return;
-        }
 
-        // ── 同一设备的周期 CONNECT（保活 / 参数同步）──
-        // forward_ssrc 变化表示新会话：必须重置抖动缓冲/解码器并换反向 SSRC
-        let new_session = peer.forward_ssrc != cfg.forward_ssrc;
-        let want_reverse = cfg.reverse_port != 0 && self.reverse_enabled();
-        let reverse_stale = new_session
-            || peer.reverse_port != cfg.reverse_port
-            || (peer.reverse_ssrc != 0) != want_reverse;
-        // 槽位里还有 ReverseSender 但线程已经结束：必须重启，否则保活一直显示健康。
-        // 这种情况不换 SSRC（换号会让 Android 无谓地重建解码器/播放缓冲）。
-        let sender_dead = want_reverse && peer.reverse_ssrc != 0 && !self.reverse_sender_alive();
-        let need_restart = should_restart_reverse(
-            reverse_stale,
-            sender_dead,
-            self.reverse_retry_at(),
-            now,
-            REVERSE_RETRY_MIN,
-        );
+            // ── 同一设备的周期 CONNECT（保活 / 参数同步）──
+            // forward_ssrc 变化表示新会话：必须重置抖动缓冲/解码器并换反向 SSRC
+            let new_session = st.forward_ssrc != cfg.forward_ssrc;
+            let want_reverse = cfg.reverse_port != 0 && self.reverse_enabled();
+            let reverse_stale = new_session
+                || st.reverse_port != cfg.reverse_port
+                || (st.reverse_ssrc != 0) != want_reverse;
+            let config_changed = st.reverse_config != Some(new_config);
+            // 只有真正改写绑定/编码器状态才消耗令牌；每秒保活不占配额。
+            if (reverse_stale || config_changed) && !self.take_connect_change_token(now) {
+                return ControlDecision::RateLimited;
+            }
+            // 槽位里还有 ReverseSender 但线程已经结束：必须重启，否则保活一直显示健康。
+            // 这种情况不换 SSRC（换号会让 Android 无谓地重建解码器/播放缓冲）。
+            // 但合并在途重启会临时取空槽位：若有针对当前绑定的请求正在排队/执行，
+            // 空槽位是预期中间态而不是线程死亡，不得再入队一次重启/设重试窗口。
+            let restart_pending = self.reverse_restart_pending_for(
+                st.generation,
+                *src_addr,
+                st.reverse_port,
+                st.reverse_ssrc,
+            );
+            // 有 pending 但没有 worker（线程创建失败/worker 提前退出）不是
+            // 在途重启，而是必须由本次保活重新调度的孤立请求。
+            let restart_orphan = self.reverse_restart_orphan_for(
+                st.generation,
+                *src_addr,
+                st.reverse_port,
+                st.reverse_ssrc,
+            );
+            let restart_raced = self.reverse.restart_epoch.load(Ordering::Acquire) != sender_epoch;
+            let sender_dead = want_reverse
+                && st.reverse_ssrc != 0
+                && !sender_alive
+                && !restart_pending
+                && !restart_raced;
+            let need_restart = restart_orphan
+                || should_restart_reverse(
+                    reverse_stale,
+                    sender_dead,
+                    self.reverse_retry_at_for(st.generation),
+                    now,
+                    REVERSE_RETRY_MIN,
+                );
 
-        let reverse_ssrc = if reverse_stale {
-            self.desired_reverse_ssrc(cfg.reverse_port)
-        } else {
-            peer.reverse_ssrc
-        };
+            let generation = if reverse_stale {
+                st.generation = st.generation.wrapping_add(1);
+                st.generation
+            } else {
+                st.generation
+            };
+            let reverse_ssrc = if reverse_stale {
+                self.desired_reverse_ssrc(cfg.reverse_port)
+            } else {
+                st.reverse_ssrc
+            };
 
-        self.with_p2p(|st| {
             st.addr = Some(*src_addr);
             st.forward_ssrc = cfg.forward_ssrc;
             st.reverse_ssrc = reverse_ssrc;
             st.reverse_port = cfg.reverse_port;
             st.last_connect = Some(now);
+            st.reverse_config = Some(new_config);
+            if new_session {
+                self.reset_media_timeline();
+            }
+
+            ControlDecision::Accepted(ControlOutcome {
+                generation,
+                forward_ssrc: cfg.forward_ssrc,
+                reverse_ssrc,
+                new_binding: false,
+                new_session,
+                reverse_request: need_restart.then_some(ReverseRequest {
+                    generation,
+                    src: *src_addr,
+                    reverse_port: cfg.reverse_port,
+                    ssrc: reverse_ssrc,
+                    sender_dead,
+                    seq: 0,
+                }),
+                set_retry: need_restart && sender_dead,
+                // 只在线程活过一个完整 CONNECT 周期后清除限流，避免“刚重启就退出”
+                // 的线程把 1 Hz 重试重新放开。
+                clear_retry: !need_restart && !sender_dead && sender_alive,
+            })
         });
 
-        if new_session {
-            self.reset_media_timeline();
-            if self.should_log_control_event() {
-                logf!("[P2P] forward_ssrc 变化 → 新会话，已重置抖动缓冲");
+        let outcome = match decision {
+            ControlDecision::SilentDrop => return,
+            ControlDecision::EndpointMismatch => {
+                if self.should_log_control_reject() {
+                    logf!("[P2P] 已绑定设备从新端点发起 CONNECT，拒绝未认证的端点迁移");
+                }
+                return;
             }
+            ControlDecision::RateLimited => {
+                if self.should_log_control_reject() {
+                    logf!("[P2P] CONNECT 参数变更过于频繁，丢弃（令牌桶限流）");
+                }
+                return;
+            }
+            ControlDecision::Accepted(outcome) => outcome,
+        };
+
+        // 提交后先复核：UI 可能在临界区外刚刚停止/复位并递增了代号。
+        if !self.is_generation_current(outcome.generation) {
+            return;
         }
-        if need_restart {
-            if sender_dead {
-                self.set_reverse_retry_at(Some(now));
+        // 反向编码器配置只描述 Windows → Android；内容相同则不下发（避免每秒重置编码器）
+        self.reverse_shared.update_config(new_config);
+
+        if outcome.new_binding {
+            if self.should_log_control_event() {
+                logf!(
+                    "[P2P] 手机端 {} 已绑定（forward_ssrc={:#010x} reverse_ssrc={:#010x} reverse_port={}）",
+                    src_addr.ip(),
+                    outcome.forward_ssrc,
+                    outcome.reverse_ssrc,
+                    cfg.reverse_port
+                );
             }
-            // 同上：restart 含同步 join，移出接收任务；串行锁保证与后续 restart
-            // 互斥，限流清除（依赖 restart 完成）也一并移入。
-            let addr = reverse_target(src_addr, cfg.reverse_port.max(1));
-            let dead = sender_dead;
-            let stale = reverse_stale;
-            let port = cfg.reverse_port;
-            let this = Arc::clone(self);
-            tokio::task::spawn_blocking(move || {
-                this.restart_reverse_sender(addr, reverse_ssrc);
-                if this.should_log_control_event() {
-                    if stale {
-                        logf!("[P2P] 反向发送更新：ssrc={reverse_ssrc:#010x} port={port}");
-                    } else {
-                        logf!(
-                            "[P2P] 反向发送线程已退出，已重启：ssrc={reverse_ssrc:#010x} port={port}"
-                        );
-                    }
-                }
-                if !dead && this.reverse_sender_alive() {
-                    this.set_reverse_retry_at(None);
-                }
-            });
-        } else if !sender_dead && self.reverse_sender_alive() {
-            // 只在线程活过一个完整 CONNECT 周期后清除限流，避免“刚重启就退出”
-            // 的线程把 1 Hz 重试重新放开。
-            self.set_reverse_retry_at(None);
+        } else if outcome.new_session && self.should_log_control_event() {
+            logf!("[P2P] forward_ssrc 变化 → 新会话，已重置抖动缓冲");
         }
 
-        self.send_connect_ack(socket, src_addr, reverse_ssrc, cfg.forward_ssrc)
+        if outcome.set_retry {
+            self.set_reverse_retry_at(outcome.generation, now);
+        }
+        if let Some(req) = outcome.reverse_request {
+            // 合并队列 + 串行锁；不再每次 CONNECT 一个 spawn_blocking。
+            self.schedule_reverse_restart(req);
+        } else if outcome.clear_retry {
+            self.clear_reverse_retry_for(outcome.generation);
+        }
+
+        // 发送 ACK 前确认提交的 generation 仍有效且仍运行；否则绑定已失效，不回 ACK。
+        if !self.is_generation_current(outcome.generation) {
+            return;
+        }
+        self.send_connect_ack(socket, src_addr, outcome.reverse_ssrc, outcome.forward_ssrc)
             .await;
     }
 }
@@ -836,10 +1419,7 @@ fn spawn_sender_join(
     let spawned = std::thread::Builder::new()
         .name("reverse-stop".into())
         .spawn(move || {
-            let sender = background
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let sender = background.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(sender) = sender {
                 sender.stop();
             }
@@ -859,23 +1439,48 @@ fn spawn_sender_join(
     }
 }
 
-/// 重启任务在拿锁后是否仍可安装新发送器。
+/// 重启请求在拿锁后是否仍属于当前绑定，以及应停止还是启动发送器。
 ///
-/// 任务在 `spawn_blocking` 里排队期间，会话可能被停止 / 超时释放，
-/// 或者绑定已被更晚的 CONNECT 改成另一组地址/端口/SSRC。只有请求参数
-/// 与当前绑定完全一致且仍在运行，安装才是安全的。
-fn should_start_reverse(
-    running: bool,
-    peer: &P2pState,
-    addr: SocketAddr,
-    ssrc: u32,
-) -> bool {
-    ssrc != 0
-        && running
+/// 排队/等待期间，会话可能被停止、超时释放，或者绑定已被更晚的 CONNECT
+/// 改成另一组地址/端口/SSRC/代号。只有请求的完整参数与当前绑定逐项一致且
+/// 仍在运行才算有效；过期请求返回 `Ignore`，调用方**不得**再触碰发送器槽位。
+fn plan_reverse_restart(running: bool, peer: &P2pState, req: ReverseRequest) -> ReversePlan {
+    let still_current = running
         && peer.is_busy()
-        && peer.addr.map(|a| a.ip()) == Some(addr.ip())
-        && peer.reverse_port == addr.port()
-        && peer.reverse_ssrc == ssrc
+        && peer.generation == req.generation
+        && peer.addr == Some(req.src)
+        && peer.reverse_port == req.reverse_port
+        && peer.reverse_ssrc == req.ssrc;
+    if !still_current {
+        return ReversePlan::Ignore;
+    }
+    if req.ssrc != 0 && req.reverse_port != 0 {
+        ReversePlan::Start(reverse_target(&req.src, req.reverse_port))
+    } else {
+        // 反向被关闭/端口归零：有效请求只负责停掉旧发送器。
+        ReversePlan::Stop
+    }
+}
+
+/// 迟到的停止收尾是否应回收该代号的发送器：`below` 为 `Some(g)` 时只回收
+/// 代号 `< g` 的旧发送器，新会话安装的更高代号不能被误杀。
+fn should_stop_sender(installed_generation: u64, below: Option<u64>) -> bool {
+    below.is_none_or(|threshold| installed_generation < threshold)
+}
+
+/// 从槽位取出发送器：`below` 为 `Some(g)` 时只取代号 `< g` 的旧发送器。
+fn take_installed_sender(
+    slot: &mut Option<InstalledSender>,
+    below: Option<u64>,
+) -> Option<capture::ReverseSender> {
+    let should_take = slot
+        .as_ref()
+        .is_some_and(|installed| should_stop_sender(installed.generation, below));
+    if should_take {
+        slot.take().map(|installed| installed.sender)
+    } else {
+        None
+    }
 }
 
 /// 死发送线程的最小重试间隔。
@@ -893,6 +1498,6 @@ fn should_restart_reverse(
     } else if !sender_dead {
         false
     } else {
-        last_retry.is_none_or(|t| now.duration_since(t) >= min_interval)
+        last_retry.is_none_or(|t| now.saturating_duration_since(t) >= min_interval)
     }
 }

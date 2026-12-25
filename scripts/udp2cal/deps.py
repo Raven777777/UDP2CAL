@@ -21,11 +21,13 @@ from . import config, env as envmod, runner
 
 
 def _backup(path: Path, logger=None) -> Optional[Path]:
-    """生成带时间戳的备份，避免覆盖上一次备份。"""
+    """生成带时间戳的备份，避免覆盖上一次备份（并发时也保证唯一名）。"""
     if not path.exists():
         return None
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    target = path.with_name("{}.{}.bak".format(path.name, stamp))
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    target = path.with_name("{}.{}-{}.bak".format(path.name, stamp, os.getpid()))
+    if target.exists():
+        target = path.with_name("{}.{}-{}-{}.bak".format(path.name, stamp, os.getpid(), config.unique_token()))
     try:
         shutil.copy2(str(path), str(target))
     except OSError as exc:
@@ -136,6 +138,21 @@ def _escape_property(value: str) -> str:
     return "".join(out)
 
 
+def resolve_sdk_path(project_dir: Path, value: str) -> Path:
+    """把 local.properties 里的 sdk.dir 解析为绝对路径。
+
+    Gradle 以项目目录（android/）为基准解析相对路径，这里必须保持一致；
+    否则脚本在仓库根判断“无效”并改写，Gradle 仍可能读到另一个目录。
+    """
+    path = Path(str(value).strip())
+    if not path.is_absolute():
+        path = Path(project_dir) / path
+    try:
+        return path.resolve()
+    except OSError:
+        return Path(os.path.abspath(str(path)))
+
+
 def resolve_sdk(project_dir: Path, detected: envmod.SdkInfo, logger) -> envmod.SdkInfo:
     """确定唯一生效的 SDK。
 
@@ -146,53 +163,96 @@ def resolve_sdk(project_dir: Path, detected: envmod.SdkInfo, logger) -> envmod.S
     current = read_sdk_dir(project_dir)
     if not current:
         return detected
-    path = Path(current)
+    path = resolve_sdk_path(project_dir, current)
     if not path.is_dir() or not envmod.is_valid_sdk(path):
         logger.warn(
             "local.properties 的 sdk.dir 无效: {}（改用 {}）".format(current, detected.root)
         )
         return detected
-    if path.resolve() != detected.root.resolve():
+    if path.resolve() != Path(detected.root).resolve():
         logger.warn(
             "local.properties 的 sdk.dir({}) 与检测到的 SDK 不同，按 Gradle 的优先级使用它".format(current)
         )
     return envmod.SdkInfo(root=path, source="local.properties")
 
 
+def _read_properties_lines(path: Path) -> Optional[List[str]]:
+    """按 ISO-8859-1 读 Properties 文件，保留 GBK/ANSI 等原始字节。
+
+    不能用 str.splitlines()：它会把 U+0085 等控制字符也当换行，而 GBK
+    双字节字符的尾字节恰好可能落在这些字节上，导致重新写回时内容被拆坏。
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    lines = re.split(r"\r\n|\n|\r", raw.decode("latin-1"))
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def read_sdk_dir(project_dir: Path) -> Optional[str]:
     props = project_dir / "local.properties"
     if not props.exists():
         return None
-    try:
-        for line in props.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or "=" not in stripped:
-                continue
-            key, _, value = stripped.partition("=")
-            if key.strip() == "sdk.dir":
-                return _unescape_property(value.strip())
-    except OSError:
+    lines = _read_properties_lines(props)
+    if lines is None:
         return None
-    return None
+    found: Optional[str] = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        if key.strip() == "sdk.dir":
+            # Java Properties 以最后一条同名键为准；空/纯空白值视为未设置。
+            parsed = _unescape_property(value.strip()).strip()
+            found = parsed or None
+    return found
 
 
 def ensure_local_properties(project_dir: Path, sdk: envmod.SdkInfo, logger) -> bool:
     """校验并修正 local.properties 中的 sdk.dir（修改前备份）。"""
     props = project_dir / "local.properties"
+    try:
+        sdk_root = resolve_sdk_path(project_dir, str(sdk.root))
+    except OSError:
+        sdk_root = Path(sdk.root)
+    with config.file_lock(props):
+        return _ensure_local_properties_locked(project_dir, props, sdk_root, logger)
+
+
+def _ensure_local_properties_locked(
+    project_dir: Path, props: Path, sdk_root: Path, logger
+) -> bool:
     current = read_sdk_dir(project_dir)
     backup: Optional[Path] = None
     if current:
-        current_path = Path(current)
+        current_path = resolve_sdk_path(project_dir, current)
+        raw_absolute = Path(str(current).strip()).is_absolute()
         if current_path.is_dir():
-            if current_path.resolve() == sdk.root.resolve() and envmod.is_valid_sdk(current_path):
+            # 相对路径即使恰好指向正确的 SDK 也要改写：Gradle daemon 的工作目录
+            # 不一定在 android/，build.gradle.kts 的 ndkRoot() 会把相对路径解析错。
+            if (
+                raw_absolute
+                and current_path.resolve() == sdk_root.resolve()
+                and envmod.is_valid_sdk(current_path)
+            ):
                 logger.detail("local.properties: sdk.dir 正确")
                 return True
             if not envmod.is_valid_sdk(current_path):
                 logger.warn("local.properties 的 sdk.dir 不是有效的 SDK: {}，将改写".format(current))
-            else:
+            elif current_path.resolve() != sdk_root.resolve():
                 logger.warn(
                     "local.properties 的 sdk.dir({}) 与本次使用的 SDK 不同，将改写为 {}".format(
-                        current, sdk.root
+                        current, sdk_root
+                    )
+                )
+            else:
+                logger.detail(
+                    "local.properties 的 sdk.dir 为相对路径（{}），将改写为绝对路径 {}".format(
+                        current, sdk_root
                     )
                 )
         else:
@@ -207,33 +267,36 @@ def ensure_local_properties(project_dir: Path, sdk: envmod.SdkInfo, logger) -> b
             return False
         logger.hint("已备份至 {}".format(backup.name))
 
-    lines = []
-    if props.exists():
-        try:
-            lines = props.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            lines = []
+    lines = _read_properties_lines(props) if props.exists() else []
+    if lines is None:
+        lines = []
 
-    entry = "sdk.dir={}".format(_escape_property(str(sdk.root)))
-    replaced = False
-    for index, line in enumerate(lines):
+    entry = "sdk.dir={}".format(_escape_property(str(sdk_root)))
+    # 删除全部重复的 sdk.dir 行，只保留文件末尾这一条，避免 Java 按最后一条取值
+    kept: List[str] = []
+    for line in lines:
         stripped = line.strip()
-        if stripped.startswith("#") or "=" not in stripped:
-            continue
-        key = stripped.split("=", 1)[0].strip()
-        if key == "sdk.dir":
-            lines[index] = entry
-            replaced = True
-            break
-    if not replaced:
-        lines.append(entry)
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key == "sdk.dir":
+                continue
+        kept.append(line)
+    kept.append(entry)
 
+    text = "\n".join(kept).rstrip("\n") + "\n"
+    temp = config.unique_temp_path(props)
     try:
-        props.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+        # 使用 Path.write_text 保持单测可 mock；写入唯一临时文件后再原子替换
+        temp.write_text(text, encoding="latin-1")
+        os.replace(str(temp), str(props))
     except OSError as exc:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
         logger.error("写入 local.properties 失败: {}".format(exc))
         return False
-    logger.ok("已写入 sdk.dir={}".format(sdk.root))
+    logger.ok("已写入 sdk.dir={}".format(sdk_root))
     return True
 
 

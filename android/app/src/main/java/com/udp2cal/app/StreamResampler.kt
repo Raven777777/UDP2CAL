@@ -1,6 +1,7 @@
 package com.udp2cal.app
 
 import com.udp2cal.app.native.ProtocolNative
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 相位连续的多相 FIR 重采样器（JNI 胶水）。
@@ -18,12 +19,17 @@ import com.udp2cal.app.native.ProtocolNative
  */
 class StreamResampler(private val channels: Int = 2) : AutoCloseable {
 
-    private var handle: Long = ProtocolNative.rsCreate(channels).also {
-        check(it != 0L) { "channels 必须在 1..=32：$channels" }
-    }
+    private val handle = AtomicLong(
+        ProtocolNative.rsCreate(channels).also {
+            check(it != 0L) { "channels 必须在 1..=32：$channels" }
+        }
+    )
 
-    /** 输出（交错 short）；Rust 侧保证最坏比率 + 满块也装得下 */
-    private val out = ShortArray(ProtocolNative.rsMaxOutputShorts(handle))
+    /** 当前句柄；0 表示已 close（并发 close 只会有一个线程摘到非 0 值）。 */
+    private val h: Long get() = handle.get()
+
+    /** 输出（交错 short）；按 `rsMaxOutputShorts` 的全局最坏上界分配 */
+    private val out = ShortArray(ProtocolNative.rsMaxOutputShorts(handle.get()))
 
     /** 当前实际使用的比率：`源/设备 × (1 + adjust)` */
     val ratio: Double
@@ -42,6 +48,7 @@ class StreamResampler(private val channels: Int = 2) : AutoCloseable {
         ProtocolNative.rsSetAdjust(alive(), u)
     }
 
+    /** 清空相位与历史（下一次输出从静音淡入，与全新实例逐样本一致） */
     fun reset() {
         ProtocolNative.rsReset(alive())
     }
@@ -50,6 +57,12 @@ class StreamResampler(private val channels: Int = 2) : AutoCloseable {
      * 重采样 [frames] 帧（交错、每帧 [channels] 个 short）。
      *
      * `offset` 是 [src] 中第一个样本的下标（单位：short）。
+     * `frames` 必须在 `0..=CAPACITY_FRAMES`；越界（负值或超过上界）时 native 返回
+     * `-1`，本方法抛出 [IllegalStateException]，且**不改变**重采样器状态（后续正常
+     * 输入输出与从未调用过非法参数一致）。
+     *
+     * 输出写入内部 [buffer]：JNI 侧按本次 `frames` 的最坏输出上界校验容量，但仍
+     * 不超过 `rsMaxOutputShorts`（按 `CAPACITY_FRAMES` 分配的最大缓冲）。
      *
      * @return 写入 [buffer] 的 short 个数（0 表示本块没有输出）
      */
@@ -61,11 +74,14 @@ class StreamResampler(private val channels: Int = 2) : AutoCloseable {
         return n
     }
 
+    /**
+     * 释放 native 句柄。幂等且线程安全：`getAndSet(0)` 保证并发 `close()` 只有
+     * 一个线程调用 destroy；之后任何方法调用都会看到 `alive()` 抛出
+     * [IllegalStateException]（或 native 查不到句柄而返回失败），不会 UAF。
+     */
     override fun close() {
-        if (handle != 0L) {
-            ProtocolNative.rsDestroy(handle)
-            handle = 0L
-        }
+        val old = handle.getAndSet(0L)
+        if (old != 0L) ProtocolNative.rsDestroy(old)
     }
 
     @Suppress("deprecation")
@@ -74,8 +90,9 @@ class StreamResampler(private val channels: Int = 2) : AutoCloseable {
     }
 
     private fun alive(): Long {
-        check(handle != 0L) { "StreamResampler 已释放" }
-        return handle
+        val current = h
+        check(current != 0L) { "StreamResampler 已释放" }
+        return current
     }
 
     companion object {

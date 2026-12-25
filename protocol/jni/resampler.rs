@@ -14,11 +14,8 @@ struct RsInner {
     out_i16: Vec<i16>,
 }
 
-unsafe fn rs_ref(h: Handle) -> Option<&'static RsHandle> {
-    if h == 0 {
-        return None;
-    }
-    (h as *const RsHandle).as_ref()
+fn rs_ref(h: Handle) -> Option<Arc<RsHandle>> {
+    lookup_handle(h)
 }
 
 // ═══════════════════════ 重采样器（三端唯一实现） ═══════════════════════
@@ -50,7 +47,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_rsCreat
     if !(1..=32).contains(&channels) {
         return 0;
     }
-    Box::into_raw(Box::new(RsHandle {
+    register_handle(RsHandle {
         inner: Mutex::new(RsInner {
             rs: Resampler::new(channels as usize),
             in_i16: Vec::new(),
@@ -58,7 +55,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_rsCreat
             out_f32: Vec::new(),
             out_i16: Vec::new(),
         }),
-    })) as Handle
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -67,9 +64,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_rsDestr
     _this: jobject,
     h: Handle,
 ) {
-    if h != 0 {
-        drop(Box::from_raw(h as *mut RsHandle));
-    }
+    let _ = unregister_handle::<RsHandle>(h);
 }
 
 #[unsafe(no_mangle)]
@@ -138,8 +133,12 @@ handle_scalar!(
 
 /// 重采样 `src[offset .. offset + frames*channels)`，结果写入 `out`。
 ///
-/// 返回写入 `out` 的 `short` 数；句柄无效、参数越界或 `out` 装不下最坏情况
-/// 时返回 `-1`（此时**不推进**任何状态，调用方必须按上界分配 `out`）。
+/// 返回写入 `out` 的 `short` 数；句柄无效、参数越界或 `out` 装不下**本次**
+/// `frames` 的最坏输出上界
+/// （`Resampler::max_output_frames(frames) * channels`，不超过
+/// [`MAX_OUTPUT_FRAMES`] × 声道数，即 `rsMaxOutputShorts` 的全局上界）时返回
+/// `-1`（此时**不推进**任何状态）。调用方仍可按 `rsMaxOutputShorts` 一次性
+/// 分配最大缓冲，但只处理 480 帧时不再被迫按 4096 帧的最坏上界扩容。
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_rsProcess(
     env: Env,
@@ -160,10 +159,16 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_rsProce
     let mut g = lock(&handle.inner);
     let channels = g.rs.channels();
     let count = frames as usize * channels;
-    // 先确认输出容量，再动状态：处理完才发现装不下就无法回滚相位与历史
-    let needed = MAX_OUTPUT_FRAMES * channels;
-    let f = fns(env);
-    if out.is_null() || (f.GetArrayLength)(env, out) < needed as jint {
+    // 先确认输出容量，再动状态：处理完才发现装不下就无法回滚相位与历史。
+    // 容量按本次 frames 计算，但绝不超过 `rsMaxOutputShorts` 的全局上界。
+    let needed =
+        g.rs.max_output_frames(frames as usize)
+            .saturating_mul(channels);
+    let max_shorts = MAX_OUTPUT_FRAMES * channels;
+    if needed > max_shorts || out.is_null() {
+        return -1;
+    }
+    if (fns(env).GetArrayLength)(env, out) < needed as jint {
         return -1;
     }
     if !read_shorts(env, src, offset, count as jint, &mut g.in_i16) {

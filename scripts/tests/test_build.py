@@ -181,6 +181,41 @@ class DoctorExitCodeTest(unittest.TestCase):
 
         self.assertEqual(code, 1)
 
+    def test_fix_reports_local_properties_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jdk_home = Path(tmp) / "jdk"
+            (jdk_home / "bin").mkdir(parents=True)
+            jdk = envmod.JavaInfo(jdk_home, version="21", major=21)
+            project = Path(tmp) / "android"
+            project.mkdir()
+            target = {"dir": project, "prefix": "udp2cal", "label": "test"}
+            logger = support.FakeLogger()
+
+            with patch.object(build, "make_logger", return_value=logger), \
+                    patch.object(build.proxymod, "report"), \
+                    patch.object(build.envmod, "detect_javas", return_value=[jdk]), \
+                    patch.object(build.envmod, "detect_sdks", return_value=[self.sdk]), \
+                    patch.object(build.envmod, "detect_rust", return_value=self.rust), \
+                    patch.object(build.envmod, "detect_cmake", return_value=(Path("cmake"), "3.22.1")), \
+                    patch.object(build.envmod, "detect_msvc", return_value=Path("msvc")), \
+                    patch.object(build.envmod, "detect_adb", return_value=Path("adb")), \
+                    patch.object(build.envmod, "missing_components", return_value=[]), \
+                    patch.object(build.envmod, "installed_rust_targets", return_value=self.targets), \
+                    patch.dict(config.ANDROID_TARGETS, {"modern": target}), \
+                    patch.object(build, "_check_projects", return_value=0), \
+                    patch.object(build.opusmod, "check", return_value=True), \
+                    patch.object(build.deps, "ensure_gradle_wrapper", return_value=True), \
+                    patch.object(build.deps, "resolve_sdk", return_value=self.sdk), \
+                    patch.object(build.deps, "ensure_local_properties", return_value=False), \
+                    patch.object(build.deps, "ensure_sdk_components", return_value=True), \
+                    patch.object(build.deps, "ensure_rust_target", return_value=True):
+                code = build.doctor(SimpleNamespace(
+                    verbose=False, java_home=None, sdk_dir=None, adb=None, fix=True
+                ))
+
+        self.assertEqual(code, 1)
+        self.assertTrue(any("local.properties" in text for text in logger.texts("error")))
+
     def test_cmake_below_project_minimum_returns_nonzero(self):
         code, _ = self._run_doctor(cmake=(Path("cmake"), "3.21.9"))
 
