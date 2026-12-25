@@ -33,13 +33,6 @@ ui.auto_start = Always
 ui.reverse_stream = Reverse
 ui.not_enabled = Disabled
 
-pair.title = New device
-pair.ip = IP  {ip}
-pair.device_id = ID  {id}
-pair.hint = Allow only if this is your phone
-pair.allow = Allow
-pair.deny = Deny
-
 unit.kbps = kbps
 unit.db = dB
 unit.ms = ms
@@ -55,8 +48,6 @@ notice.ip_empty = Listen address cannot be empty
 notice.ip_invalid = Listen address "{ip}" is not a valid IP
 notice.firewall_restore_failed = Could not add a firewall rule for port {port}; still using port {old_port}, and restoring the old rule also failed ({re}). Run as administrator and retry
 notice.firewall_failed = Could not add a firewall rule for port {port}; still using port {old_port}: {err}. Run as administrator and retry
-notice.pair_allowed = Allowed {ip} ({id}) to connect; waiting for the phone to reconnect
-notice.pair_denied = Denied the connection request from {ip} ({id})
 
 engine.audio_stream_failed = Audio output stream failed and could not be rebuilt. Check VB-Cable/audio service and start again
 engine.listen_failed = Failed to listen on {addr}: {kind} (port in use or address unavailable)

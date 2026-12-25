@@ -14,7 +14,6 @@ use crate::session;
 use crate::tray;
 use crate::ui;
 use iced::{Subscription, Task, Theme};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -36,10 +35,6 @@ pub(crate) enum Message {
     Disconnected,
     /// 引擎级失败（监听失败 / 音频初始化失败）：必须回到停止态并把原因显示出来
     EngineError(String),
-    /// 未配对设备请求连接：必须由本机用户显式允许后才建立绑定。
-    PairingRequest(PairingRequest),
-    AllowPairing,
-    DenyPairing,
     HideWindow,
     ShowWindow,
     Quit,
@@ -49,13 +44,6 @@ pub(crate) enum Message {
 pub(crate) struct StatusInfo {
     pub(crate) bitrate_kbps: f32,
     pub(crate) level_db: f32,
-}
-
-/// 未配对设备的连接请求。只包含本机需要展示、其余流程不需要的字段。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PairingRequest {
-    pub(crate) device_id: u64,
-    pub(crate) addr: SocketAddr,
 }
 
 /// 提示行的语义级别。
@@ -68,7 +56,7 @@ pub(crate) enum NoticeLevel {
 }
 
 pub(crate) struct AppState {
-    /// 会话级共享状态：绑定、抖动缓冲、反向发送、配对与音频统计。
+    /// 会话级共享状态：绑定、抖动缓冲、反向发送与音频统计。
     pub(crate) session: Arc<session::Session>,
     pub(crate) config: config::Config,
     pub(crate) ip_input: String,
@@ -92,8 +80,6 @@ pub(crate) struct AppState {
     /// 上次写音频诊断日志的时间（30s 一次，避免刷盘）
     pub(crate) last_stats_log: Instant,
     pub(crate) reverse_enabled: bool,
-    /// 待用户确认的配对请求（有值时显示模态框）
-    pub(crate) pending_pair: Option<PairingRequest>,
 }
 
 pub(crate) fn run() -> Result<(), iced::Error> {
@@ -209,7 +195,6 @@ pub(crate) fn run() -> Result<(), iced::Error> {
                 config: cfg,
                 last_toggle_instant: now,
                 last_stats_log: now,
-                pending_pair: None,
             };
             // 无人值守启动：UDP2CAL_AUTOSTART=1 时直接进入运行态（自动化测试 /
             // 托盘常驻场景），等价于用户点一次"开始"。核心态与 UI 消息路径一致。
@@ -289,8 +274,6 @@ impl AppState {
         }
         self.session.reset_to_ready();
         self.is_running = false;
-        self.pending_pair = None;
-        self.session.clear_pairing_prompt();
         self.reset_connection_stats();
     }
 
@@ -533,73 +516,6 @@ impl AppState {
                 self.reset_to_stopped(false);
                 self.notice = msg;
                 self.notice_level = NoticeLevel::Error;
-                Task::none()
-            }
-            Message::PairingRequest(req) => {
-                // 停止后迟到的配对请求：不弹窗、不写配对。同时释放控制面的
-                // 提示槽，避免下次启动时该设备因 prompted != 0 永远被 Ignore。
-                if !self.is_running {
-                    self.pending_pair = None;
-                    self.session.clear_pairing_prompt();
-                    return Task::none();
-                }
-                if self.pending_pair.is_none() {
-                    logf!(
-                        "[P2P] 未配对设备 {:016x}（{}）请求连接，等待本机确认",
-                        req.device_id,
-                        req.addr.ip()
-                    );
-                    self.pending_pair = Some(req);
-                } else {
-                    // UI 已有待确认弹窗时丢弃新请求，但必须释放控制面的提示槽：
-                    // 该槽已属于这个被丢弃的请求，不清会让后续设备永远 Ignore。
-                    self.session.clear_pairing_prompt();
-                }
-                Task::none()
-            }
-            Message::AllowPairing => {
-                if let Some(req) = self.pending_pair.take() {
-                    self.config.paired_device = req.device_id;
-                    self.config.paired_device_ip = Some(req.addr.ip());
-                    self.session.set_paired_device(req.device_id, req.addr.ip());
-                    self.session.clear_pairing_prompt();
-                    // 保存失败时 persist_config 已写入错误提示，不能覆盖掉。
-                    if self.persist_config() {
-                        self.notice = i18n::tf(
-                            "notice.pair_allowed",
-                            &[
-                                ("ip", &req.addr.ip()),
-                                ("id", &format!("{:016x}", req.device_id)),
-                            ],
-                        );
-                        self.notice_level = NoticeLevel::Info;
-                    }
-                    logf!(
-                        "[P2P] 用户已允许设备 {:016x}（{}）",
-                        req.device_id,
-                        req.addr.ip()
-                    );
-                }
-                Task::none()
-            }
-            Message::DenyPairing => {
-                if let Some(req) = self.pending_pair.take() {
-                    self.session.deny_pairing(req.device_id);
-                    self.session.clear_pairing_prompt();
-                    self.notice = i18n::tf(
-                        "notice.pair_denied",
-                        &[
-                            ("ip", &req.addr.ip()),
-                            ("id", &format!("{:016x}", req.device_id)),
-                        ],
-                    );
-                    self.notice_level = NoticeLevel::Info;
-                    logf!(
-                        "[P2P] 用户已拒绝设备 {:016x}（{}）",
-                        req.device_id,
-                        req.addr.ip()
-                    );
-                }
                 Task::none()
             }
             Message::HideWindow => {
