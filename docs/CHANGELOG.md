@@ -25,7 +25,7 @@
 - 接收循环：主/发现 UDP 接收缓冲 65535；`classify_udp_recv_error`（EMSGSIZE/中断不睡、CONNRESET 10 ms、其它 50 ms）；500 ms `StatusUpdate` 覆盖所有路径，仅 accepted/reset RTP 唤醒解码线程，无包推 0 码率/当前电平。
 - 控制面/启动：音频初始化 3 s 超时 `Pending→DeviceFailed` 原子 CAS（不覆盖 Ready）；单实例 `ERROR_ACCESS_DENIED` 按已有实例唤醒且判定在 logger/i18n 之前；防火墙检查/添加/恢复移到 UI 外（`spawn_offline`+`FirewallGate`+`FIREWALL_LOCK`，pending 锁输入、12 s 超时、保留托盘降级告警、拆分 `PersistentNotices`）；`firewall::rule_matches` 补 `remote_ports` 不限与 `service` 为空，增删前快照回滚并 `verify_added_rule` 复核；`Config::save` 事务回滚；`set_auto_start` 用 `create_subkey` 后更新内存；`listen_ip` 经 `sanitize_listen_ip`（先判 IP 字面量：合法 IPv6 最长 45 字符含内嵌 IPv4 不受主机名限制；仅非 IP 才套 ≤40 字符多段 `[A-Za-z0-9-]` 主机名限制，非法回退 `0.0.0.0`）；设备 ID 兼容 REG_QWORD/DWORD/BIG_ENDIAN/BINARY(8)/SZ/EXPAND_SZ 并回退文件 `%LOCALAPPDATA%\UDP2CAL\device_id`（通用字符串仅 `0x` 前缀或含 `a-f/A-F` 按 hex，16 位纯数字仍按十进制；回退文件严格 16 位 hex）。
 - 防火墙超时/提示合并：`firewall.rs` 所有 `netsh` 调用有界执行（`NETSH_TIMEOUT=6 s`，每 25 ms `try_wait`，超时 kill+wait 返回 `error.firewall_timeout`）；后台等 `FIREWALL_LOCK` 改 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending），超时返回 `FirewallOutcome::Busy`（Start 清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 可重试；启动路径返回 `error.firewall_timeout` 写入持续告警）；持锁 `add_firewall_rule` 返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期最多一次收敛到当前有效端口/回退旧端口。新增 `NoticeContent::Combined`（按当前语言渲染，同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 合并保留，Info 不覆盖未解决 Error），`persist_config` 成功定向清 `notice.config_save_failed`，`finish_start`/`PortChangeFailed`/`start_interrupted`/`start_timeout` 均走合并写入。三语移除未使用的旧托盘合并提示键（保留 `notice.firewall_and_tray_failed`）、新增 `error.firewall_timeout`；`tray.rs` 注释改为“Android 首页 → 采集设置”。
-- UI：窗口 320×290/内容区 292×262、提示区固定 2 行 26px 可滚动（4+4 px 滚动条、文字 284px）、各字号与宽度表测试；新增 `notice.applying_firewall/start_timeout/start_interrupted/firewall_and_tray_failed/firewall_and_config_save_failed` 与 `error.firewall_timeout`；连接态改由 `p2p.is_busy()` 驱动；`UDP2CAL_AUTOSTART=1` 直接运行；`LATENCY_MS` 口径与 `diag.rs` 注释同步。
+- UI：恢复原版字号/间距/卡片内边距（tagline 20px、状态 11px、顶行间距 8px/固定 26px、卡片 padding 10、按钮高 34/字号 16、底栏 10px）与 6px 提示间隔，移除常驻预留提示行（基础列总高约 259.4px，余量 2.6px）；提示改为覆盖统计卡区域的非交互浮层（宽 292、固定高 75.2 与统计卡同高，有提示时基础列以 75.2px 等高空位替换统计卡避免透出旧数字/进度条；≤4 行垂直居中、超过 4 行保持同高并在卡片内滚动且不裁切，不遮挡顶行/地址输入卡/按钮/底栏）；P2P 状态迁移到底栏右侧（占用/可被发现/已静音，已连接显示反向状态），顶行只保留 tagline + 连接状态 + VB-Cable；字符宽度估算器按 Microsoft YaHei 实测 advance 向上取整 0.01em 校准（去掉旧版全局保守系数，正常三语不触发省略）；显式补全破折号/弯引号/版权/数学符号表（`—` 1.10、`“”‘’` 1.02 等），未列出非宽字符回退提高到 1.15em，折行估算再留 2% 宽度余量并对非滚动内容区/卡片 `clip(true)` 兜底；删除未渲染的死 key `status.p2p_idle`；修复实机反馈的空行/拥挤/字号过小问题；新增 `notice.applying_firewall/start_timeout/start_interrupted/firewall_and_tray_failed/firewall_and_config_save_failed` 与 `error.firewall_timeout`；连接态改由 `p2p.is_busy()` 驱动；`UDP2CAL_AUTOSTART=1` 直接运行；`LATENCY_MS` 口径与 `diag.rs` 注释同步。
 
 ### Android
 
@@ -44,7 +44,7 @@
 ### 验证
 
 - `protocol/`：`cargo test --offline` 126 项；`--features jni` 139 项。
-- `windows/`：`cargo test --offline` 170 单测 + 2 集成。
+- `windows/`：`cargo test --offline` 174 单测 + 2 集成。
 - `android/`：`:app:testDebugUnitTest --offline` 193 项。
 - Python：`python -m pytest scripts/tests -q` 175 项；`scripts/wifitest/test_app.py` 28 项；`tools/probe` `cargo test` 13 项。
 - 未执行：Android/Windows 真机听感与 Wi-Fi 漫游/公共网络 profile 实测；残留安全风险见协议 §12。

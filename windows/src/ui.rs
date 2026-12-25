@@ -6,7 +6,7 @@ use crate::i18n::{t, tf};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{
-    Space, button, column, container, progress_bar, row, scrollable, text, text_input,
+    Space, button, column, container, progress_bar, row, scrollable, stack, text, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Task};
 use std::sync::atomic::Ordering;
@@ -16,27 +16,25 @@ static PORT_PLACEHOLDER: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| udp2cal_protocol::DEFAULT_LISTEN_PORT.to_string());
 
 // ── 布局预算（纯常量，测试校验总高 ≤ 客户区）──
-// 窗口固定 320×290：内容区 292×262。所有高度都由这里的字号/间距推导，
-// 提示区固定预留 2 行（超出时在区域内滚动），因此任何提示都不会把底部状态行挤出窗口。
+// 窗口固定 320×290：内容区 292×262。字号/间距/内边距恢复原版（7d9bb87）视觉刻度；
+// 基础列不含任何常驻提示高度，提示出现时以浮层覆盖统计卡区域，不制造空行也不挤占布局。
 pub(crate) const WINDOW_WIDTH: f32 = 320.0;
 pub(crate) const WINDOW_HEIGHT: f32 = 290.0;
 pub(crate) const PAGE_PADDING: f32 = 14.0;
 pub(crate) const CONTENT_WIDTH: f32 = WINDOW_WIDTH - PAGE_PADDING * 2.0;
 pub(crate) const CONTENT_HEIGHT: f32 = WINDOW_HEIGHT - PAGE_PADDING * 2.0;
 
-// 字号/间距按保守字体宽度上界（见 `estimate_char_width`）收紧：
-// 顶行最坏三语组合（含大写宽字母与 CJK）与底栏完整文案必须仍能放进 292px，
-// 不触发省略号；窗口 320×290 与 2 行提示区预算保持不变。
 const LINE_HEIGHT_FACTOR: f32 = 1.3;
 
-const TAGLINE_SIZE: f32 = 16.0;
-const STATUS_SIZE: f32 = 9.0;
-const TOP_ROW_GAP: f32 = 3.0;
-const TOP_ROW_HEIGHT: f32 = 24.0;
+const TAGLINE_SIZE: f32 = 20.0;
+const STATUS_SIZE: f32 = 11.0;
+const TOP_ROW_GAP: f32 = 8.0;
+/// 顶行自然行高（20×1.3），固定后不会因文本折行把下方整列推低。
+const TOP_ROW_HEIGHT: f32 = TAGLINE_SIZE * LINE_HEIGHT_FACTOR;
 
-const CARD_PADDING: f32 = 8.0;
+const CARD_PADDING: f32 = 10.0;
 const ADDRESS_LABEL_SIZE: f32 = 14.0;
-const ADDRESS_LABEL_GAP: f32 = 3.0;
+const ADDRESS_LABEL_GAP: f32 = 4.0;
 const ADDRESS_FIELD_HEIGHT: f32 = 32.0;
 const ADDRESS_CARD_HEIGHT: f32 = CARD_PADDING * 2.0
     + ADDRESS_LABEL_SIZE * LINE_HEIGHT_FACTOR
@@ -46,7 +44,7 @@ const ADDRESS_CARD_HEIGHT: f32 = CARD_PADDING * 2.0
 const STATS_LABEL_SIZE: f32 = 12.0;
 const STATS_VALUE_GAP: f32 = 2.0;
 const STATS_VALUE_SIZE: f32 = 22.0;
-const STATS_BAR_GAP: f32 = 5.0;
+const STATS_BAR_GAP: f32 = 6.0;
 const STATS_BAR_HEIGHT: f32 = 3.0;
 const STATS_CARD_HEIGHT: f32 = CARD_PADDING * 2.0
     + STATS_LABEL_SIZE * LINE_HEIGHT_FACTOR
@@ -56,7 +54,7 @@ const STATS_CARD_HEIGHT: f32 = CARD_PADDING * 2.0
     + STATS_BAR_HEIGHT;
 
 const BUTTON_HEIGHT: f32 = 34.0;
-const BUTTON_FONT_SIZE: f32 = 15.0;
+const BUTTON_FONT_SIZE: f32 = 16.0;
 const BUTTON_GAP: f32 = 8.0;
 #[cfg(test)]
 const BUTTON_COUNT: f32 = 3.0;
@@ -65,25 +63,12 @@ const BUTTON_PADDING_X: f32 = 6.0;
 const BUTTON_TEXT_WIDTH: f32 =
     (CONTENT_WIDTH - BUTTON_GAP * (BUTTON_COUNT - 1.0)) / BUTTON_COUNT - BUTTON_PADDING_X * 2.0;
 
-const NOTICE_FONT_SIZE: f32 = 10.0;
-const NOTICE_MAX_LINES: f32 = 2.0;
-const NOTICE_HEIGHT: f32 = NOTICE_FONT_SIZE * LINE_HEIGHT_FACTOR * NOTICE_MAX_LINES;
-/// 提示区滚动条（内嵌）宽度与与文字之间的间距：iced 通过 `Scrollbar::spacing`
-/// 将其纳入布局，文字可用宽度为 `CONTENT_WIDTH - width - spacing`，不会再被
-/// 浮动滚动条遮住最右 10px（10px 字号下 CJK 可能整字不可见）。
-const NOTICE_SCROLLBAR_WIDTH: f32 = 4.0;
-const NOTICE_SCROLLBAR_SPACING: f32 = 4.0;
-const NOTICE_TEXT_WIDTH: f32 = CONTENT_WIDTH - NOTICE_SCROLLBAR_WIDTH - NOTICE_SCROLLBAR_SPACING;
-
-/// 底栏英文“广播地址 + Discoverable”组合在保守宽度上界下 9px 约 296px，
-/// 超出 292px 预算；收紧到 8.8px 后完整保留且不触发省略（实际 YaHei 字体
-/// 宽度远小于保守估算，视觉仍有富余）。
-const FOOTER_FONT_SIZE: f32 = 8.8;
+const FOOTER_FONT_SIZE: f32 = 10.0;
 const FOOTER_HEIGHT: f32 = FOOTER_FONT_SIZE * LINE_HEIGHT_FACTOR;
-
-const SECTION_GAP: f32 = 5.0;
-const BUTTONS_TO_NOTICE_GAP: f32 = 4.0;
-const NOTICE_TO_FOOTER_GAP: f32 = 4.0;
+const SECTION_GAP: f32 = 8.0;
+const STATS_TO_BUTTONS_GAP: f32 = 15.0;
+/// 按钮行到基础底栏的固定间距（原版无提示时的间距）；提示改为浮层后不再变化。
+const BUTTONS_TO_FOOTER_GAP: f32 = 6.0;
 const CARD_INNER_WIDTH: f32 = CONTENT_WIDTH - CARD_PADDING * 2.0;
 
 const LAYOUT_TOTAL_HEIGHT: f32 = TOP_ROW_HEIGHT
@@ -91,12 +76,36 @@ const LAYOUT_TOTAL_HEIGHT: f32 = TOP_ROW_HEIGHT
     + ADDRESS_CARD_HEIGHT
     + SECTION_GAP
     + STATS_CARD_HEIGHT
-    + SECTION_GAP
+    + STATS_TO_BUTTONS_GAP
     + BUTTON_HEIGHT
-    + BUTTONS_TO_NOTICE_GAP
-    + NOTICE_HEIGHT
-    + NOTICE_TO_FOOTER_GAP
+    + BUTTONS_TO_FOOTER_GAP
     + FOOTER_HEIGHT;
+
+// ── 提示浮层（不参与基础布局，覆盖统计卡区域）──
+const NOTICE_FONT_SIZE: f32 = 11.0;
+const NOTICE_MAX_LINES: f32 = 4.0;
+const NOTICE_PADDING_Y: f32 = 6.0;
+const NOTICE_PADDING_X: f32 = 8.0;
+/// 提示浮层内嵌滚动条的宽度与和文字之间的间距：滚动时由 iced 纳入布局，
+/// 文字宽度再扣除它们，最右字符不会被滚动条遮挡。
+const NOTICE_SCROLLBAR_WIDTH: f32 = 4.0;
+const NOTICE_SCROLLBAR_SPACING: f32 = 4.0;
+/// 非滚动时文字可用宽度：卡片内宽（292 - 2×8 = 276）。
+const NOTICE_TEXT_WIDTH: f32 = CONTENT_WIDTH - NOTICE_PADDING_X * 2.0;
+/// 需要滚动时再扣除内嵌滚动条与间距（276 - 4 - 4 = 268）。
+const NOTICE_SCROLL_TEXT_WIDTH: f32 =
+    NOTICE_TEXT_WIDTH - NOTICE_SCROLLBAR_WIDTH - NOTICE_SCROLLBAR_SPACING;
+/// 浮层卡片顶部在内容坐标系中的位置：正好是统计卡顶部。
+const NOTICE_OVERLAY_TOP: f32 = TOP_ROW_HEIGHT + SECTION_GAP + ADDRESS_CARD_HEIGHT + SECTION_GAP;
+/// 浮层固定高度等于统计卡高度；≤4 行垂直居中，超过 4 行时在卡片内滚动。
+const NOTICE_OVERLAY_MAX_HEIGHT: f32 = STATS_CARD_HEIGHT;
+/// 浮层内容区高度（固定卡片高 - 上下内边距）：75.2 - 12 = 63.2，
+/// 4 行文字（11×1.3×4 = 57.2）可完整容纳并居中。
+#[cfg(test)]
+const NOTICE_CONTENT_HEIGHT: f32 = NOTICE_OVERLAY_MAX_HEIGHT - NOTICE_PADDING_Y * 2.0;
+/// 浮层叠在窗口坐标系上（基础列已有 PAGE_PADDING 上内边距），
+/// 加回 PAGE_PADDING 后卡片才正好从统计卡顶部开始，不压住地址输入卡。
+const NOTICE_OVERLAY_WINDOW_TOP: f32 = PAGE_PADDING + NOTICE_OVERLAY_TOP;
 
 /// 文本输入框样式：除边框颜色外与默认暗色主题一致。
 fn input_style(
@@ -164,16 +173,9 @@ impl AppState {
             )
         };
 
-        // P2P 状态: TYPE_CONNECT 独占绑定 / 空闲
-        // 已占用后不再拼接设备识别码：对用户没有意义，还会把顶部一行挤满。
+        // P2P 状态（TYPE_CONNECT 独占绑定）迁移到底栏右侧显示：
+        // 顶行只保留连接状态与 VB-Cable 状态，避免三语长文案把顶行挤爆。
         let p2p = self.session.p2p();
-        let (p2p_state, p2p_color) = if !self.is_running {
-            (String::new(), dim)
-        } else if p2p.is_busy() {
-            (t("status.p2p_busy"), Color::from_rgb(0.95, 0.55, 0.15))
-        } else {
-            (t("status.p2p_idle"), accent)
-        };
 
         let vb_str = if self.vb_cable_installed {
             t("status.vb_cable")
@@ -188,7 +190,7 @@ impl AppState {
 
         // ── 底部状态行（永远只占一行，三种状态互斥）──
         //   未启动        → 广播地址
-        //   已启动未连上  → 广播地址 + 可发现状态（单播应答发现服务）
+        //   已启动未连上  → 广播地址 + P2P 占用 / 可发现状态（单播应答发现服务）/ 静音
         //   已连接        → 音频诊断 + 反向串流状态（地址与发现状态对用户已无意义）
         let footer_left = if self.connected {
             let s = self.session.audio_stats().snapshot();
@@ -215,15 +217,15 @@ impl AppState {
             } else {
                 (t("footer.reverse_off"), dim)
             }
-        } else {
+        } else if p2p.is_busy() {
+            // P2P 已占用时优先提示占用（橙色与旧顶行一致），其余情况再显示发现状态。
+            (t("status.p2p_busy"), Color::from_rgb(0.95, 0.55, 0.15))
+        } else if self.session.running() {
             // 现行发现由常驻监听线程按请求单播应答：运行且 P2P 空闲时
             // 手机端可发现本机（不再有周期广播状态机）。
-            let discoverable = self.session.running() && !p2p.is_busy();
-            if discoverable {
-                (t("footer.discoverable"), accent)
-            } else {
-                (t("footer.muted"), dim)
-            }
+            (t("footer.discoverable"), accent)
+        } else {
+            (t("footer.muted"), dim)
         };
 
         let (footer_left, footer_right) =
@@ -284,11 +286,10 @@ impl AppState {
         let db = self.last_level_db.clamp(-60.0, 0.0);
         let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
 
-        // 提示区：固定预留 2 行高度（NOTICE_HEIGHT），任何长错误都在区域内
-        // 滚动，绝不会把底部状态行挤出客户区。文案在渲染时按当前语言取词。
-        // pending 的应用状态从 `pending_start` 派生，不占通用 notice 槽；
-        // 若 pending 期间出现局部 Error（如自启保存失败），优先显示该错误，
-        // 但 Start 按钮仍按 pending 禁用并显示应用状态（除非 Error 覆盖）。
+        // 提示浮层：不占基础布局，有提示时盖在统计卡区域（见下方 stack）。
+        // 文案在渲染时按当前语言取词。pending 的应用状态从 `pending_start`
+        // 派生，不占通用 notice 槽；若 pending 期间出现局部 Error（如自启保存失败），
+        // 优先显示该错误，但 Start 按钮仍按 pending 禁用。
         let notice_view: Option<(String, NoticeLevel)> = if pending {
             match self
                 .notice
@@ -302,52 +303,77 @@ impl AppState {
             self.active_notice()
                 .map(|notice| (notice.render(), notice.level()))
         };
-        let notice_block: Element<'_, Message> = if let Some((content, level)) = notice_view {
-            let color = if level == NoticeLevel::Error {
-                red
-            } else {
-                Color::from_rgb(0.62, 0.70, 0.78)
-            };
-            // 内嵌滚动条由 iced 纳入布局（width + spacing），文字宽度固定为
-            // 扣除滚动条后的可用宽度，最右字符不会被滚动条遮挡。
-            scrollable(
-                text(content)
-                    .size(NOTICE_FONT_SIZE)
-                    .line_height(LineHeight::Relative(LINE_HEIGHT_FACTOR))
-                    .wrapping(Wrapping::WordOrGlyph)
-                    .color(color)
-                    .width(Length::Fixed(NOTICE_TEXT_WIDTH)),
-            )
-            .direction(Direction::Vertical(
-                Scrollbar::new()
-                    .width(NOTICE_SCROLLBAR_WIDTH)
-                    .scroller_width(NOTICE_SCROLLBAR_WIDTH)
-                    .spacing(NOTICE_SCROLLBAR_SPACING),
-            ))
-            .width(Length::Fill)
-            .height(Length::Fixed(NOTICE_HEIGHT))
-            .into()
-        } else {
-            Space::new().height(NOTICE_HEIGHT).into()
-        };
-
-        // 顶行：文本全部禁止折行并做宽度预算（三语均不溢出、不推高行高）。
+        // 顶行：只保留 tagline + 连接状态 + VB-Cable 状态（P2P 状态已迁到底栏右侧）。
+        // 文本全部禁止折行并做宽度预算：三语正常文案原样显示，极端超长才省略。
         let tagline = t("app.tagline");
-        let status_texts = [st, vb_str, p2p_state];
         let (tagline_fit, status_fit) = fit_top_row(
             &tagline,
-            &[
-                status_texts[0].as_str(),
-                status_texts[1].as_str(),
-                status_texts[2].as_str(),
-            ],
+            &[st.as_str(), vb_str.as_str()],
             CONTENT_WIDTH,
             TAGLINE_SIZE,
             STATUS_SIZE,
             TOP_ROW_GAP,
         );
 
-        let base = container(
+        // 有提示时用等高空位替换统计卡：底层旧码率/电平数字、进度条与边框
+        // 不会从浮层下方透出，基础列总高不变（无布局位移）；无提示时照常渲染统计卡。
+        let stats: Element<'_, Message> = if notice_view.is_some() {
+            Space::new().height(STATS_CARD_HEIGHT).into()
+        } else {
+            container(column![
+                row![
+                    column![
+                        text(t("ui.bitrate")).size(STATS_LABEL_SIZE).color(dim),
+                        Space::new().height(STATS_VALUE_GAP),
+                        row![
+                            text(format!("{:.0}", self.last_bitrate as u32)).size(STATS_VALUE_SIZE),
+                            Space::new().width(3),
+                            text(t("unit.kbps")).size(11).color(dim)
+                        ]
+                        .align_y(Alignment::End)
+                    ]
+                    .width(Length::FillPortion(1)),
+                    column![
+                        text(t("ui.level")).size(STATS_LABEL_SIZE).color(dim),
+                        Space::new().height(STATS_VALUE_GAP),
+                        row![
+                            text(format!("{:.0}", self.last_level_db as i32))
+                                .size(STATS_VALUE_SIZE),
+                            Space::new().width(3),
+                            text(t("unit.db")).size(11).color(dim)
+                        ]
+                        .align_y(Alignment::End)
+                    ]
+                    .width(Length::FillPortion(1)),
+                ],
+                Space::new().height(STATS_BAR_GAP),
+                progress_bar(0.0..=1.0, frac)
+                    .girth(STATS_BAR_HEIGHT)
+                    .style(move |_| {
+                        let bar_color = if db > -10.0 {
+                            red
+                        } else if db > -25.0 {
+                            Color::from_rgb(0.90, 0.55, 0.15)
+                        } else {
+                            accent
+                        };
+                        iced::widget::progress_bar::Style {
+                            background: iced::Background::Color(Color::from_rgb(0.18, 0.18, 0.22)),
+                            bar: iced::Background::Color(bar_color),
+                            border: iced::Border {
+                                radius: 2.0.into(),
+                                ..Default::default()
+                            },
+                        }
+                    }),
+            ])
+            .padding(CARD_PADDING)
+            .width(Length::Fill)
+            .style(card_style(card_bg, border_color))
+            .into()
+        };
+
+        let base: Element<'_, Message> = container(
             column![
                 container(
                     row![
@@ -363,11 +389,6 @@ impl AppState {
                         text(status_fit[1].clone())
                             .size(STATUS_SIZE)
                             .color(vb_color)
-                            .wrapping(Wrapping::None),
-                        Space::new().width(TOP_ROW_GAP),
-                        text(status_fit[2].clone())
-                            .size(STATUS_SIZE)
-                            .color(p2p_color)
                             .wrapping(Wrapping::None),
                     ]
                     .align_y(Alignment::Center),
@@ -442,60 +463,8 @@ impl AppState {
                 .width(Length::Fill)
                 .style(card_style(card_bg, border_color)),
                 Space::new().height(SECTION_GAP),
-                container(column![
-                    row![
-                        column![
-                            text(t("ui.bitrate")).size(STATS_LABEL_SIZE).color(dim),
-                            Space::new().height(STATS_VALUE_GAP),
-                            row![
-                                text(format!("{:.0}", self.last_bitrate as u32))
-                                    .size(STATS_VALUE_SIZE),
-                                Space::new().width(3),
-                                text(t("unit.kbps")).size(11).color(dim)
-                            ]
-                            .align_y(Alignment::End)
-                        ]
-                        .width(Length::FillPortion(1)),
-                        column![
-                            text(t("ui.level")).size(STATS_LABEL_SIZE).color(dim),
-                            Space::new().height(STATS_VALUE_GAP),
-                            row![
-                                text(format!("{:.0}", self.last_level_db as i32))
-                                    .size(STATS_VALUE_SIZE),
-                                Space::new().width(3),
-                                text(t("unit.db")).size(11).color(dim)
-                            ]
-                            .align_y(Alignment::End)
-                        ]
-                        .width(Length::FillPortion(1)),
-                    ],
-                    Space::new().height(STATS_BAR_GAP),
-                    progress_bar(0.0..=1.0, frac)
-                        .girth(STATS_BAR_HEIGHT)
-                        .style(move |_| {
-                            let bar_color = if db > -10.0 {
-                                red
-                            } else if db > -25.0 {
-                                Color::from_rgb(0.90, 0.55, 0.15)
-                            } else {
-                                accent
-                            };
-                            iced::widget::progress_bar::Style {
-                                background: iced::Background::Color(Color::from_rgb(
-                                    0.18, 0.18, 0.22,
-                                )),
-                                bar: iced::Background::Color(bar_color),
-                                border: iced::Border {
-                                    radius: 2.0.into(),
-                                    ..Default::default()
-                                },
-                            }
-                        }),
-                ])
-                .padding(CARD_PADDING)
-                .width(Length::Fill)
-                .style(card_style(card_bg, border_color)),
-                Space::new().height(SECTION_GAP),
+                stats,
+                Space::new().height(STATS_TO_BUTTONS_GAP),
                 row![
                     mk(
                         if self.is_running {
@@ -555,10 +524,7 @@ impl AppState {
                         )
                     },
                 ],
-                Space::new().height(BUTTONS_TO_NOTICE_GAP),
-                // ── 提示行：只承载错误与警告（连接状态由顶部状态点负责）──
-                notice_block,
-                Space::new().height(NOTICE_TO_FOOTER_GAP),
+                Space::new().height(BUTTONS_TO_FOOTER_GAP),
                 // ── 底部状态行：单行，按连接状态切换内容 ──
                 row![
                     text(footer_left)
@@ -581,13 +547,84 @@ impl AppState {
         .style(move |_| container::Style {
             background: Some(iced::Background::Color(bg)),
             ..Default::default()
-        });
+        })
+        .into();
 
-        base.into()
+        // 无提示时完全不渲染浮层，视觉与基础布局一致（不预留空行）。
+        let Some((content, level)) = notice_view else {
+            return base;
+        };
+
+        // 提示浮层：叠在基础界面之上，只覆盖无交互的统计卡区域
+        // （顶行、地址输入卡、三个按钮与底栏都保持可操作）。
+        let (notice_border, notice_text_color) = if level == NoticeLevel::Error {
+            (red, red)
+        } else {
+            (
+                Color::from_rgb(0.35, 0.45, 0.55),
+                Color::from_rgb(0.62, 0.70, 0.78),
+            )
+        };
+        let needs_scroll = notice_needs_scroll(&content);
+        // 非滚动时文字宽 276；滚动时再扣滚动条宽 4 + 间距 4 = 268，
+        // 由内嵌滚动条纳入布局，最右字符不会被遮挡。
+        let notice_text_width = if needs_scroll {
+            NOTICE_SCROLL_TEXT_WIDTH
+        } else {
+            NOTICE_TEXT_WIDTH
+        };
+        let notice_text = text(content)
+            .size(NOTICE_FONT_SIZE)
+            .line_height(LineHeight::Relative(LINE_HEIGHT_FACTOR))
+            .wrapping(Wrapping::WordOrGlyph)
+            .color(notice_text_color)
+            .width(Length::Fixed(notice_text_width));
+        let notice_body: Element<'_, Message> = if needs_scroll {
+            scrollable(notice_text)
+                .direction(Direction::Vertical(
+                    Scrollbar::new()
+                        .width(NOTICE_SCROLLBAR_WIDTH)
+                        .scroller_width(NOTICE_SCROLLBAR_WIDTH)
+                        .spacing(NOTICE_SCROLLBAR_SPACING),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            // ≤4 行：内容区（63.2）内垂直居中；clip 兜底防止估算失准溢出卡片。
+            container(notice_text)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Alignment::Center)
+                .clip(true)
+                .into()
+        };
+        let notice_card = container(notice_body)
+            .padding([NOTICE_PADDING_Y, NOTICE_PADDING_X])
+            .width(Length::Fill)
+            .height(Length::Fixed(NOTICE_OVERLAY_MAX_HEIGHT))
+            .clip(true)
+            .style(card_style(Color::from_rgb(0.16, 0.16, 0.20), notice_border));
+        // 外层覆盖整个窗口：顶部留出统计卡之前的顶行 + 地址卡区域，
+        // 水平内边距与基础列一致（292px 宽）；外层/卡片均为非交互控件，
+        // Stack 会把未捕获的事件继续传给底层基础界面。
+        let overlay = container(column![
+            Space::new().height(NOTICE_OVERLAY_WINDOW_TOP),
+            notice_card,
+            Space::new().height(Length::Fill),
+        ])
+        .padding([0.0, PAGE_PADDING])
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        stack![base, overlay]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 }
 
-/// 宽字符（CJK/假名/全角/圆点等），按 1.02em 保守估算（实测 1em）。
+/// 宽字符（CJK/假名/全角等），实测 Microsoft YaHei advance 为 1em。
 fn is_wide_char(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -608,39 +645,225 @@ fn is_wide_char(ch: char) -> bool {
     )
 }
 
-/// 保守估算单个字符在 Microsoft YaHei 下的宽度（单位 px）。
+/// 单个字符在 Microsoft YaHei 下的 advance 系数（em）。
 ///
-/// 系数按实测宽度上界再留安全余量取整，宁可高估触发省略也不低估导致
-/// 实际文本越过 292px 裁切：
-/// - `M`/`W` 实测 ≈1.0em → 1.05em；其他大写 `O`/`N`/`Q` 实测 ≈0.79em → 0.82em；
-/// - `m`/`w` 宽小写 → 1.0em；`u`/`q`/`p`/`o` 实测 ≈0.64em → 小写统一 0.67em；
-/// - 窄字母 `i/l/j/f/t/r` 0.45em，`I/J` 0.48em；数字 0.64em；
-/// - 空格 0.35em、`·` 0.42em、省略号 0.95em、ASCII 标点 0.45em、其它 0.70em。
-fn estimate_char_width(ch: char, size: f32) -> f32 {
-    let factor = if is_wide_char(ch) {
-        1.02
-    } else {
-        match ch {
-            ' ' => 0.35,
-            '·' => 0.42,
-            '…' => 0.95,
-            'i' | 'l' | 'j' | 'f' | 't' | 'r' => 0.45,
-            'I' | 'J' => 0.48,
-            'm' | 'w' => 1.0,
-            'M' | 'W' => 1.05,
-            c if c.is_ascii_uppercase() => 0.82,
-            c if c.is_ascii_digit() => 0.64,
-            c if c.is_ascii_lowercase() => 0.67,
-            c if c.is_ascii_punctuation() => 0.45,
-            _ => 0.70,
-        }
-    };
-    factor * size
+/// 系数用 `C:/Windows/Fonts/msyh.ttc`（PIL `ImageFont.getlength`）按 1000px 字号
+/// 实测后**向上取整到 0.01em**（显式符号再留约 1–2% 余量）；
+/// 宽字符实测 1.00em，统一留 ~1% 余量取 1.01em。
+/// 不再叠加旧版的全局大比例系数（旧版 `●` 被当成 1.02em、字母普遍虚高 10–34%，
+/// 导致正常三语文案被判超宽而被迫缩小字号）。特殊符号必须显式列出：
+/// `●` 0.652→0.66、`○` 0.604→0.61、`·` 0.241→0.25、`…` 0.813→0.82、空格 0.296→0.30；
+/// 破折号/弯引号/版权/数学符号等见下（如 `—` 1.08→1.10、`“”‘’` 1.00→1.02）。
+/// 未列出且非宽字符的回退取保守上界 1.15em（不再用 0.70em，避免低估符号宽度）；
+/// 宽字符保持 1.01em。
+fn char_width_factor(ch: char) -> f32 {
+    match ch {
+        ' ' => 0.30,
+        '!' => 0.32,
+        '"' => 0.44,
+        '#' => 0.64,
+        '$' => 0.59,
+        '%' => 0.89,
+        '&' => 0.87,
+        '\'' => 0.26,
+        '(' | ')' => 0.34,
+        '*' => 0.46,
+        '+' => 0.75,
+        ',' => 0.25,
+        '-' => 0.44,
+        '.' => 0.25,
+        '/' => 0.43,
+        '0'..='9' => 0.59,
+        ':' | ';' => 0.25,
+        '<' | '=' | '>' => 0.75,
+        '?' => 0.49,
+        '@' => 1.04,
+        'A' => 0.71,
+        'B' => 0.63,
+        'C' => 0.67,
+        'D' => 0.77,
+        'E' => 0.55,
+        'F' => 0.54,
+        'G' => 0.75,
+        'H' => 0.78,
+        'I' => 0.30,
+        'J' => 0.40,
+        'K' => 0.64,
+        'L' => 0.52,
+        'M' => 0.98,
+        'N' => 0.82,
+        'O' => 0.82,
+        'P' => 0.62,
+        'Q' => 0.82,
+        'R' => 0.66,
+        'S' => 0.58,
+        'T' => 0.58,
+        'U' => 0.75,
+        'V' => 0.68,
+        'W' => 1.02,
+        'X' => 0.65,
+        'Y' => 0.61,
+        'Z' => 0.62,
+        '[' | ']' | '{' | '}' => 0.34,
+        '\\' => 0.42,
+        '^' => 0.75,
+        '_' => 0.45,
+        '`' => 0.30,
+        'a' => 0.56,
+        'b' => 0.64,
+        'c' => 0.51,
+        'd' => 0.64,
+        'e' => 0.57,
+        'f' => 0.35,
+        'g' => 0.64,
+        'h' => 0.62,
+        'i' | 'j' | 'l' => 0.27,
+        'k' => 0.55,
+        'm' => 0.94,
+        'n' => 0.62,
+        'o' => 0.64,
+        'p' | 'q' => 0.64,
+        'r' => 0.39,
+        's' => 0.47,
+        't' => 0.38,
+        'u' => 0.62,
+        'v' => 0.53,
+        'w' => 0.79,
+        'x' => 0.51,
+        'y' => 0.53,
+        'z' => 0.50,
+        '|' => 0.27,
+        '~' => 0.75,
+        '·' => 0.25,
+        '…' => 0.82,
+        // 常见排版/数学符号：PIL 实测 em 向上取整并留 ~1–2% 余量（0.01em）。
+        '\u{2013}' => 0.55,                                        // – 0.540
+        '\u{2014}' => 1.10,                                        // — 1.080
+        '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' => 1.02, // ‘ ’ “ ” 1.000
+        '\u{201A}' | '\u{201E}' => 0.51,                           // ‚ „ 0.500
+        '\u{201B}' => 0.26,                                        // ‛ 0.255
+        '\u{201F}' => 0.71,                                        // ‟ 0.697
+        '\u{2012}' => 0.71,                                        // ‒ 0.697
+        '\u{2015}' => 0.46,                                        // ― 0.448
+        '\u{00A9}' | '\u{00AE}' => 0.98,                           // © ® 0.959
+        '\u{2122}' => 0.85,                                        // ™ 0.834
+        '\u{00B0}' => 0.42,                                        // ° 0.408
+        '\u{00B1}' | '\u{00D7}' | '\u{00F7}' | '\u{2264}' | '\u{2265}' | '\u{2260}'
+        | '\u{2212}' => 0.76, // ± × ÷ ≤ ≥ ≠ − 0.742
+        '\u{221E}' => 0.90,                                        // ∞ 0.882
+        '\u{03A9}' => 0.83,                                        // Ω 0.817
+        '\u{2605}' => 0.83,                                        // ★ 0.816
+        '\u{2022}' => 0.45,                                        // • 0.439
+        '\u{00A7}' => 0.50,                                        // § 0.488
+        '\u{00B5}' => 0.64,                                        // µ 0.629
+        '\u{20AC}' | '\u{00A3}' | '\u{00A5}' => 0.60,              // € £ ¥ 0.586–0.587
+        '\u{00AB}' | '\u{00BB}' => 0.57,                           // « » 0.556
+        '\u{2030}' => 1.33,                                        // ‰ 1.313
+        '\u{2116}' => 1.23,                                        // № 1.222
+        '\u{2103}' | '\u{2109}' | '\u{2208}' | '\u{22A5}' => 1.02, // ℃ ℉ ∈ ⊥ 1.000
+        '●' => 0.66,
+        '○' => 0.61,
+        c if is_wide_char(c) => 1.01,
+        // 未列出的非宽字符取保守上界（实测常见符号最高 ~1.08em），不再低估。
+        _ => 1.15,
+    }
 }
 
-/// 估算整段文本宽度；用于布局预算与省略号截断（保守偏宽，优先保证不溢出）。
+/// 估算单个字符在 Microsoft YaHei 下的宽度（单位 px）。
+fn estimate_char_width(ch: char, size: f32) -> f32 {
+    char_width_factor(ch) * size
+}
+
+/// 估算整段文本宽度；用于布局预算、省略号截断与提示折行估算。
 fn estimate_text_width(text: &str, size: f32) -> f32 {
     text.chars().map(|c| estimate_char_width(c, size)).sum()
+}
+
+/// 估算提示文本在给定宽度下的折行数（与 iced `Wrapping::WordOrGlyph` 对齐）：
+/// - 空文本 0 行；按 `\n` 分段，每段至少 1 行（空行也占 1 行）；
+/// - 空白连续段、ASCII 单词、宽字符（CJK/假名等逐字可断）分别作为排布单元；
+///   单词放不下时先换行，单词本身超宽时再按字符贪心折断；
+/// - 宽度取自 `estimate_text_width`（保守上界）并再留 2% 余量，估算偏多时触发滚动而非截断。
+fn estimate_wrapped_lines(content: &str, max_width: f32, size: f32) -> usize {
+    if content.is_empty() {
+        return 0;
+    }
+    if max_width <= 0.0 {
+        return usize::MAX;
+    }
+    // 略保守的可用宽度（留 2% 余量），避免渲染/字号取整差异导致少算一行。
+    let max_width = max_width * 0.98;
+    let mut total = 0usize;
+    for paragraph in content.split('\n') {
+        let mut lines = 1usize;
+        let mut line_width = 0.0f32;
+        let mut chars = paragraph.chars().peekable();
+        while let Some(&first) = chars.peek() {
+            if first == ' ' {
+                let mut space_width = 0.0;
+                while let Some(&c) = chars.peek() {
+                    if c != ' ' {
+                        break;
+                    }
+                    chars.next();
+                    space_width += estimate_char_width(c, size);
+                }
+                if line_width > 0.0 && line_width + space_width > max_width {
+                    lines += 1;
+                    line_width = 0.0;
+                } else {
+                    line_width += space_width;
+                }
+            } else if is_wide_char(first) {
+                chars.next();
+                let char_width = estimate_char_width(first, size);
+                if line_width > 0.0 && line_width + char_width > max_width {
+                    lines += 1;
+                    line_width = 0.0;
+                }
+                line_width += char_width;
+            } else {
+                // 连续非空白、非宽字符组成一个单词（iced 优先在空格处折行）。
+                let mut word = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c == ' ' || is_wide_char(c) {
+                        break;
+                    }
+                    chars.next();
+                    word.push(c);
+                }
+                let word_width = estimate_text_width(&word, size);
+                if word_width <= max_width {
+                    if line_width > 0.0 && line_width + word_width > max_width {
+                        lines += 1;
+                        line_width = 0.0;
+                    }
+                    line_width += word_width;
+                } else {
+                    if line_width > 0.0 {
+                        lines += 1;
+                        line_width = 0.0;
+                    }
+                    for c in word.chars() {
+                        let char_width = estimate_char_width(c, size);
+                        if line_width > 0.0 && line_width + char_width > max_width {
+                            lines += 1;
+                            line_width = 0.0;
+                        }
+                        line_width += char_width;
+                    }
+                }
+            }
+        }
+        total += lines;
+    }
+    total
+}
+
+/// 提示是否需要滚动：估算行数超过 `NOTICE_MAX_LINES`（4 行）才启用滚动条，
+/// 否则文字在固定高度卡片内垂直居中（卡片始终与统计卡同高，不出现空滚动条轨道）。
+fn notice_needs_scroll(content: &str) -> bool {
+    estimate_wrapped_lines(content, NOTICE_TEXT_WIDTH, NOTICE_FONT_SIZE) > NOTICE_MAX_LINES as usize
 }
 
 /// 超宽时按字符截断并追加 `…`；宽度足够时原样返回。
@@ -668,7 +891,7 @@ fn ellipsize(text: &str, max_width: f32, size: f32) -> String {
     result
 }
 
-/// 顶行宽度预算：`[tagline, Fill, status1, gap, status2, gap, status3]`。
+/// 顶行宽度预算：`[tagline, Fill, status1, gap, status2]`（P2P 状态不在顶行）。
 /// 自然宽度放得下时原样返回（三语正常文案必须走这条路径）；
 /// 只有异常长文案才按比例截断并加省略号，保证不折行、不推高行高。
 fn fit_top_row(
@@ -798,27 +1021,230 @@ mod tests {
         value
     }
 
-    /// 固定窗口高度预算：所有区块（含常驻 2 行提示区与底部状态行）必须放得下。
+    /// 恢复原版（7d9bb87）视觉刻度；基础布局总高 ≈259.4 ≤ 262，
+    /// 且基础列不包含任何常驻提示高度（提示只以浮层出现）。
     #[test]
-    fn layout_budget_fits_fixed_window() {
-        let (width, height) = (CONTENT_WIDTH, CONTENT_HEIGHT);
-        let (total, notice_height, line_height) = (
-            LAYOUT_TOTAL_HEIGHT,
-            NOTICE_HEIGHT,
-            NOTICE_FONT_SIZE * LINE_HEIGHT_FACTOR * 2.0,
-        );
-        assert_eq!(width, 292.0);
-        assert_eq!(height, 262.0);
+    fn layout_budget_matches_original_scale_and_fits_fixed_window() {
+        assert_eq!(WINDOW_WIDTH, 320.0);
+        assert_eq!(WINDOW_HEIGHT, 290.0);
+        assert_eq!(PAGE_PADDING, 14.0);
+        assert_eq!(CONTENT_WIDTH, 292.0);
+        assert_eq!(CONTENT_HEIGHT, 262.0);
+
+        assert_eq!(TAGLINE_SIZE, 20.0);
+        assert_eq!(STATUS_SIZE, 11.0);
+        assert_eq!(TOP_ROW_GAP, 8.0);
+        assert_eq!(TOP_ROW_HEIGHT, 26.0);
+        assert_eq!(CARD_PADDING, 10.0);
+        assert_eq!(ADDRESS_LABEL_SIZE, 14.0);
+        assert_eq!(ADDRESS_LABEL_GAP, 4.0);
+        assert_eq!(ADDRESS_FIELD_HEIGHT, 32.0);
+        assert_eq!(STATS_LABEL_SIZE, 12.0);
+        assert_eq!(STATS_VALUE_GAP, 2.0);
+        assert_eq!(STATS_VALUE_SIZE, 22.0);
+        assert_eq!(STATS_BAR_GAP, 6.0);
+        assert_eq!(STATS_BAR_HEIGHT, 3.0);
+        assert_eq!(BUTTON_HEIGHT, 34.0);
+        assert_eq!(BUTTON_FONT_SIZE, 16.0);
+        assert_eq!(BUTTON_GAP, 8.0);
+        assert_eq!(BUTTON_PADDING_X, 6.0);
+        assert_eq!(FOOTER_FONT_SIZE, 10.0);
+        assert_eq!(FOOTER_HEIGHT, 13.0);
+        assert_eq!(SECTION_GAP, 8.0);
+        assert_eq!(STATS_TO_BUTTONS_GAP, 15.0);
+        assert_eq!(BUTTONS_TO_FOOTER_GAP, 6.0);
+
+        // 卡片高度由恢复后的字号/内边距推导。
+        assert!((ADDRESS_CARD_HEIGHT - 74.2).abs() < 0.01);
+        assert!((STATS_CARD_HEIGHT - 75.2).abs() < 0.01);
+
+        // 基础列 = 顶行 + 间隔 + 地址卡 + 间隔 + 统计卡 + 间隔 + 按钮 + 间隔 + 底栏。
+        // 其中不含任何提示高度：无提示时就是原版视觉，不会出现空行。
+        let expected_base = TOP_ROW_HEIGHT
+            + SECTION_GAP
+            + ADDRESS_CARD_HEIGHT
+            + SECTION_GAP
+            + STATS_CARD_HEIGHT
+            + STATS_TO_BUTTONS_GAP
+            + BUTTON_HEIGHT
+            + BUTTONS_TO_FOOTER_GAP
+            + FOOTER_HEIGHT;
+        assert!((expected_base - 259.4).abs() < 0.01);
         assert!(
-            total <= height + 0.01,
-            "布局总高 {total} 超出客户区 {height}"
+            (LAYOUT_TOTAL_HEIGHT - 259.4).abs() < 0.01,
+            "基础布局总高 {} != 259.4",
+            LAYOUT_TOTAL_HEIGHT
         );
-        let margin = height - total;
+        let layout_total = LAYOUT_TOTAL_HEIGHT;
+        assert!(layout_total <= CONTENT_HEIGHT + 0.01);
+        let margin = CONTENT_HEIGHT - layout_total;
         assert!(margin >= 2.0, "布局余量过小: {margin}");
-        assert!(notice_height + 0.01 >= line_height, "提示区至少应容纳 2 行");
+        assert!((margin - 2.6).abs() < 0.02, "余量应约 2.6px，实际 {margin}");
     }
 
-    /// 顶行所有三语状态组合都不截断、不溢出 292px（不会折行推挤下方布局）。
+    /// 提示浮层几何：从统计卡顶部开始、固定与统计卡同高，
+    /// 正好覆盖无交互统计卡区域，不覆盖顶行/地址输入卡/按钮/底栏。
+    #[test]
+    fn notice_overlay_geometry_covers_stats_without_blocking_controls() {
+        assert_eq!(NOTICE_FONT_SIZE, 11.0);
+        assert_eq!(NOTICE_MAX_LINES, 4.0);
+        assert_eq!(NOTICE_PADDING_Y, 6.0);
+        assert_eq!(NOTICE_PADDING_X, 8.0);
+        assert_eq!(NOTICE_SCROLLBAR_WIDTH, 4.0);
+        assert_eq!(NOTICE_SCROLLBAR_SPACING, 4.0);
+        assert!((NOTICE_TEXT_WIDTH - 276.0).abs() < 0.001);
+        assert!((NOTICE_SCROLL_TEXT_WIDTH - 268.0).abs() < 0.001);
+        assert!(
+            (NOTICE_SCROLL_TEXT_WIDTH
+                - (CONTENT_WIDTH
+                    - NOTICE_PADDING_X * 2.0
+                    - NOTICE_SCROLLBAR_WIDTH
+                    - NOTICE_SCROLLBAR_SPACING))
+                .abs()
+                < 0.001
+        );
+
+        let stats_top = TOP_ROW_HEIGHT + SECTION_GAP + ADDRESS_CARD_HEIGHT + SECTION_GAP;
+        assert!((NOTICE_OVERLAY_TOP - 116.2).abs() < 0.01);
+        assert!((NOTICE_OVERLAY_TOP - stats_top).abs() < 0.001);
+        assert!((NOTICE_OVERLAY_MAX_HEIGHT - 75.2).abs() < 0.01);
+        assert!((NOTICE_OVERLAY_MAX_HEIGHT - STATS_CARD_HEIGHT).abs() < 0.001);
+        assert!((NOTICE_CONTENT_HEIGHT - 63.2).abs() < 0.01);
+        assert!(
+            (NOTICE_CONTENT_HEIGHT - (NOTICE_OVERLAY_MAX_HEIGHT - NOTICE_PADDING_Y * 2.0)).abs()
+                < 0.001
+        );
+        assert!((NOTICE_OVERLAY_WINDOW_TOP - (PAGE_PADDING + NOTICE_OVERLAY_TOP)).abs() < 0.001);
+        // 统计卡底部 == 浮层底部；再往下是 15px 间隔和按钮行。
+        let stats_bottom = stats_top + STATS_CARD_HEIGHT;
+        let buttons_top = stats_bottom + STATS_TO_BUTTONS_GAP;
+        assert!((NOTICE_OVERLAY_TOP + NOTICE_OVERLAY_MAX_HEIGHT - stats_bottom).abs() < 0.001);
+        assert!(
+            NOTICE_OVERLAY_TOP + NOTICE_OVERLAY_MAX_HEIGHT <= CONTENT_HEIGHT
+                && NOTICE_OVERLAY_WINDOW_TOP + NOTICE_OVERLAY_MAX_HEIGHT
+                    < PAGE_PADDING + buttons_top
+        );
+        // 4 行文字（11×1.3×4 = 57.2）可完整落入内容区 63.2 并垂直居中，
+        // 卡片固定 75.2 高（短文本不随内容变矮，底层统计卡已替换为等高空位）。
+        let four_line_text = NOTICE_FONT_SIZE * LINE_HEIGHT_FACTOR * NOTICE_MAX_LINES;
+        assert!((four_line_text - 57.2).abs() < 0.01);
+        assert!(four_line_text <= NOTICE_CONTENT_HEIGHT + 0.01);
+        assert!(four_line_text + NOTICE_PADDING_Y * 2.0 <= NOTICE_OVERLAY_MAX_HEIGHT + 0.01);
+    }
+
+    /// 提示行数估算：空串 0 行、短提示 1 行、真实 firewall_failed 模板不滚动、
+    /// 超长文本 >4 行触发滚动、`\n` 多行计数正确，且与估算文字宽度一致。
+    #[test]
+    fn notice_line_estimation_matches_width_and_scroll_threshold() {
+        let width = NOTICE_TEXT_WIDTH;
+        let size = NOTICE_FONT_SIZE;
+        assert_eq!(estimate_wrapped_lines("", width, size), 0);
+        assert_eq!(estimate_wrapped_lines("Access is denied.", width, size), 1);
+        assert_eq!(
+            estimate_wrapped_lines("正在应用防火墙规则…", width, size),
+            1
+        );
+        assert!(!notice_needs_scroll("正在应用防火墙规则…"));
+        assert!(!notice_needs_scroll("Access is denied."));
+
+        // 真实 firewall_failed 长错误（三语均为真实模板 + 典型端口/系统错误）：
+        // 多行但 ≤ 4 行，直接完整显示，不出现滚动条。
+        for code in LANGS {
+            let msg = fill_template(
+                code,
+                "notice.firewall_failed",
+                &[
+                    ("port", "44044"),
+                    ("old_port", "44043"),
+                    ("err", "Access is denied."),
+                ],
+            );
+            let lines = estimate_wrapped_lines(&msg, width, size);
+            assert!(
+                (2..=NOTICE_MAX_LINES as usize).contains(&lines),
+                "{code}: firewall_failed 应 2..=4 行，实际 {lines}: {msg}"
+            );
+            assert!(!notice_needs_scroll(&msg), "{code}: 不应滚动: {msg}");
+            // 正常文案在固定高度卡片内不滚动，估算高度必须 ≤ 内容区 63.2。
+            let est_height = lines as f32 * NOTICE_FONT_SIZE * LINE_HEIGHT_FACTOR;
+            assert!(
+                est_height <= NOTICE_CONTENT_HEIGHT + 0.01,
+                "{code}: 估算高度 {est_height:.1} 超出内容区 {NOTICE_CONTENT_HEIGHT}"
+            );
+
+            let applying = text(code, "notice.applying_firewall");
+            assert_eq!(
+                estimate_wrapped_lines(&applying, width, size),
+                1,
+                "{code}: {applying}"
+            );
+        }
+
+        // 弯引号/破折号等符号在 YaHei 下接近 1em：旧 0.70 回退会少算 1–2 行；
+        // 新估算必须不少于实际（5/6 行）并触发内部滚动。
+        let curly = "The file “udp2cal.exe” — ".repeat(8);
+        let curly_lines = estimate_wrapped_lines(&curly, width, size);
+        assert!(
+            curly_lines >= 5,
+            "弯引号/破折号串应至少估算 5 行，实际 {curly_lines}"
+        );
+        assert!(notice_needs_scroll(&curly));
+
+        let dashes = "The “a”—“b”—“c”—".repeat(8);
+        let dash_lines = estimate_wrapped_lines(&dashes, width, size);
+        assert!(
+            dash_lines >= 6,
+            "多弯引号/破折号串应至少估算 6 行，实际 {dash_lines}"
+        );
+        assert!(notice_needs_scroll(&dashes));
+
+        // 明确超长文本 >4 行，必须切换到滚动模式而不是截断。
+        let long = "无法为端口 44044 添加防火墙规则，仍使用原端口 44043；".repeat(6);
+        let long_lines = estimate_wrapped_lines(&long, width, size);
+        assert!(long_lines > NOTICE_MAX_LINES as usize);
+        assert!(notice_needs_scroll(&long));
+
+        // `\n` 分段：每个段至少 1 行，空行也占 1 行。
+        assert_eq!(
+            estimate_wrapped_lines("第一行\n第二行\n第三行", width, size),
+            3
+        );
+        assert_eq!(estimate_wrapped_lines("a\n\nb", width, size), 3);
+        assert_eq!(estimate_wrapped_lines("a\n", width, size), 2);
+
+        // 折行估算与文字宽度一致：无空格长词按字符贪心折断。
+        // M 宽 0.98×11 = 10.78，276 / 10.78 = 25.6 → 每行 25 个。
+        let m_width = estimate_char_width('M', size);
+        let capacity = (width / m_width).floor() as usize;
+        assert_eq!(capacity, 25);
+        assert_eq!(
+            estimate_wrapped_lines(&"M".repeat(capacity * 4), width, size),
+            4
+        );
+        assert_eq!(
+            estimate_wrapped_lines(&"M".repeat(capacity * 4 + 1), width, size),
+            5
+        );
+        assert!(notice_needs_scroll(&"M".repeat(capacity * 4 + 1)));
+
+        // 单词边界：两个单词 + 空格放得下 1 行、放不下 2 行。
+        let word12 = "M".repeat(12);
+        let word13 = "M".repeat(13);
+        let space = estimate_char_width(' ', size);
+        assert!(estimate_text_width(&word12, size) * 2.0 + space <= width);
+        assert!(estimate_text_width(&word13, size) * 2.0 + space > width);
+        assert_eq!(
+            estimate_wrapped_lines(&format!("{word12} {word12}"), width, size),
+            1
+        );
+        assert_eq!(
+            estimate_wrapped_lines(&format!("{word13} {word13}"), width, size),
+            2
+        );
+    }
+
+    /// 顶行（tagline + 连接状态 + VB-Cable 状态，不再含 P2P 状态）三语所有组合
+    /// 均原样显示、不省略，且估算宽 ≤ 292px。
     #[test]
     fn top_row_fits_all_languages_without_ellipsis() {
         for code in LANGS {
@@ -833,114 +1259,135 @@ mod tests {
                 text(code, "status.vb_cable"),
                 text(code, "status.vb_cable_missing"),
             ];
-            let p2ps = [
-                String::new(),
-                text(code, "status.p2p_idle"),
-                text(code, "status.p2p_busy"),
-            ];
             for st in &statuses {
                 for vb in &vbs {
-                    for p2p in &p2ps {
-                        let (tag_out, out) = fit_top_row(
-                            &tagline,
-                            &[st.as_str(), vb.as_str(), p2p.as_str()],
-                            CONTENT_WIDTH,
-                            TAGLINE_SIZE,
-                            STATUS_SIZE,
-                            TOP_ROW_GAP,
-                        );
-                        assert_eq!(tag_out, tagline, "{code}: tagline 被截断");
-                        assert_eq!(
-                            out,
-                            vec![st.clone(), vb.clone(), p2p.clone()],
-                            "{code}: 顶行状态被截断 ({st}|{vb}|{p2p})"
-                        );
-                        let total = estimate_text_width(&tag_out, TAGLINE_SIZE)
-                            + out
-                                .iter()
-                                .map(|s| estimate_text_width(s, STATUS_SIZE))
-                                .sum::<f32>()
-                            + TOP_ROW_GAP * 2.0;
-                        assert!(
-                            total <= CONTENT_WIDTH + 0.01,
-                            "{code}: 顶行超宽 {total:.1}px > {CONTENT_WIDTH}px ({st}|{vb}|{p2p})"
-                        );
-                    }
+                    let (tag_out, out) = fit_top_row(
+                        &tagline,
+                        &[st.as_str(), vb.as_str()],
+                        CONTENT_WIDTH,
+                        TAGLINE_SIZE,
+                        STATUS_SIZE,
+                        TOP_ROW_GAP,
+                    );
+                    assert_eq!(tag_out, tagline, "{code}: tagline 被截断");
+                    assert_eq!(
+                        out,
+                        vec![st.clone(), vb.clone()],
+                        "{code}: 顶行状态被截断 ({st}|{vb})"
+                    );
+                    let total = estimate_text_width(&tag_out, TAGLINE_SIZE)
+                        + out
+                            .iter()
+                            .map(|s| estimate_text_width(s, STATUS_SIZE))
+                            .sum::<f32>()
+                        + TOP_ROW_GAP;
+                    assert!(
+                        total <= CONTENT_WIDTH + 0.01,
+                        "{code}: 顶行超宽 {total:.1}px > {CONTENT_WIDTH}px ({st}|{vb})"
+                    );
                 }
             }
         }
     }
 
-    /// 底部状态行：正常数值保持完整且 ≤292px；超长数值截断后仍不溢出且保留右侧状态。
+    /// 底栏三语所有真实最坏组合（未启动空右侧、广播地址 + P2P 占用/可发现/静音、
+    /// 已连接延迟 + 反向开/关）均原样显示不省略，且估算宽 ≤ 292px。
     #[test]
-    fn footer_fits_or_ellipsizes_within_width() {
-        let rights = [
-            "",
-            "footer.reverse_on",
-            "footer.reverse_off",
-            "footer.discoverable",
-            "footer.muted",
-        ];
+    fn footer_real_combinations_fit_all_languages_without_ellipsis() {
         for code in LANGS {
-            for right_key in rights {
-                let right = if right_key.is_empty() {
-                    String::new()
-                } else {
-                    text(code, right_key)
-                };
-                for (ms, dropped, underrun, typical) in
-                    [("120", "0", "0", true), ("999", "12.3k", "1.0M", false)]
-                {
-                    let left = fill_template(
-                        code,
-                        "footer.latency",
-                        &[("ms", ms), ("dropped", dropped), ("underrun", underrun)],
-                    );
-                    let (left_out, right_out) =
-                        fit_footer(&left, &right, CONTENT_WIDTH, FOOTER_FONT_SIZE);
-                    let total = estimate_text_width(&left_out, FOOTER_FONT_SIZE)
-                        + estimate_text_width(&right_out, FOOTER_FONT_SIZE);
-                    assert!(
-                        total <= CONTENT_WIDTH + 0.01,
-                        "{code}/{right_key}: 底部超宽 {total:.1} ({left_out} | {right_out})"
-                    );
-                    assert_eq!(right_out, right, "{code}/{right_key}: 右侧状态不应被截断");
-                    if typical {
-                        assert_eq!(left_out, left, "{code}/{right_key}: 正常数值不应被截断");
-                    }
-                }
-            }
-            let broadcast = fill_template(code, "footer.broadcast_addr", &[("port", "44043")]);
-            assert!(
-                estimate_text_width(&broadcast, FOOTER_FONT_SIZE) <= CONTENT_WIDTH + 0.01,
-                "{code}: 广播地址超宽: {broadcast}"
+            let broadcast = fill_template(code, "footer.broadcast_addr", &[("port", "44044")]);
+            let latency = fill_template(
+                code,
+                "footer.latency",
+                &[("ms", "120"), ("dropped", "0"), ("underrun", "0")],
             );
-            let (left_out, _) = fit_footer(&broadcast, "", CONTENT_WIDTH, FOOTER_FONT_SIZE);
-            assert_eq!(left_out, broadcast);
+            let p2p_busy = text(code, "status.p2p_busy");
+            let discoverable = text(code, "footer.discoverable");
+            let muted = text(code, "footer.muted");
+            let reverse_on = text(code, "footer.reverse_on");
+            let reverse_off = text(code, "footer.reverse_off");
+            let cases: [(&str, &str); 6] = [
+                (broadcast.as_str(), ""),
+                (broadcast.as_str(), p2p_busy.as_str()),
+                (broadcast.as_str(), discoverable.as_str()),
+                (broadcast.as_str(), muted.as_str()),
+                (latency.as_str(), reverse_on.as_str()),
+                (latency.as_str(), reverse_off.as_str()),
+            ];
+            for (left, right) in cases {
+                let (left_out, right_out) =
+                    fit_footer(left, right, CONTENT_WIDTH, FOOTER_FONT_SIZE);
+                assert_eq!(left_out, left, "{code}: 底栏左侧被省略 ({left} | {right})");
+                assert_eq!(
+                    right_out, right,
+                    "{code}: 底栏右侧被省略 ({left} | {right})"
+                );
+                let total = estimate_text_width(&left_out, FOOTER_FONT_SIZE)
+                    + estimate_text_width(&right_out, FOOTER_FONT_SIZE);
+                assert!(
+                    total <= CONTENT_WIDTH + 0.01,
+                    "{code}: 底栏超宽 {total:.1} ({left_out} | {right_out})"
+                );
+            }
+        }
+        // 已知最坏正常组合（ja 广播地址 + ● 検出可能）估算 287px，仍留 5px 余量。
+        let ja_left = fill_template("ja-JP", "footer.broadcast_addr", &[("port", "44044")]);
+        let ja_right = text("ja-JP", "footer.discoverable");
+        let ja_total = estimate_text_width(&ja_left, FOOTER_FONT_SIZE)
+            + estimate_text_width(&ja_right, FOOTER_FONT_SIZE);
+        assert!(ja_total <= CONTENT_WIDTH, "ja 最坏组合 {ja_total:.1} > 292");
+        assert!(ja_total >= 280.0, "ja 最坏组合估算异常偏低 {ja_total:.1}");
+    }
 
-            // 运行且未连接时的真实组合：广播地址 + 可发现/静音，两者都不得省略。
-            for right_key in ["footer.discoverable", "footer.muted"] {
+    /// 极端延迟数值 + 右侧状态：右侧状态必须保留，左侧超宽时带省略号截断，
+    /// 截断后仍 ≤ 292px；英文极端组合确实超出 292px，覆盖截断路径。
+    #[test]
+    fn footer_extreme_latency_ellipsizes_without_dropping_right_status() {
+        for code in LANGS {
+            let left = fill_template(
+                code,
+                "footer.latency",
+                &[("ms", "999"), ("dropped", "12.3k"), ("underrun", "1.0M")],
+            );
+            for right_key in ["footer.reverse_on", "footer.reverse_off"] {
                 let right = text(code, right_key);
                 let (left_out, right_out) =
-                    fit_footer(&broadcast, &right, CONTENT_WIDTH, FOOTER_FONT_SIZE);
-                assert_eq!(
-                    left_out, broadcast,
-                    "{code}/{right_key}: 广播地址不应被截断"
-                );
+                    fit_footer(&left, &right, CONTENT_WIDTH, FOOTER_FONT_SIZE);
                 assert_eq!(right_out, right, "{code}/{right_key}: 右侧状态不应被截断");
                 let total = estimate_text_width(&left_out, FOOTER_FONT_SIZE)
                     + estimate_text_width(&right_out, FOOTER_FONT_SIZE);
                 assert!(
                     total <= CONTENT_WIDTH + 0.01,
-                    "{code}/{right_key}: 底栏组合超宽 {total:.1} ({left_out} | {right_out})"
+                    "{code}/{right_key}: 截断后仍超宽 {total:.1} ({left_out} | {right_out})"
                 );
+                if left_out != left {
+                    assert!(
+                        left_out.ends_with('…'),
+                        "{code}/{right_key}: 截断必须追加省略号: {left_out}"
+                    );
+                }
             }
         }
+
+        let en_left = fill_template(
+            "en-US",
+            "footer.latency",
+            &[("ms", "999"), ("dropped", "12.3k"), ("underrun", "1.0M")],
+        );
+        let en_right = text("en-US", "footer.reverse_on");
+        let raw = estimate_text_width(&en_left, FOOTER_FONT_SIZE)
+            + estimate_text_width(&en_right, FOOTER_FONT_SIZE);
+        assert!(raw > CONTENT_WIDTH, "英文极端延迟组合应超宽，实际 {raw:.1}");
+        let (left_out, right_out) =
+            fit_footer(&en_left, &en_right, CONTENT_WIDTH, FOOTER_FONT_SIZE);
+        assert!(left_out.ends_with('…'), "超宽左侧应省略: {left_out}");
+        assert_eq!(right_out, en_right);
     }
 
-    /// 按钮文字预算：三语标签在 3 等分按钮内不折行、不溢出。
+    /// 按钮文字预算：恢复 16px 字号，按钮内宽 80px；三语标签不折行、不溢出。
     #[test]
     fn button_labels_fit_budget() {
+        assert!((BUTTON_TEXT_WIDTH - 80.0).abs() < 0.01);
         for code in LANGS {
             for key in [
                 "ui.start",
@@ -959,26 +1406,21 @@ mod tests {
         }
     }
 
-    /// 运行态地址：IPv6 必须带方括号，长地址省略主机但保留端口且不超宽。
+    /// 运行态地址：IPv4/IPv6/hostname 格式化正确；14px 下最长合法 IPv6 完整显示，
+    /// 极端超长主机名与受限宽度下的 IPv6 仍按预算省略且保留端口/方括号。
     #[test]
     fn listen_addr_formats_ipv6_with_brackets_and_fits() {
+        assert!((CARD_INNER_WIDTH - 272.0).abs() < 0.001);
         assert_eq!(format_listen_addr("0.0.0.0", 44044), "0.0.0.0:44044");
         assert_eq!(format_listen_addr("127.0.0.1", 44044), "127.0.0.1:44044");
         assert_eq!(format_listen_addr("::1", 44044), "[::1]:44044");
         assert_eq!(format_listen_addr("fe80::1", 44044), "[fe80::1]:44044");
         assert_eq!(format_listen_addr("localhost", 44044), "localhost:44044");
 
-        assert_eq!(
-            fit_listen_addr("::1", 44044, CARD_INNER_WIDTH, ADDRESS_LABEL_SIZE),
-            "[::1]:44044"
-        );
-        assert_eq!(
-            fit_listen_addr("0.0.0.0", 44044, CARD_INNER_WIDTH, ADDRESS_LABEL_SIZE),
-            "0.0.0.0:44044"
-        );
-        // 常见生效地址在保守估算下不触发省略
         for (ip, expected) in [
+            ("0.0.0.0", "0.0.0.0:44044"),
             ("127.0.0.1", "127.0.0.1:44044"),
+            ("::1", "[::1]:44044"),
             ("localhost", "localhost:44044"),
             ("fe80::1", "[fe80::1]:44044"),
         ] {
@@ -990,18 +1432,30 @@ mod tests {
             );
         }
 
+        // 合法 IPv6 最长为 8 组 ffff（39 字符）：14px 下约 236px，272px 内完整显示。
         let long_ip = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
         let full = format_listen_addr(long_ip, 44044);
-        assert!(full.starts_with('[') && full.ends_with("]:44044"), "{full}");
+        assert_eq!(full, "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:44044");
         let fitted = fit_listen_addr(long_ip, 44044, CARD_INNER_WIDTH, ADDRESS_LABEL_SIZE);
+        assert_eq!(fitted, full, "最长合法 IPv6 应完整显示");
+
+        // 预算更窄时 IPv6 走省略分支：保留方括号与端口，不超宽。
+        let narrow = fit_listen_addr(long_ip, 44044, 150.0, ADDRESS_LABEL_SIZE);
         assert!(
-            fitted.starts_with('[') && fitted.ends_with("]:44044"),
-            "{fitted}"
+            narrow.starts_with('[') && narrow.ends_with("]:44044"),
+            "{narrow}"
         );
-        assert!(fitted.contains('…'), "长 IPv6 应省略: {fitted}");
+        assert!(narrow.contains('…'), "受限宽度下长 IPv6 应省略: {narrow}");
+        assert!(estimate_text_width(&narrow, ADDRESS_LABEL_SIZE) <= 150.01);
+
+        // 超长主机名（非 IP）：省略主机部分，保留 :port，不超宽。
+        let long_host = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW.example";
+        let fitted_host = fit_listen_addr(long_host, 44044, CARD_INNER_WIDTH, ADDRESS_LABEL_SIZE);
+        assert!(fitted_host.ends_with(":44044"), "{fitted_host}");
+        assert!(fitted_host.contains('…'), "长主机名应省略: {fitted_host}");
         assert!(
-            estimate_text_width(&fitted, ADDRESS_LABEL_SIZE) <= CARD_INNER_WIDTH + 0.01,
-            "长 IPv6 仍超宽: {fitted}"
+            estimate_text_width(&fitted_host, ADDRESS_LABEL_SIZE) <= CARD_INNER_WIDTH + 0.01,
+            "长主机名地址仍超宽: {fitted_host}"
         );
     }
 
@@ -1014,70 +1468,161 @@ mod tests {
         assert!(ellipsize("abcdef", 1.0, 10.0).is_empty());
     }
 
-    /// 提示区必须为内嵌滚动条预留布局宽度，文字宽度已扣除滚动条与间距；
-    /// 固定 320×290 与 2 行提示区高度预算保持不变。
+    /// 单字符估算必须是 Microsoft YaHei 实测 advance 的保守上界（≥ 实测），
+    /// 且不过度保守（≤ 实测×1.10）；`●`/`·`/`…` 不得再被当成宽字符 1em。
     #[test]
-    fn notice_text_width_reserves_embedded_scrollbar() {
-        assert_eq!(
-            NOTICE_TEXT_WIDTH,
-            CONTENT_WIDTH - NOTICE_SCROLLBAR_WIDTH - NOTICE_SCROLLBAR_SPACING
-        );
-        const {
-            assert!(NOTICE_SCROLLBAR_WIDTH > 0.0);
-            assert!(NOTICE_SCROLLBAR_SPACING > 0.0);
-            assert!(NOTICE_TEXT_WIDTH < CONTENT_WIDTH);
+    fn estimate_char_width_matches_measured_yahei_advances() {
+        let size = 100.0;
+        // 实测 em（msyh.ttc，PIL ImageFont.getlength，1000px 字号 / 1000）。
+        let measured: [(char, f32); 22] = [
+            (' ', 0.296),
+            ('0', 0.586),
+            ('i', 0.266),
+            ('f', 0.347),
+            ('m', 0.937),
+            ('w', 0.790),
+            ('M', 0.977),
+            ('O', 0.815),
+            ('N', 0.813),
+            ('Q', 0.815),
+            ('W', 1.018),
+            ('u', 0.616),
+            ('q', 0.640),
+            ('p', 0.639),
+            ('o', 0.636),
+            ('·', 0.241),
+            ('…', 0.813),
+            ('●', 0.652),
+            ('○', 0.604),
+            ('一', 1.000),
+            ('あ', 1.000),
+            ('：', 1.000),
+        ];
+        for (ch, em) in measured {
+            let actual = em * size;
+            let est = estimate_char_width(ch, size);
+            assert!(est + 0.001 >= actual, "{ch:?} 估算 {est} 低于实测 {actual}");
+            assert!(
+                est <= actual * 1.10 + 0.001,
+                "{ch:?} 估算 {est} 过度保守（实测 {actual}）"
+            );
         }
-        assert!(
-            (NOTICE_HEIGHT - NOTICE_FONT_SIZE * LINE_HEIGHT_FACTOR * NOTICE_MAX_LINES).abs()
-                < 0.001,
-            "2 行提示区高度预算不得改变"
-        );
+        assert!(estimate_char_width('●', 100.0) < 70.0);
+        assert!(estimate_char_width('·', 100.0) < 30.0);
+        assert!(estimate_char_width('…', 100.0) < 90.0);
+        assert!(estimate_char_width(' ', 100.0) <= 32.0);
     }
 
-    /// 新估算系数必须是 Microsoft YaHei 实测宽度的保守上界：
-    /// 宽大写 1.0–1.05em、O/N/Q ≥0.79em、u/q/p/o ≥0.64em，且不超过 1.05em 上限。
+    /// 显式符号表必须是 PIL 实测的保守上界（≥ 实测）且不过度保守（≤ 实测×1.12）；
+    /// 未列出且非宽字符的回退提高到 ≥1.10em 保守上界，不再低估。
     #[test]
-    fn estimate_char_width_is_conservative_upper_bound() {
+    fn symbol_width_table_covers_measured_yahei_advances() {
         let size = 100.0;
-        let measured_lower_bounds = [
-            ('M', 100.0),
-            ('W', 100.0),
-            ('m', 90.0),
-            ('w', 90.0),
-            ('O', 79.0),
-            ('N', 79.0),
-            ('Q', 79.0),
-            ('u', 64.0),
-            ('q', 64.0),
-            ('p', 64.0),
-            ('o', 64.0),
-            ('一', 100.0),
-            ('●', 100.0),
+        // 实测 em（msyh.ttc，PIL ImageFont.getlength，1000px 字号 / 1000）。
+        let measured: [(char, f32); 36] = [
+            ('\u{2013}', 0.540),
+            ('\u{2014}', 1.080),
+            ('\u{2018}', 1.000),
+            ('\u{2019}', 1.000),
+            ('\u{201C}', 1.000),
+            ('\u{201D}', 1.000),
+            ('\u{201A}', 0.500),
+            ('\u{201B}', 0.255),
+            ('\u{201E}', 0.500),
+            ('\u{201F}', 0.697),
+            ('\u{2012}', 0.697),
+            ('\u{2015}', 0.448),
+            ('\u{00A9}', 0.959),
+            ('\u{00AE}', 0.959),
+            ('\u{2122}', 0.834),
+            ('\u{00B0}', 0.408),
+            ('\u{00B1}', 0.742),
+            ('\u{00D7}', 0.742),
+            ('\u{00F7}', 0.742),
+            ('\u{2264}', 0.742),
+            ('\u{2265}', 0.742),
+            ('\u{2260}', 0.742),
+            ('\u{2212}', 0.742),
+            ('\u{221E}', 0.882),
+            ('\u{03A9}', 0.817),
+            ('\u{2605}', 0.816),
+            ('\u{2022}', 0.439),
+            ('\u{00A7}', 0.488),
+            ('\u{00B5}', 0.629),
+            ('\u{20AC}', 0.587),
+            ('\u{00A3}', 0.586),
+            ('\u{00A5}', 0.586),
+            ('\u{00AB}', 0.556),
+            ('\u{00BB}', 0.556),
+            ('\u{2030}', 1.313),
+            ('\u{2116}', 1.222),
         ];
-        for (ch, lower) in measured_lower_bounds {
-            let width = estimate_char_width(ch, size);
+        for (ch, em) in measured {
+            let actual = em * size;
+            let est = estimate_char_width(ch, size);
+            assert!(est + 0.001 >= actual, "{ch:?} 估算 {est} 低于实测 {actual}");
             assert!(
-                width >= lower - 0.001,
-                "{ch} 估算 {width} 低于实测下界 {lower}"
-            );
-            assert!(
-                width <= 1.05 * size + 0.001,
-                "{ch} 估算 {width} 超过 1.05em 安全上限"
+                est <= actual * 1.12 + 0.001,
+                "{ch:?} 估算 {est} 过度保守（实测 {actual}）"
             );
         }
-        // 代表性最坏宽的字符宽度应明显高于旧系数（避免回退）
-        assert!(estimate_char_width('W', size) >= 1.0 * size);
-        assert!(estimate_char_width('O', size) > 0.79 * size);
-        assert!(estimate_char_width('u', size) > 0.64 * size);
+        // 未列出的非宽字符：回退保守上界 ≥ 1.10em。
+        for ch in ['♠', '♣', '⌘', '☺', '✓'] {
+            assert!(!is_wide_char(ch), "{ch:?} 不应落入宽字符分支");
+            let est = estimate_char_width(ch, size);
+            assert!(est >= 110.0, "{ch:?} 回退估算 {est} 低于保守上界 1.10em");
+        }
+        assert!((char_width_factor('♠') - 1.15).abs() < 0.001);
+        // 宽字符保持 1.01em，不因回退上调而变宽。
+        assert!((char_width_factor('一') - 1.01).abs() < 0.001);
+    }
+
+    /// 整串估算同样落在实测值的 [1.0, 1.10] 倍区间内（硬编码 PIL 实测像素宽）。
+    #[test]
+    fn estimate_text_width_matches_measured_yahei_strings() {
+        let samples: [(&str, f32, f32); 17] = [
+            ("ENJOY ME", 20.0, 100.20),
+            ("● Stopped", 11.0, 55.32),
+            ("● Connected", 11.0, 67.65),
+            ("● No VB-Cable", 11.0, 78.54),
+            ("● 已连接", 11.0, 43.45),
+            ("● VB-Cable 未安装", 11.0, 95.59),
+            ("Broadcast address: 255.255.255.255:44044", 10.0, 202.50),
+            ("广播地址: 255.255.255.255:44044", 10.0, 155.30),
+            (
+                "ブロードキャストアドレス: 255.255.255.255:44044",
+                10.0,
+                235.30,
+            ),
+            ("● Discoverable", 10.0, 70.80),
+            ("● 検出可能", 10.0, 49.50),
+            ("Latency 120ms · Dropped 0 · Underruns 0", 10.0, 198.90),
+            ("延迟 120ms · 丢样 0 · 欠载 0", 10.0, 129.30),
+            ("● Reverse on", 10.0, 62.30),
+            ("● 反向串流已启用", 10.0, 79.50),
+            ("Autostart", 16.0, 71.57),
+            ("[fe80::1]:44044", 14.0, 98.28),
+        ];
+        for (sample, size, measured) in samples {
+            let est = estimate_text_width(sample, size);
+            assert!(
+                est + 0.01 >= measured,
+                "{sample:?} @{size}: 估算 {est:.2} 低于实测 {measured:.2}"
+            );
+            assert!(
+                est <= measured * 1.10 + 0.01,
+                "{sample:?} @{size}: 估算 {est:.2} 超过实测×1.10（{measured:.2}）"
+            );
+        }
     }
 
     /// 合成大写宽字母最坏组合：必须真的超宽，且截断后各段/合计均不超预算。
     #[test]
     fn synthetic_wide_uppercase_text_is_truncated_within_budget() {
         let tagline = "WWWWWWWWWW MMMMMM";
-        let statuses = ["● MMMMMMMMMM", "● OOOOOOOOOO", "● QQQQQQQQQQ"];
+        let statuses = ["● WWWWWWWWWW", "● MMMMMMMMMM"];
         let natural = estimate_text_width(tagline, TAGLINE_SIZE)
-            + TOP_ROW_GAP * 2.0
+            + TOP_ROW_GAP * (statuses.len() - 1) as f32
             + statuses
                 .iter()
                 .map(|s| estimate_text_width(s, STATUS_SIZE))
@@ -1101,7 +1646,7 @@ mod tests {
             "超宽状态必须截断: {out:?}"
         );
         let fitted = estimate_text_width(&tag_out, TAGLINE_SIZE)
-            + TOP_ROW_GAP * 2.0
+            + TOP_ROW_GAP * (statuses.len() - 1) as f32
             + out
                 .iter()
                 .map(|s| estimate_text_width(s, STATUS_SIZE))
@@ -1110,22 +1655,21 @@ mod tests {
             fitted <= CONTENT_WIDTH + 0.01,
             "截断后顶行仍超宽 {fitted:.1} > {CONTENT_WIDTH}: {tag_out} | {out:?}"
         );
+        let per = (CONTENT_WIDTH
+            - estimate_text_width(&tag_out, TAGLINE_SIZE)
+            - TOP_ROW_GAP * (statuses.len() - 1) as f32)
+            / statuses.len() as f32;
         for status in &out {
             assert!(
-                estimate_text_width(status, STATUS_SIZE)
-                    <= (CONTENT_WIDTH
-                        - estimate_text_width(&tag_out, TAGLINE_SIZE)
-                        - TOP_ROW_GAP * 2.0)
-                        / 3.0
-                        + 0.01,
+                estimate_text_width(status, STATUS_SIZE) <= per + 0.01,
                 "单段状态超预算: {status}"
             );
         }
     }
 
-    /// 合成大写宽字母底栏/长主机名：截断后估算宽度不超过可用预算。
+    /// 合成大写宽字母底栏：左侧截断、右侧保留，合计不超预算。
     #[test]
-    fn synthetic_wide_uppercase_footer_and_address_stay_within_budget() {
+    fn synthetic_wide_uppercase_footer_stays_within_budget() {
         let left = "WWWWWWWWWWWW MMMMMMMMMMMM QQQQQQQQQQ";
         let right = "● WWWW MMMMM";
         let (left_out, right_out) = fit_footer(left, right, CONTENT_WIDTH, FOOTER_FONT_SIZE);
@@ -1136,15 +1680,6 @@ mod tests {
         assert!(
             total <= CONTENT_WIDTH + 0.01,
             "底栏截断后仍超宽 {total:.1}: {left_out} | {right_out}"
-        );
-
-        let long_host = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW.example";
-        let fitted = fit_listen_addr(long_host, 44044, CARD_INNER_WIDTH, ADDRESS_LABEL_SIZE);
-        assert!(fitted.ends_with(":44044"), "{fitted}");
-        assert!(fitted.contains('…'), "长主机名应省略: {fitted}");
-        assert!(
-            estimate_text_width(&fitted, ADDRESS_LABEL_SIZE) <= CARD_INNER_WIDTH + 0.01,
-            "长主机名地址仍超宽: {fitted}"
         );
     }
 }
