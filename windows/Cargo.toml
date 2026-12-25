@@ -15,38 +15,36 @@ panic = "unwind"
 
 [build-dependencies]
 winres = "0.1"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
 [dependencies]
 udp2cal-protocol = { path = "../protocol" }
-iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-skia", "image"] }
-tokio = { version = "1.54", features = ["net", "sync", "rt", "macros", "time"] }
+iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-skia"] }
+tokio = { version = "1.54", features = ["net", "sync", "rt", "time"] }
 cpal = "0.18"
 socket2 = "0.6"
 windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_Com",
-    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Power",
-    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Shell",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_Graphics_Gdi",
     "Win32_Globalization",
     "Win32_Foundation",
     "Win32_Media_Audio",
-    "Win32_Media_KernelStreaming",
 ] }
 winreg = "0.56"
 audiopus = "0.3.0-rc.0"
 tray-icon = "0.26"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# 仅 windows/src/session/tests.rs 的 #[tokio::test] 需要；不进入生产依赖
+[dev-dependencies]
+tokio = { version = "1.54", features = ["macros"] }
 
 # 共用仓库根目录的 opus-src 树（Android/Windows 同源），替代 crate 内置的 Opus 1.3.1
 # audiopus 副本增加解码器 set_complexity 与编码器 set_dred_duration 扩展

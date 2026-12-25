@@ -5,6 +5,35 @@
 
 ---
 
+## 未发布 — 2026-12-25 · 构建依赖剪枝
+
+- Windows `windows/Cargo.toml`：
+  - `[build-dependencies]` 的 `image` 收窄为 `default-features = false, features = ["png", "ico"]`；
+    `[dependencies]` 的 `image` 收窄为 `default-features = false, features = ["png"]`。
+  - `iced` 移除 `image` feature（仅保留 `tokio` + `tiny-skia`）；`tokio` 生产依赖移除 `macros`
+    （`macros` 移入 `[dev-dependencies]`，仅 `windows/src/session/tests.rs` 的 `#[tokio::test]` 使用）。
+  - `windows` crate 移除 `Win32_System_LibraryLoader`、`Win32_System_Registry`、
+    `Win32_UI_Input_KeyboardAndMouse`、`Win32_Graphics_Gdi`，以及冗余的 `Win32_UI_Shell`、
+    `Win32_Media_KernelStreaming`（后两者仍由 `cpal` 传递启用）；保留 `Win32_Security`
+    （`CreateEventW` / `CreateMutexW` / `CreateWaitableTimerExW` 生成代码需要）。
+- `vendor/audiopus_sys/Cargo.toml`：删除未使用的 `[build-dependencies.log]`；`pkg-config` 改为
+  `[target.'cfg(any(unix, target_env = "gnu"))'.build-dependencies]`，与 `build.rs` 条件编译对齐，
+  Windows MSVC 构建不再引入 `pkg-config`（`cmake` 与 optional `bindgen` 不变）。
+- Android `android/app/build.gradle.kts` 删除无引用的 `androidx.compose.ui:ui-tooling-preview`。
+- `build.bat` 删除未使用的 `UDP2CAL_ROOT`，同步更新 `docs/BUILD.md` 说明。
+- 依赖图收缩：`windows/` `cargo tree --offline -e normal,build --prefix none | sort -u` 去重后
+  245 → 170 项；`windows/Cargo.lock` 包条目 422 → 325（净减少 97 个包）；
+  `cargo tree -p audiopus_sys@0.2.2 --depth 1` 的 build-dependencies 仅剩 `cmake`。
+- 验证（本机 Windows 11 + MSVC，离线）：
+  - `windows/`：`cargo check --all-targets --offline` 通过无警告；`cargo test --offline` 81 单测 +
+    2 集成通过（`build.rs` 以 `png` + `ico` 重新生成 12695 字节 `icon.ico`，调试 EXE 图标资源可提取）；
+    `cargo check --release --offline` 通过（仅 release 配置检查，未做完整 release 链接）。
+  - `protocol/`：`cargo test --offline` 112 通过。
+  - Android：`build.bat android --abi arm64-v8a --release` 构建成功
+    （`udp2cal_arm64-v8a_Release.apk` 4692 KB）；`:app:testDebugUnitTest --offline` BUILD SUCCESSFUL
+    共 80 项单元测试通过；`:app:dependencies --configuration releaseRuntimeClasspath` 不再包含
+    `ui-tooling-preview`。
+
 ## 未发布 — 2026-12-25 · 移除首次连接确认与配对拒绝
 
 - Windows 端移除 P2P 首次连接确认弹窗、配对持久化（`paired_device` / `paired_device_ip` 读写）与拒绝名单/提示；

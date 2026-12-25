@@ -212,7 +212,7 @@ scripts/
 └─ udp2cal/             # 环境探测、依赖补装、Gradle/Cargo 封装
 ```
 
-> Python 3.8+ 运行 `scripts/build.py`；`build.bat` 仅负责定位 Python 解释器并转发参数。解释器不在 `PATH` 时可用环境变量 `UDP2CAL_PYTHON=<python.exe 绝对路径>` 指定；`build.bat` 另设 `UDP2CAL_ROOT` 指向仓库根。
+> Python 3.8+ 运行 `scripts/build.py`；`build.bat` 仅负责定位 Python 解释器并转发参数。解释器不在 `PATH` 时可用环境变量 `UDP2CAL_PYTHON=<python.exe 绝对路径>` 指定。`build.bat` 不再设置 `UDP2CAL_ROOT`，脚本内部以自身路径定位仓库根。
 
 ---
 

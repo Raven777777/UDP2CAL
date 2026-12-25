@@ -20,7 +20,6 @@ title UDP2CAL Build
 
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
-set "UDP2CAL_ROOT=%~dp0"
 
 if not exist "%~dp0scripts\build.py" (
     echo [ERROR] 缺少 scripts\build.py，请确认脚本完整性
