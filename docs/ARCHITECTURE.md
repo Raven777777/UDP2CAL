@@ -141,27 +141,27 @@ v1.4.0 及之前的 `Udp2CalProtocol.kt` 是 `protocol/rtp.rs` + `protocol/proto
 
 ### 构建依赖（`[build-dependencies]`）
 
-| Crate | 用途 |
-|-------|------|
-| `winres` | 将 ICO 资源嵌入 EXE 文件 |
-| `image` | 构建时将 `icon.png` 转为 256×256 ICO |
+| Crate | 用途 | feature 收窄 |
+|-------|------|-------------|
+| `winres` | 将 ICO 资源嵌入 EXE 文件 | — |
+| `image` | 构建时将 `icon.png` 转为 256×256 ICO | `default-features = false`，仅 `png`（读入）+ `ico`（输出） |
 
 `build.rs` 流程：`icon.png` → Lanczos3 缩放 256×256 → `icon.ico` → `winres::WindowsResource` 嵌入 EXE PE 资源。
 
 ### 运行时依赖（`[dependencies]`）
 
-| Crate | 版本 | 用途 |
-|-------|------|------|
-| `udp2cal-protocol` | local | 局域网 UDP 协议（包头编解码、重排序缓冲区） |
-| `iced` | 0.14 | GUI 框架（tiny-skia 软件渲染，tokio 运行时） |
-| `tokio` | 1.54 | 异步 UDP 收发、超时控制、事件流 |
-| `cpal` | 0.18 | WASAPI 音频播放 |
-| `socket2` | 0.6 | 收发缓冲 / DSCP(EF) / SO_SNDBUF 调优 |
-| `audiopus` | 0.3.0-rc.0 | Opus 音频编解码 |
-| `windows` | 0.62 | Win32 API（单实例互斥、窗口控制、COM/WASAPI） |
-| `winreg` | 0.56 | 注册表配置持久化 |
-| `tray-icon` | 0.26 | 系统托盘图标、右键菜单、双击恢复 |
-| `image` | 0.25 | 运行时解码内嵌 `icon.png` 为 RGBA |
+| Crate | 版本 | 用途 | feature 收窄 |
+|-------|------|------|-------------|
+| `udp2cal-protocol` | local | 局域网 UDP 协议（包头编解码、重排序缓冲区） | — |
+| `iced` | 0.14 | GUI 框架（tiny-skia 软件渲染，tokio 运行时） | `default-features = false`，仅 `tokio` + `tiny-skia` |
+| `tokio` | 1.54 | 异步 UDP 收发、超时控制、事件流 | 仅 `net` / `sync` / `rt` / `time`（`macros` 只在 dev-dependencies） |
+| `cpal` | 0.18 | WASAPI 音频播放 | — |
+| `socket2` | 0.6 | 收发缓冲 / DSCP(EF) / SO_SNDBUF 调优 | — |
+| `audiopus` | 0.3.0-rc.0 | Opus 音频编解码 | — |
+| `windows` | 0.62 | Win32 API（单实例互斥、窗口控制、COM/WASAPI） | 仅显式列出的 Win32 命名空间（见下） |
+| `winreg` | 0.56 | 注册表配置持久化 | — |
+| `tray-icon` | 0.26 | 系统托盘图标、右键菜单、双击恢复 | — |
+| `image` | 0.25 | 运行时解码内嵌 `icon.png` 为 RGBA | `default-features = false`，仅 `png` |
 
 ### 关键依赖配置
 
@@ -172,22 +172,32 @@ lto = "fat"           # 链接时优化
 codegen-units = 1     # 单代码生成单元
 panic = "unwind"      # Panic 展开
 
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+
 [dependencies]
-iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-skia", "image"] }
-tokio = { version = "1.54", features = ["net", "sync", "rt", "macros", "time"] }
+iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-skia"] }
+tokio = { version = "1.54", features = ["net", "sync", "rt", "time"] }
 windows = { version = "0.62", features = [
-    "Win32_Security", "Win32_System_Com", "Win32_System_LibraryLoader",
-    "Win32_System_Threading", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation",
+    "Win32_Security", "Win32_System_Com", "Win32_System_Threading",
+    "Win32_System_Power", "Win32_System_SystemInformation",
     "Win32_NetworkManagement_WindowsFirewall", "Win32_System_Ole", "Win32_System_Variant",
-    "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
-    "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Globalization",
-    "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming",
+    "Win32_UI_WindowsAndMessaging", "Win32_Globalization",
+    "Win32_Foundation", "Win32_Media_Audio",
 ] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["macros"] }
 ```
 
-> `iced` 必须禁用默认特性（避免 wgpu 后端引发 `windows` crate 版本冲突），显式启用 `tokio` + `tiny-skia` 渲染器。
+> `iced` 必须禁用默认特性（避免 wgpu 后端引发 `windows` crate 版本冲突），显式启用 `tokio` + `tiny-skia` 渲染器；运行时不需要 `image` feature（窗口图标由自身 `image` 解码为 RGBA 后经 `iced::window::icon::from_rgba` 传入）。
 >
-> `tokio` 必须显式启用 `time` 和 `net` 特性，否则 `tokio::time::sleep` 和 `tokio::net::UdpSocket` 不可用。
+> `tokio` 必须显式启用 `time` 和 `net` 特性，否则 `tokio::time::sleep` 和 `tokio::net::UdpSocket` 不可用；`macros` 仅 `windows/src/session/tests.rs` 的 `#[tokio::test]` 需要，放在 `[dev-dependencies]`，不进入生产构建。
+>
+> `image` 运行时只用 `png`；构建脚本用 `png` + `ico`（`ico` 依赖同时会拉入 `bmp` 编码/解码）。
+>
+> `windows` 的 `Win32_Security` 必须显式保留（`CreateEventW` / `CreateMutexW` / `CreateWaitableTimerExW` 生成代码需要）；`Win32_UI_Shell` 与 `Win32_Media_KernelStreaming` 由 `cpal` 传递启用，无需在直接依赖中重复声明；`Win32_System_LibraryLoader`、`Win32_System_Registry`、`Win32_UI_Input_KeyboardAndMouse`、`Win32_Graphics_Gdi` 已移除。
 
 ---
 
