@@ -102,7 +102,20 @@ val rustAbi = mapOf(
 )[targetAbiName]
     ?: throw GradleException("targetAbi=$targetAbiName 不受支持（仅 arm64-v8a / armeabi-v7a）")
 
+// Rust 协议 crate 的源（仓库布局：protocol/ 根下直接放 .rs 与 rtp/ jni/ 子目录）。
+// 显式声明给 cargo 任务作为 inputs，否则 Gradle 会认为每次构建都需重跑 cargo。
+val protocolInputs = rootProject.fileTree(protocolDir) {
+    include("Cargo.toml", "Cargo.lock", "*.rs", "rtp/**", "jni/**")
+    exclude("target/**")
+}
+
+val androidProtocolLib = File(protocolDir, "target/${rustAbi.first}/release/libudp2cal_protocol.so")
+
 val cargoBuildAndroidProtocol = tasks.register<Exec>("cargoBuildAndroidProtocol") {
+    inputs.files(protocolInputs)
+    inputs.property("targetAbi", targetAbiName)
+    inputs.property("ndkVersion", ndkVersionStr)
+    outputs.file(androidProtocolLib)
     val ndk = ndkRoot()
     val toolchain = File(ndk, "toolchains/llvm/prebuilt/${ndkHostTag()}")
     val clangName = if (ndkHostTag().startsWith("windows")) "clang.exe" else "clang"
@@ -142,13 +155,22 @@ val cargoBuildAndroidProtocol = tasks.register<Exec>("cargoBuildAndroidProtocol"
 
 val syncRustJniLibs = tasks.register<Sync>("syncRustJniLibs") {
     dependsOn(cargoBuildAndroidProtocol)
-    from(File(protocolDir, "target/${rustAbi.first}/release")) {
-        include("libudp2cal_protocol.so")
-    }
+    // 从 cargoBuildAndroidProtocol 的声明输出取文件，保持任务依赖与产物关联。
+    from(cargoBuildAndroidProtocol.map { androidProtocolLib })
     into(layout.buildDirectory.dir("rustJniLibs/${rustAbi.third}"))
 }
 
+val hostOsName = System.getProperty("os.name").lowercase()
+val hostProtocolLibName = when {
+    hostOsName.contains("win") -> "udp2cal_protocol.dll"
+    hostOsName.contains("mac") -> "libudp2cal_protocol.dylib"
+    else -> "libudp2cal_protocol.so"
+}
+val hostProtocolLib = File(protocolDir, "target/release/$hostProtocolLibName")
+
 val cargoBuildHostProtocol = tasks.register<Exec>("cargoBuildHostProtocol") {
+    inputs.files(protocolInputs)
+    outputs.file(hostProtocolLib)
     workingDir = protocolDir
     commandLine(cargoBuildArgs())
 }

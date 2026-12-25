@@ -2,6 +2,12 @@ use super::*;
 
 // ═══════════════════════ RTP ═══════════════════════
 
+/// RTP 数据报长度范围：至少 12 字节头 + 1 字节负载（DTX 最小包），
+/// 至多 [`RTP_MAX_PACKET`]。
+fn rtp_len_ok(len: jint) -> bool {
+    len > RTP_HEADER_SIZE as jint && (len as usize) <= RTP_MAX_PACKET
+}
+
 /// RTP 字段打包顺序：`[marker, seq, timestamp, ssrc, payloadOffset, payloadLength]`。
 fn rtp_fields(p: &RtpPacket<'_>) -> [jlong; 6] {
     [
@@ -22,8 +28,11 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_parseRt
     buf: jbyteArray,
     len: jint,
 ) -> jlongArray {
+    if !rtp_len_ok(len) {
+        return null();
+    }
     let mut data = Vec::new();
-    if !read_bytes(env, buf, 0, len, &mut data) {
+    if !read_bytes(env, buf, 0, len, RTP_MAX_PACKET, &mut data) {
         return null();
     }
     let p = match crate::rtp::parse(&data) {
@@ -46,6 +55,9 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_parseRt
     len: jint,
     out: jlongArray,
 ) -> jboolean {
+    if !rtp_len_ok(len) {
+        return false;
+    }
     let mut data = [0u8; RTP_MAX_PACKET];
     if !read_bytes_head(env, buf, len, &mut data) {
         return false;
@@ -93,4 +105,42 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_extendT
     ts: jlong,
 ) -> jlong {
     extend_ts(highest as u64, ts as u32) as jlong
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtp_length_guard_rejects_oversized_and_short() {
+        assert!(!rtp_len_ok(-1));
+        assert!(!rtp_len_ok(0));
+        assert!(!rtp_len_ok(RTP_HEADER_SIZE as jint));
+        assert!(rtp_len_ok(RTP_HEADER_SIZE as jint + 1));
+        assert!(rtp_len_ok(RTP_MAX_PACKET as jint));
+        assert!(!rtp_len_ok(RTP_MAX_PACKET as jint + 1));
+        assert!(!rtp_len_ok(jint::MAX));
+
+        // 入口在触碰 env 前拒绝非法长度（空 env/数组即可验证不会解引用）
+        let env: Env = std::ptr::null_mut();
+        let this: jobject = std::ptr::null_mut();
+        unsafe {
+            assert!(
+                Java_com_udp2cal_app_native_ProtocolNative_parseRtp(
+                    env,
+                    this,
+                    std::ptr::null_mut(),
+                    RTP_MAX_PACKET as jint + 1
+                )
+                .is_null()
+            );
+            assert!(!Java_com_udp2cal_app_native_ProtocolNative_parseRtpInto(
+                env,
+                this,
+                std::ptr::null_mut(),
+                RTP_MAX_PACKET as jint + 1,
+                std::ptr::null_mut()
+            ));
+        }
+    }
 }

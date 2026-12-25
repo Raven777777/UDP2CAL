@@ -53,7 +53,7 @@ Run `build.bat` without arguments for the interactive menu.
 
 Android release builds run without a signing key: the build only warns and falls back to the local debug keystore, so the APK is for testing/internal distribution only (see [docs/BUILD.md](docs/BUILD.md#发布签名)).
 
-**Development**: Windows Rust 1.96+, VS Build Tools 2022, CMake 3.22+; Android JDK 17–22, Android SDK 35, NDK 27.0.12077973, plus the Rust `aarch64-linux-android` target (the protocol layer is cross-compiled into `libudp2cal_protocol.so`, see [docs/BUILD.md](docs/BUILD.md))
+**Development**: Windows Rust 1.96+ (required/recommended; not enforced in `Cargo.toml`), VS Build Tools 2022, CMake 3.22+; Android JDK 17–22, Android SDK 35, NDK 27.0.12077973, plus the Rust `aarch64-linux-android` target (the protocol layer is cross-compiled into `libudp2cal_protocol.so`, see [docs/BUILD.md](docs/BUILD.md))
 
 ---
 
@@ -67,7 +67,7 @@ All technical documentation lives in [`docs/`](docs/README.md). (Documents are i
 | [docs/FEATURES.md](docs/FEATURES.md)           | Features of both sides, Opus parameters in detail, screenshots        |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)   | Project layout, tech stack, runtime behavior, code map, naming conventions |
 | [docs/PROTOCOL_V3_RTP.md](docs/PROTOCOL_V3_RTP.md) | **Protocol spec (current)**: RTP media plane, control plane, clock model |
-| [docs/LATENCY_CALIBRATION.md](docs/LATENCY_CALIBRATION.md) | Latency definitions, `playhead_ts` and DMA buffers, measurement/calibration procedure |
+| [docs/LATENCY_CALIBRATION.md](docs/LATENCY_CALIBRATION.md) | Latency definitions (`water_ms`/`pipe_ms`/`audible_ts`), DMA buffers, measurement/calibration procedure |
 | [docs/PERF_PROFILE.md](docs/PERF_PROFILE.md) | CPU profiling tools and benchmark baselines |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md)         | Version history                                                       |
 | [docs/BUGFIX.md](docs/BUGFIX.md)               | Root-cause archive of bugs in the current code                        |

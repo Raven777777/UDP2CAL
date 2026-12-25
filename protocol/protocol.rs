@@ -479,20 +479,30 @@ impl ConnectAckPayload {
         b
     }
 
+    /// 校验能否接受：Opus 负载类型与 10 ms 帧长是解码硬条件。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.payload_type != OPUS_PAYLOAD_TYPE {
+            return Err("unexpected payload_type");
+        }
+        if self.frame_ms != OPUS_FRAME_MS {
+            return Err("unexpected frame_ms");
+        }
+        Ok(())
+    }
+
     /// 解析负载；长度必须恰好 10 字节，PT/帧长必须合法。
     pub fn decode(p: &[u8]) -> Option<Self> {
         if p.len() != CONNECT_ACK_PAYLOAD_SIZE {
             return None;
         }
-        if p[4] != OPUS_PAYLOAD_TYPE || p[5] != OPUS_FRAME_MS {
-            return None;
-        }
-        Some(Self {
+        let decoded = Self {
             reverse_ssrc: u32::from_be_bytes([p[0], p[1], p[2], p[3]]),
             payload_type: p[4],
             frame_ms: p[5],
             forward_ssrc: u32::from_be_bytes([p[6], p[7], p[8], p[9]]),
-        })
+        };
+        decoded.validate().ok()?;
+        Some(decoded)
     }
 }
 
@@ -868,6 +878,25 @@ mod tests {
         let mut raw = ConnectAckPayload::default().encode();
         raw[5] = 20; // 帧长错误
         assert!(ConnectAckPayload::decode(&raw).is_none());
+
+        // validate 与 decode 用同一组规则（JNI ackEncode 也复用它）
+        assert!(ConnectAckPayload::default().validate().is_ok());
+        assert!(
+            ConnectAckPayload {
+                payload_type: 110,
+                ..ConnectAckPayload::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ConnectAckPayload {
+                frame_ms: 20,
+                ..ConnectAckPayload::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

@@ -33,10 +33,27 @@ def _cargo_env(proxy) -> dict:
             "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP": "none",
             "CARGO_TERM_COLOR": "always",
         },
-        unset=("_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"),
+        # 显式移除 CARGO_TARGET_DIR：下面按 windows/target/<triple>/<profile>
+        # 定位产物与清理旧文件，外部 target 目录会让构建成功却找不到产物。
+        unset=("_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "CARGO_TARGET_DIR"),
     )
     proxymod.apply_env(env, proxy)
     return env
+
+
+def artifact_path(project_dir: Path, triple: str, profile: str) -> Path:
+    """cargo 在本项目下的固定产物路径（与 _cargo_env 清除 CARGO_TARGET_DIR 配套）。"""
+    return project_dir / "target" / triple / profile / "udp2cal.exe"
+
+
+def build_cargo_command(cargo, triple: str, build_type: str, locked: bool = False) -> List[str]:
+    cmd = [str(cargo), "build", "--target", triple]
+    if build_type == "Release":
+        cmd.append("--release")
+    if locked:
+        # 仓库带 Cargo.lock，默认锁定依赖版本保证可复现
+        cmd.append("--locked")
+    return cmd
 
 
 def _mirror_args() -> List[str]:
@@ -77,6 +94,10 @@ def build(ctx, logger) -> int:
         logger.error("未找到 CMake（构建脚本依赖 cmake）")
         logger.hint("安装: winget install Kitware.CMake，并确保加入 PATH")
         return 1
+    if not envmod.cmake_version_supported(cmake_version):
+        logger.error("CMake {} 不满足版本要求（需要 3.22+）".format(cmake_version or "版本未知"))
+        logger.hint("请升级 CMake 至 3.22 或更高版本")
+        return 1
     logger.ok("CMake: {} ({})".format(cmake_version or "?", cmake_path))
 
     msvc = envmod.detect_msvc()
@@ -102,7 +123,7 @@ def build(ctx, logger) -> int:
 
     # ---------------- 步骤 2：编译
     logger.step(2, 3, "cargo build ({})".format(build_type))
-    stale = project_dir / "target" / triple / profile / "udp2cal.exe"
+    stale = artifact_path(project_dir, triple, profile)
     if stale.exists():
         try:
             stale.unlink()
@@ -112,9 +133,10 @@ def build(ctx, logger) -> int:
 
     env = _cargo_env(proxy)
 
-    cmd = [str(rust.cargo), "build", "--target", triple]
-    if build_type == "Release":
-        cmd.append("--release")
+    locked_flag = getattr(ctx, "locked", None)
+    if locked_flag is None:
+        locked_flag = (project_dir / "Cargo.lock").is_file()
+    cmd = build_cargo_command(rust.cargo, triple, build_type, locked=bool(locked_flag))
     if mirror_mode == "force":
         cmd += _mirror_args()
         logger.info("已强制启用 Cargo 镜像: {}".format(config.CARGO_MIRROR_REGISTRY))
@@ -145,7 +167,7 @@ def build(ctx, logger) -> int:
 
     # ---------------- 步骤 3：产物处理
     logger.step(3, 3, "收集产物")
-    source = project_dir / "target" / triple / profile / "udp2cal.exe"
+    source = artifact_path(project_dir, triple, profile)
     if not source.exists():
         logger.error("未找到构建产物: {}".format(source))
         return 1

@@ -24,8 +24,8 @@ use crate::protocol::rtp;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, eConsole, eRender,
+    IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -59,6 +59,12 @@ const SEND_TIMEOUT_MS: u64 = 20;
 
 /// AUDCLNT_BUFFERFLAGS_SILENT：置位时缓冲内容未定义，必须按静音处理
 const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+/// AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY：本缓冲与之前采集的数据不连续
+/// （音频引擎重置/设备切换/丢帧）。下一真实包需置 M=1 重基准语义。
+const AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: u32 = 0x1;
+/// `ReverseSender::stop()` 等待发送线程退出的上限（对齐输出侧 `start_audio` 的 2.5 s）。
+/// 超时说明线程卡在驱动/COM 初始化（无超时），取消后分离等待，绝不无限 join。
+const STOP_JOIN_TIMEOUT_MS: u64 = 2500;
 
 // ═══════════════════════════════════════════════════════════════════
 // 反向 Opus 编码配置（由 CONNECT 同步，配置变化才重新下发）
@@ -383,6 +389,19 @@ struct CaptureState {
     resampled: Vec<f32>,
 }
 
+/// 端点 id 解析后的切换判定。
+///
+/// * `current = None`：解析失败，无法判断，不重建（避免音频服务抖动时反复拆建）；
+/// * `recorded = None` 且 `current = Some`：创建捕获时没解析到 id，视为未知——
+///   强制重建一次建立可信基准，否则 `device_id` 永久 None、后续真实切换永远漏检；
+/// * 两边都有值：id 不同即切到别的默认端点。
+fn endpoint_switch_detected(recorded: Option<&str>, current: Option<&str>) -> bool {
+    match current {
+        Some(id) => recorded != Some(id),
+        None => false,
+    }
+}
+
 impl CaptureState {
     /// 没有可用采集客户端时，按 500 ms 退避重建；初始化失败不能直接退出线程。
     fn ensure_capture(&mut self) {
@@ -390,10 +409,13 @@ impl CaptureState {
         // 发现变化就丢弃，交给下面的 500 ms 退避重建。解析失败时不动。
         if self.capture.is_some() && self.last_device_check.elapsed() >= Duration::from_secs(1) {
             self.last_device_check = Instant::now();
-            if let Some(id) = default_render_device_id()
-                && self.device_id.as_deref().is_some_and(|old| old != id.as_str())
-            {
-                logf!("[Reverse] 默认播放端点已切换，重建环回捕获");
+            let current = default_render_device_id();
+            if endpoint_switch_detected(self.device_id.as_deref(), current.as_deref()) {
+                logf!(
+                    "[Reverse] 默认播放端点已切换（{:?} → {:?}），重建环回捕获",
+                    self.device_id,
+                    current
+                );
                 self.capture = None;
                 self.resampler = None;
             }
@@ -446,9 +468,29 @@ impl CaptureState {
             .read_us
             .fetch_add(t_read.elapsed().as_micros() as u64, Ordering::Relaxed);
         let got_data = match outcome {
-            ReadOutcome::Data | ReadOutcome::Empty => {
+            ReadOutcome::Data => {
                 self.read_errors = 0;
-                matches!(outcome, ReadOutcome::Data)
+                true
+            }
+            ReadOutcome::DataDiscontinuity => {
+                self.read_errors = 0;
+                // 事件/引擎重置后缓冲与上一段不连续：缺失样本数不可知，墙钟缺口
+                // 仍按 last_frame_at 补偿。M=1 必须落在新段首帧（旧队列里的帧
+                // 仍属上一段），因此按帧边界排队而不是立即置位（见提交处）。
+                true
+            }
+            ReadOutcome::SilentDiscontinuity => {
+                self.read_errors = 0;
+                // 静音/零帧不产生媒体，但不连续边界仍要记录：已有旧帧发完后，
+                // 静音后的首个真实包（新段首帧）才置 M=1。
+                sender
+                    .pending_discontinuities
+                    .queue(pcm_buf.len().div_ceil(FRAME_INTERLEAVED));
+                false
+            }
+            ReadOutcome::Empty => {
+                self.read_errors = 0;
+                false
             }
             ReadOutcome::Error(code) => {
                 self.read_errors = self.read_errors.saturating_add(1);
@@ -463,7 +505,8 @@ impl CaptureState {
                     self.capture = None;
                     self.resampler = None;
                     self.read_errors = 0;
-                    *last_frame_at = Instant::now();
+                    // 保留 `last_frame_at`：失败+重建期间的墙钟缺口要计入恢复包的
+                    // 时间戳补偿；重置为 now 会抹掉这段时间，恢复包会被接收端判迟到。
                     self.last_capture_attempt = Some(Instant::now());
                 }
                 false
@@ -484,7 +527,8 @@ impl CaptureState {
             // 缺口按**丢弃前**的完整覆盖时长计算：下面丢弃的原始媒体
             // 会作为独立补偿显式记账，若 covered 只算保留部分，同一段
             // 丢弃媒体会被 gap_advance 再计一次。
-            let covered_ms = (self.resampled.len() as u64 / 2) * 1000 / rtp::OPUS_SAMPLE_RATE as u64;
+            let covered_ms =
+                (self.resampled.len() as u64 / 2) * 1000 / rtp::OPUS_SAMPLE_RATE as u64;
             let mut dropped_advance: u32 = 0;
             if self.resampled.len() > MAX_FRAME_BACKLOG {
                 let excess = self.resampled.len() - MAX_FRAME_BACKLOG;
@@ -506,6 +550,13 @@ impl CaptureState {
                 gap_advance_samples(idle_ms, covered_ms).wrapping_add(dropped_advance),
                 &mut sender.timestamp,
             );
+            if matches!(outcome, ReadOutcome::DataDiscontinuity) {
+                // 不连续边界落在已排队的旧帧之后：旧帧照常发出，随后追加的
+                // 新段首帧才置 M=1（接收端据此重基准而不把两段硬拼）。
+                sender
+                    .pending_discontinuities
+                    .queue(pcm_buf.len().div_ceil(FRAME_INTERLEAVED));
+            }
             for &s in &self.resampled {
                 let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
                 pcm_buf.push(v);
@@ -562,6 +613,12 @@ struct FrameSender {
     seq: u16,
     timestamp: u32,
     first_packet: bool,
+    /// 采集侧报告数据不连续（AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY）后，
+    /// 下一个真正发出的包要置 M=1（重基准语义），随后清除。
+    /// 由不连续边界兑现或 DTX/编码失败顺延而来。
+    mark_discontinuity: bool,
+    /// 不连续事件的帧边界队列：旧帧发完后，新段首帧才兑现 M=1。
+    pending_discontinuities: PendingDiscontinuities,
     last_sent: Option<Instant>,
     last_sent_ts: Option<u32>,
     pending_ts_advances: PendingTsAdvances,
@@ -573,6 +630,8 @@ impl FrameSender {
             seq: (random_u32() >> 8) as u16,
             timestamp: random_u32(),
             first_packet: true,
+            mark_discontinuity: false,
+            pending_discontinuities: PendingDiscontinuities::default(),
             last_sent: None,
             last_sent_ts: None,
             pending_ts_advances: PendingTsAdvances::default(),
@@ -593,6 +652,7 @@ impl FrameSender {
             self.timestamp = self.timestamp.wrapping_add(frame_grid_advance(excess));
             self.pending_ts_advances
                 .after_drain(excess, &mut self.timestamp);
+            self.pending_discontinuities.after_drain(excess);
         }
         // 只保留最近 40 ms 的统计峰值；超限时旧数据已经丢掉
         stats
@@ -611,6 +671,7 @@ impl FrameSender {
                 .fetch_add(excess as u64, Ordering::Relaxed);
             self.pending_ts_advances
                 .after_drain(excess, &mut self.timestamp);
+            self.pending_discontinuities.after_drain(excess);
         }
     }
 
@@ -624,9 +685,12 @@ impl FrameSender {
     ) {
         // 只发到点的帧：节拍整形。槽位落后超过半个帧就重锚（见 `advance_slot`），
         // 绝不用连续突发把落后的时间补回来——那正是水位锯齿的来源。
-        while pcm_buf.len() >= FRAME_INTERLEAVED && Instant::now() >= *next_send_at {
+        // 每轮最多发一帧：下一槽位在发送完成后推进（`next_slot_after_send`），
+        // 只有完成时刻跨过整个周期才重锚，避免同一轮立即连发第二帧。
+        if pcm_buf.len() >= FRAME_INTERLEAVED && Instant::now() >= *next_send_at {
+            let slot = *next_send_at;
             let now = Instant::now();
-            if slot_is_late(*next_send_at, ctx.frame_gap, now) {
+            if slot_is_late(slot, ctx.frame_gap, now) {
                 // 网格已被撕开（空闲期无声、线程被抢占、设备重开）：这一帧的
                 // "迟到量"描述的是停顿多久，不是网格多准，混进迟到统计会把
                 // 均值带偏（实测一次 8 s 无声间隔 → 均值 0.3 ms 变 4.2 ms）。
@@ -634,15 +698,20 @@ impl FrameSender {
                 stats.reanchors.fetch_add(1, Ordering::Relaxed);
             } else {
                 // 节拍迟到量：这是判断“网格是否真的准时”的唯一直接证据
-                let late_us = now.duration_since(*next_send_at).as_micros() as u64;
+                let late_us = now.duration_since(slot).as_micros() as u64;
                 stats.late_us.fetch_add(late_us, Ordering::Relaxed);
                 stats.late_min_us.fetch_min(late_us, Ordering::Relaxed);
                 stats.late_max_us.fetch_max(late_us, Ordering::Relaxed);
                 stats.late_n.fetch_add(1, Ordering::Relaxed);
             }
-            *next_send_at = advance_slot(*next_send_at, ctx.frame_gap, now);
             ctx.frame.copy_from_slice(&pcm_buf[..FRAME_INTERLEAVED]);
             pcm_buf.drain(..FRAME_INTERLEAVED);
+            // 不连续边界按帧兑现：旧段帧照常发出，新段首帧才置 M=1；
+            // 若该帧不产出负载（DTX/编码失败），标志保留给下一个真实包。
+            if self.pending_discontinuities.before_frame_sent() {
+                self.mark_discontinuity = true;
+            }
+            self.pending_discontinuities.after_frame_sent();
 
             let t_encode = Instant::now();
             let encoded = ctx.encoder.encode(ctx.frame, ctx.payload);
@@ -685,10 +754,10 @@ impl FrameSender {
                             / (rtp::FRAME_SAMPLES as u64 / rtp::FRAME_MS as u64)
                     })
                     .unwrap_or(u64::MAX);
-                let marker = self.first_packet
-                    || gap_ms > rtp::RESYNC_GAP_MS as u128
-                    || ts_gap_ms > rtp::RESYNC_GAP_MS as u64;
-                if !self.first_packet && marker {
+                let gap_jump = is_resync_gap(gap_ms, ts_gap_ms);
+                let discontinuity = std::mem::take(&mut self.mark_discontinuity);
+                let marker = should_set_marker(self.first_packet, discontinuity, gap_jump);
+                if !self.first_packet && gap_jump {
                     // 发送中断会让接收端重同步（flush + 重建解码器），必须计数备查
                     stats.gaps.fetch_add(1, Ordering::Relaxed);
                 }
@@ -720,8 +789,7 @@ impl FrameSender {
                             if n == 0 {
                                 if matches!(
                                     e.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::TimedOut
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                                 ) {
                                     logf!(
                                         "[Reverse] 发送超时（{} ms），已计入发送错误（后续同类错误不再打印）",
@@ -739,6 +807,10 @@ impl FrameSender {
             // 队首旧帧后面的静默间隔，下一帧（新数据）才落在缺口之后。
             self.pending_ts_advances
                 .after_frame_sent(&mut self.timestamp);
+            // 槽位在发送完成后推进：完成时刻越过下一槽位（编码或 send_to
+            // 耗时跨过整个周期）时按完成时刻重锚，下一轮不得立刻再发一帧；
+            // 半周期内的正常耗时仍保持原 10 ms 网格。
+            *next_send_at = next_slot_after_send(slot, ctx.frame_gap, Instant::now());
         }
     }
 }
@@ -757,7 +829,8 @@ struct SendCtx<'a> {
 
 pub struct ReverseSender {
     running: Arc<AtomicBool>,
-    /// 线程真正退出后置 false；仅看 `Some(ReverseSender)` 不能判断它还在跑。
+    /// 线程失效标记：线程正常退出、`stop()` 完成/超时分离后置 false；
+    /// 仅看 `Some(ReverseSender)` 不能判断它还在跑。
     alive: Arc<AtomicBool>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -767,6 +840,35 @@ struct AliveGuard<'a>(&'a AtomicBool);
 impl Drop for AliveGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 有界等待 `finished` 变真；超时返回 false（调用方选择 detach）。
+/// 时钟与睡眠注入，便于单测模拟挂起线程而不真实等待。
+fn wait_until_finished(
+    mut finished: impl FnMut() -> bool,
+    timeout: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    let started = now();
+    while !finished() {
+        if now().saturating_duration_since(started) >= timeout {
+            return false;
+        }
+        sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+impl Drop for ReverseSender {
+    fn drop(&mut self) {
+        // 未走 stop() 直接丢弃（或 stop 超时后）：至少置取消标志并唤醒，
+        // 让发送线程尽快自行退出。Drop 绝不 join，避免在持锁/UI 路径阻塞。
+        self.running.store(false, Ordering::Release);
+        if let Some(handle) = self.thread_handle.as_ref() {
+            handle.thread().unpark();
+        }
     }
 }
 
@@ -805,17 +907,33 @@ impl ReverseSender {
         self.alive.load(Ordering::Acquire)
     }
 
-    /// 请求停止并等待线程退出。
+    /// 请求停止并**有界**等待线程退出。
     ///
-    /// 旧的异步 join 会让 `restart_reverse_sender` 在新线程启动时仍持有
-    /// 环回端点，正是“重启后无声”的竞态来源。进入发送循环后，反向线程的
-    /// 等待上限是 `WAIT_TIMEOUT_MS`（10 ms）+ `SEND_TIMEOUT_MS`（20 ms）；
-    /// 若 stop 恰逢线程启动阶段（设备/Opus 初始化），join 需等初始化结束，
-    /// 但不会无限阻塞。
+    /// 进入发送循环后，反向线程的等待上限是 `WAIT_TIMEOUT_MS`（10 ms）+
+    /// `SEND_TIMEOUT_MS`（20 ms）；但线程启动阶段的 `CoInitializeEx` / 环回端点
+    /// 枚举 / `IAudioClient::Start` 是裸 COM 调用，驱动或音频服务挂起时可以无限
+    /// 阻塞。因此这里最多等 [`STOP_JOIN_TIMEOUT_MS`]（对齐输出侧 2.5 s 上限）：
+    /// 超时就记录告警并 detach——取消标志已置，线程恢复后会自行退出。
     pub fn stop(mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::Release);
         if let Some(handle) = self.thread_handle.take() {
-            let _ = handle.join();
+            handle.thread().unpark();
+            let finished = wait_until_finished(
+                || handle.is_finished(),
+                Duration::from_millis(STOP_JOIN_TIMEOUT_MS),
+                Instant::now,
+                std::thread::sleep,
+            );
+            if finished {
+                let _ = handle.join();
+            } else {
+                logf!(
+                    "[Reverse] 发送线程 {} ms 内未退出（驱动/COM 挂起），已取消并分离等待",
+                    STOP_JOIN_TIMEOUT_MS
+                );
+                // handle 在此 drop（detach）：线程的 running 已置 false，
+                // 恢复后会在发送循环检查处自行退出，不会再持续出流。
+            }
         }
         self.alive.store(false, Ordering::Release);
     }
@@ -922,8 +1040,13 @@ impl ReverseSender {
         }
 
         let mut cfg_check_at = Instant::now();
-        while running.load(Ordering::Relaxed) {
+        while running.load(Ordering::Acquire) {
             capture_state.ensure_capture();
+            // 取消后不再读/发：ensure_capture 可能卡在驱动 COM 调用很久，
+            // 返回时若已停止必须立即退出，不能把残留帧再发出去。
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
 
             // ── 配置变化检测：500 ms 一次，避免每帧抢锁（发送线程不该有锁流量）──
             if cfg_check_at.elapsed() > Duration::from_millis(500) {
@@ -937,12 +1060,10 @@ impl ReverseSender {
 
             let has_frame = pcm_buf.len() >= FRAME_INTERLEAVED;
             capture_state.wait_for_data(has_frame, next_send_at, hi_timer.as_ref(), stats);
-            capture_state.read_and_resample(
-                &mut sender,
-                &mut pcm_buf,
-                &mut last_frame_at,
-                stats,
-            );
+            capture_state.read_and_resample(&mut sender, &mut pcm_buf, &mut last_frame_at, stats);
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
 
             sender.trim_backlog(&mut pcm_buf, stats);
 
@@ -1028,8 +1149,8 @@ fn bind_reverse_socket(target: SocketAddr) -> std::io::Result<UdpSocket> {
 /// 后果不只是指标难看——槽位一直过期时，`while now >= slot` 会把积压
 /// 的帧连发出去，而这正是 10 ms 网格本要消灭的突发。
 ///
-/// 重锚值必须带 `+ gap`：返回 `now` 会让槽位当场过期，同一个 `while`
-/// 里积压的第二帧立刻被发出（回退成连发），且迟到量恒等于一个 `gap`
+/// 重锚值必须带 `+ gap`：返回 `now` 会让槽位当场过期，同一轮积压的
+/// 第二帧立刻被发出（回退成连发），且迟到量恒等于一个 `gap`
 /// （实测 min/avg = 8945/10007 µs），指标从此失去意义。
 fn advance_slot(slot: Instant, gap: Duration, now: Instant) -> Instant {
     if slot_is_late(slot, gap, now) {
@@ -1037,6 +1158,36 @@ fn advance_slot(slot: Instant, gap: Duration, now: Instant) -> Instant {
     } else {
         slot + gap
     }
+}
+
+/// 发送完成后的下一槽位。
+///
+/// 完成时刻只用于防止越过下一槽位（编码或 `send_to` 最长 `SEND_TIMEOUT_MS`）：
+/// 半周期判据（`slot_is_late`）针对的是**开始发送**时的网格偏移，不能拿
+/// 发送**完成**时刻代入——编码+发送耗时 6 ms 仍在 10 ms 节拍内，若按
+/// `completed > slot + gap/2` 重锚，正常发送周期会被永久拉成 10 ms + 耗时。
+///
+/// * `completed <= slot + gap`：仍留在原 10 ms 网格（下一槽位 `slot + gap`）；
+/// * `completed > slot + gap`：已跨过整个周期，按完成时刻重锚到 `completed + gap`，
+///   否则下一槽位在完成时已过期，外层会立刻连发第二帧。
+fn next_slot_after_send(slot: Instant, gap: Duration, completed: Instant) -> Instant {
+    let next = slot + gap;
+    if completed > next {
+        // completed 已跨过整周期，`slot_is_late` 必然成立 → 重锚到 completed + gap
+        advance_slot(slot, gap, completed)
+    } else {
+        next
+    }
+}
+
+/// 两次发送之间是否构成需要重同步的大断档（墙钟或媒体时间戳任一超过阈值）。
+fn is_resync_gap(gap_ms: u128, ts_gap_ms: u64) -> bool {
+    gap_ms > rtp::RESYNC_GAP_MS as u128 || ts_gap_ms > rtp::RESYNC_GAP_MS as u64
+}
+
+/// RTP marker 位：会话首包 / 采集不连续后的首包 / 时间戳大断档。
+fn should_set_marker(first_packet: bool, discontinuity: bool, gap_jump: bool) -> bool {
+    first_packet || discontinuity || gap_jump
 }
 
 /// 返回 `pcm_buf` 需要从队首丢弃的交错样本数，使队列不超过 `max_frames` 帧。
@@ -1120,11 +1271,11 @@ impl PendingTsAdvances {
         }
         // 两个缺口落在同一边界（两次读取之间没有发出帧）时直接合并，
         // 队列长度保持在很小的范围内。
-        if let Some(last) = self.entries.back_mut() {
-            if last.0 == queued_frames {
-                last.1 = last.1.wrapping_add(advance);
-                return;
-            }
+        if let Some(last) = self.entries.back_mut()
+            && last.0 == queued_frames
+        {
+            last.1 = last.1.wrapping_add(advance);
+            return;
         }
         self.entries.push_back((queued_frames, advance));
     }
@@ -1160,6 +1311,68 @@ impl PendingTsAdvances {
             }
             self.entries.pop_front();
             *timestamp = timestamp.wrapping_add(advance);
+        }
+    }
+}
+
+/// 采集不连续（`DATA_DISCONTINUITY`）的待兑现帧边界队列。
+///
+/// 读到不连续时 `pcm_buf` 里可能还压着 1–2 帧**上一段**的旧数据，M=1 必须
+/// 落在新段首帧而不是这些旧帧上（接收端在水位 >200 ms 时会据此清空缓冲）。
+/// 每个条目的值 = 当前已排队、尚未发出的旧段帧数：这些旧帧照常发出，
+/// 之后的那一帧（新段首帧）才置 M=1。
+///
+/// 与 [`PendingTsAdvances`] 一样用队列而非单值：两次不连续之间若还有一批
+/// 新数据未发出，各自的边界必须独立保留；边界随发送逐帧递减，被裁剪丢弃
+/// 时按跨过的帧数前移，跨过的边界落到下一个真正发出的帧上。
+#[derive(Default)]
+struct PendingDiscontinuities {
+    /// 还需发出的旧段帧数；按队列顺序处理，0 表示下一帧就是新段首帧。
+    entries: std::collections::VecDeque<usize>,
+}
+
+impl PendingDiscontinuities {
+    /// 新不连续到达。`after_frames` 是当前 `pcm_buf` 里尚未发出的旧帧数。
+    fn queue(&mut self, after_frames: usize) {
+        if after_frames == 0 {
+            // 队列已空：其余边界一并落到下一帧（同一边界只置一次 M=1）。
+            self.entries.clear();
+            self.entries.push_back(0);
+            return;
+        }
+        // 同一边界上的重复报告合并：一次 M=1 足以重基准。
+        if self.entries.back() == Some(&after_frames) {
+            return;
+        }
+        self.entries.push_back(after_frames);
+    }
+
+    /// 一帧媒体即将编码：若该帧正是新段首帧，返回 true 表示要置 M=1。
+    fn before_frame_sent(&mut self) -> bool {
+        let mut hit = false;
+        while self.entries.front() == Some(&0) {
+            self.entries.pop_front();
+            hit = true;
+        }
+        hit
+    }
+
+    /// 一帧媒体已被消费（无论是否产出 RTP 包）：后续边界各前移一帧。
+    fn after_frame_sent(&mut self) {
+        for entry in &mut self.entries {
+            *entry = entry.saturating_sub(1);
+        }
+    }
+
+    /// 队首被丢弃 `drained_samples` 个交错样本：边界按跨过的帧数前移，
+    /// 与 [`PendingTsAdvances::after_drain`] 同口径（不足一帧的零头也算跨过）。
+    fn after_drain(&mut self, drained_samples: usize) {
+        if drained_samples == 0 {
+            return;
+        }
+        let drained_frames = drained_samples.div_ceil(FRAME_INTERLEAVED);
+        for entry in &mut self.entries {
+            *entry = entry.saturating_sub(drained_frames);
         }
     }
 }
@@ -1392,100 +1605,177 @@ impl Drop for LoopbackCapture {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadOutcome {
     /// 拿到真实（非 SILENT）样本
     Data,
+    /// 拿到真实样本，但 WASAPI 报告与上一段不连续（DATA_DISCONTINUITY）
+    DataDiscontinuity,
+    /// 没有真实媒体（SILENT / 零帧），但 WASAPI 报告不连续：
+    /// 不连续标志优先于静音，静音段的边界同样要记录。
+    SilentDiscontinuity,
     /// 本次没有新数据
     Empty,
     /// GetBuffer 失败；0x8007xxxx / AUDCLNT_E_* 都在这里
     Error(i32),
 }
 
+/// 无真实媒体（零帧 / SILENT / 空指针）分支的读取结果。
+/// `DATA_DISCONTINUITY` 必须在判 `SILENT` 之前处理，否则
+/// `SILENT | DATA_DISCONTINUITY` 会把边界标志吞掉。
+fn no_media_outcome(flags: u32) -> ReadOutcome {
+    if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY != 0 {
+        ReadOutcome::SilentDiscontinuity
+    } else {
+        ReadOutcome::Empty
+    }
+}
+
+/// 环回流初始化标志。
+///
+/// EVENTCALLBACK 是 `IAudioClient::Initialize` 的流属性：带它初始化后必须
+/// `SetEventHandle` 成功才能 `Start()`；失败时不能只丢事件句柄，必须用这个
+/// 函数返回的“无 EVENTCALLBACK”标志重新初始化。
+fn loopback_stream_flags(use_event: bool) -> u32 {
+    let mut flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
+    if use_event {
+        flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    }
+    flags
+}
+
+/// 激活并初始化一个环回流客户端（每次调用都是全新的 COM client）。
+///
+/// # Safety
+/// `fmt_ptr` 必须指向有效的 `WAVEFORMATEX`（如 `GetMixFormat` 返回的内存）。
+unsafe fn activate_loopback_client(
+    device: &IMMDevice,
+    fmt_ptr: *const WAVEFORMATEX,
+    duration_hns: i64,
+    use_event: bool,
+) -> Option<IAudioClient> {
+    // SAFETY: `device` 是有效 COM 接口指针；`fmt_ptr` 由调用方保证有效。
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+    // SAFETY: 同上；流标志由 loopback_stream_flags 生成，不引用任何裸指针。
+    unsafe {
+        client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                loopback_stream_flags(use_event),
+                duration_hns,
+                0,
+                fmt_ptr,
+                None,
+            )
+            .ok()?
+    };
+    Some(client)
+}
+
 impl LoopbackCapture {
     fn new() -> Option<Self> {
         // SAFETY: 整块只做 COM 调用，不解引用裸指针；`GetMixFormat` 返回的
-        // 指针传给 parse_mix_format 后立刻 CoTaskMemFree，且只释放一次；
+        // 指针传给 new_with_format 后立刻 CoTaskMemFree，且只释放一次；
         // 事件句柄由 `OwnedHandle` 独占，任何提前返回都由它的 Drop 恰好
         // 关闭一次。
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
-
-            let fmt_ptr = client.GetMixFormat().ok()?;
-            let format = parse_mix_format(fmt_ptr);
-
-            // 事件驱动：WASAPI 事件 + 10 ms 逻辑帧。缓冲区取 20 ms（事件粒度）。
-            // 句柄所有权交给 OwnedHandle：失败的提前返回不会泄漏。
-            let mut event = OwnedHandle(
-                CreateEventW(None, false, false, windows::core::PCWSTR::null()).ok(),
-            );
-            let mut flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
-            if event.raw().is_some() {
-                flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-            }
-            let dur = 200_000i64; // 20 ms，单位 100 ns
-            let init_ok = client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, fmt_ptr, None)
-                .is_ok();
+            let probe: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+            let fmt_ptr = probe.GetMixFormat().ok()?;
+            drop(probe);
+            let built = Self::new_with_format(&device, fmt_ptr);
             CoTaskMemFree(Some(fmt_ptr as _));
-            if !init_ok {
-                return None;
-            }
-
-            let format = match format {
-                Some(f) => f,
-                None => {
-                    logf!("[Reverse] 设备混音格式不受支持（需 f32/i16/i32）");
-                    return None;
-                }
-            };
-
-            // 环回端点在某些驱动上不接受事件回调：失败就退回超时轮询（10 ms 粒度）。
-            // `clear()` 关闭句柄并置空，等价于原来的 CloseHandle + event = None。
-            if let Some(h) = event.raw()
-                && client.SetEventHandle(h).is_err()
-            {
-                logf!("[Reverse] 环回端点不支持事件回调，改用 10 ms 超时轮询");
-                event.clear();
-            }
-
-            // 从这里往后即使提前返回也不会泄漏：事件句柄由 `event` 的 Drop 关闭，
-            // 无论是返回 None 还是正常构造 `Self`，CloseHandle 都恰好执行一次。
-            let capture: IAudioCaptureClient = match client.GetService() {
-                Ok(c) => c,
-                Err(e) => {
-                    logf!(
-                        "[Reverse] GetService(IAudioCaptureClient) 失败: {}",
-                        e.code().0
-                    );
-                    return None;
-                }
-            };
-            if let Err(e) = client.Start() {
-                logf!("[Reverse] IAudioClient::Start 失败: {}", e.code().0);
-                return None;
-            }
-            logf!(
-                "[Reverse] WASAPI 环回已启动（{} 声道 / {:?} / {} Hz / {})",
-                format.channels,
-                format.kind,
-                format.sample_rate,
-                if event.raw().is_some() {
-                    "事件驱动"
-                } else {
-                    "轮询"
-                }
-            );
-            Some(Self {
-                client,
-                capture,
-                format,
-                event,
-            })
+            built
         }
+    }
+
+    /// 用已有的混音格式指针完成“激活 → Initialize → 事件注册/回退 → Start”。
+    ///
+    /// 调用方负责在返回后 `CoTaskMemFree(fmt_ptr)`（无论成功失败只一次）。
+    unsafe fn new_with_format(device: &IMMDevice, fmt_ptr: *const WAVEFORMATEX) -> Option<Self> {
+        // SAFETY: 调用方保证 fmt_ptr 指向有效 WAVEFORMATEX。
+        let format = unsafe { parse_mix_format(fmt_ptr) };
+
+        // 事件驱动：WASAPI 事件 + 10 ms 逻辑帧。缓冲区取 20 ms（事件粒度）。
+        // 句柄所有权交给 OwnedHandle：失败的提前返回不会泄漏。
+        // SAFETY: 无指针参数；返回句柄由 OwnedHandle 独占。
+        let mut event = OwnedHandle(
+            unsafe { CreateEventW(None, false, false, windows::core::PCWSTR::null()) }.ok(),
+        );
+        let dur = 200_000i64; // 20 ms，单位 100 ns
+        let mut client = match unsafe {
+            activate_loopback_client(device, fmt_ptr, dur, event.raw().is_some())
+        } {
+            Some(c) => c,
+            None if event.raw().is_some() => {
+                // 个别驱动不接受带 EVENTCALLBACK 的 Initialize：退回超时轮询
+                logf!("[Reverse] 环回端点不支持事件回调初始化，改用 10 ms 超时轮询");
+                event.clear();
+                unsafe { activate_loopback_client(device, fmt_ptr, dur, false) }?
+            }
+            None => return None,
+        };
+
+        if let Some(h) = event.raw()
+            // SAFETY: h 来自 CreateEventW 且由 event 独占，调用期间有效。
+            && let Err(e) = unsafe { client.SetEventHandle(h) }
+        {
+            // EVENTCALLBACK 是 Initialize 时的流属性，不是可后补的开关：
+            // 只清事件句柄继续用该 client，Start() 必返回
+            // AUDCLNT_E_EVENTHANDLE_NOT_SET，每 500 ms 重建都会失败。
+            // 必须释放该 client，换一个不含 EVENTCALLBACK 的新 client 重新 Initialize。
+            logf!(
+                "[Reverse] 环回端点 SetEventHandle 失败（hr=0x{:08X}），改用 10 ms 超时轮询",
+                e.code().0
+            );
+            event.clear();
+            client = unsafe { activate_loopback_client(device, fmt_ptr, dur, false) }?;
+        }
+
+        // 从这里往后即使提前返回也不会泄漏：事件句柄由 `event` 的 Drop 关闭，
+        // 无论是返回 None 还是正常构造 `Self`，CloseHandle 都恰好执行一次。
+        let format = match format {
+            Some(f) => f,
+            None => {
+                logf!("[Reverse] 设备混音格式不受支持（需 f32/i16/i32）");
+                return None;
+            }
+        };
+        // SAFETY: client 已成功 Initialize，GetService 只返回 COM 接口。
+        let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
+            Ok(c) => c,
+            Err(e) => {
+                logf!(
+                    "[Reverse] GetService(IAudioCaptureClient) 失败: {}",
+                    e.code().0
+                );
+                return None;
+            }
+        };
+        // SAFETY: client 已初始化并注册事件句柄（或轮询模式）。
+        if let Err(e) = unsafe { client.Start() } {
+            logf!("[Reverse] IAudioClient::Start 失败: {}", e.code().0);
+            return None;
+        }
+        logf!(
+            "[Reverse] WASAPI 环回已启动（{} 声道 / {:?} / {} Hz / {})",
+            format.channels,
+            format.kind,
+            format.sample_rate,
+            if event.raw().is_some() {
+                "事件驱动"
+            } else {
+                "轮询"
+            }
+        );
+        Some(Self {
+            client,
+            capture,
+            format,
+            event,
+        })
     }
 
     fn sample_rate(&self) -> u32 {
@@ -1535,7 +1825,7 @@ impl LoopbackCapture {
                 // 即使这次拿到 0 帧（AUDCLNT_S_NO_CURRENT_DATA 也走这里）。
                 // 这是本文件唯一曾漏调 ReleaseBuffer 的读取分支。
                 let _ = self.capture.ReleaseBuffer(frames);
-                return ReadOutcome::Empty;
+                return no_media_outcome(flags);
             }
 
             let frame_count = frames as usize;
@@ -1543,10 +1833,11 @@ impl LoopbackCapture {
             out.reserve(frame_count * 2);
 
             // 静音标志：缓冲内容未定义。按“没有真实媒体”处理，不向网络发送
-            // 合成静音；接收端会在本地维持 AudioTrack。
+            // 合成静音；接收端会在本地维持 AudioTrack。但 DATA_DISCONTINUITY
+            // 必须优先记录（no_media_outcome），静音段同样是新段边界。
             if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data_ptr.is_null() {
                 let _ = self.capture.ReleaseBuffer(frames);
-                return ReadOutcome::Empty;
+                return no_media_outcome(flags);
             }
 
             let channels = self.format.channels;
@@ -1575,7 +1866,11 @@ impl LoopbackCapture {
             }
 
             let _ = self.capture.ReleaseBuffer(frames);
-            ReadOutcome::Data
+            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY != 0 {
+                ReadOutcome::DataDiscontinuity
+            } else {
+                ReadOutcome::Data
+            }
         }
     }
 }
@@ -2074,5 +2369,205 @@ mod tests {
         assert_eq!(snap.late_min_us, 120);
         // 读取即清零，下一窗口重新从哨兵开始
         assert_eq!(a.take_stats().late_min_us, 0);
+    }
+
+    #[test]
+    fn slow_send_reanchors_next_slot_after_completion() {
+        // 模拟 encode/send_to 耗时 25 ms > 10 ms 间隔：下一槽位必须从完成时刻重锚
+        let t0 = Instant::now();
+        let completed = t0 + Duration::from_millis(25);
+        let next = next_slot_after_send(t0, GAP, completed);
+        assert_eq!(next, completed + GAP, "迟到完成必须锚到 completed + gap");
+        assert!(
+            next > completed,
+            "完成后槽位不得已过期（否则外层下一轮立刻连发第二帧）"
+        );
+        // 对照旧实现（发送前推进槽位）：completed 早已越过 t0+GAP，会立刻再发
+        assert!(completed >= advance_slot(t0, GAP, t0));
+        // 正常快速发送仍留在原网格上
+        let quick = t0 + Duration::from_millis(2);
+        assert_eq!(next_slot_after_send(t0, GAP, quick), t0 + GAP);
+        // 发送完成时刻恰好 ≤ 半个 gap 不重锚
+        let at_half = t0 + GAP / 2;
+        assert_eq!(next_slot_after_send(t0, GAP, at_half), t0 + GAP);
+        // 回归：编码+发送耗时超过半周期（5 ms + 1 µs，甚至 6 ms）仍在 10 ms
+        // 节拍内，不得重锚成 10 ms + 耗时（会把正常周期永久拉长并积压丢样）。
+        let just_late = at_half + Duration::from_micros(1);
+        assert_eq!(
+            next_slot_after_send(t0, GAP, just_late),
+            t0 + GAP,
+            "半周期+1µs 不是网格撕开，仍应保持 10 ms 网格"
+        );
+        let six_ms = t0 + Duration::from_millis(6);
+        assert_eq!(
+            next_slot_after_send(t0, GAP, six_ms),
+            t0 + GAP,
+            "6 ms 编码+发送仍可维持 10 ms 节拍，不得重锚"
+        );
+        // 恰好一个周期仍未越过下一槽位：保留原网格
+        assert_eq!(next_slot_after_send(t0, GAP, t0 + GAP), t0 + GAP);
+        // 跨过整个周期（> slot + gap）才按完成时刻重锚，避免下一轮立即连发
+        let crossed = t0 + GAP + Duration::from_micros(1);
+        assert_eq!(
+            next_slot_after_send(t0, GAP, crossed),
+            crossed + GAP,
+            "跨过整周期必须重锚且下一槽位晚于完成时刻"
+        );
+        assert!(next_slot_after_send(t0, GAP, crossed) > crossed);
+    }
+
+    #[test]
+    fn discontinuity_marker_lands_on_first_new_segment_frame() {
+        // 1 帧旧数据已排队，随后读到不连续并追加新段：M=1 落在新段首帧
+        let mut pending = PendingDiscontinuities::default();
+        pending.queue(1);
+        assert!(!pending.before_frame_sent(), "旧段帧不得置 M=1");
+        pending.after_frame_sent();
+        assert!(
+            pending.before_frame_sent(),
+            "旧帧发完后，新段首帧必须置 M=1"
+        );
+        pending.after_frame_sent();
+        assert!(
+            !pending.before_frame_sent(),
+            "后续连续帧恢复正常（不再置 M）"
+        );
+        assert!(pending.entries.is_empty());
+    }
+
+    #[test]
+    fn discontinuity_marker_applies_when_nothing_was_queued() {
+        let mut pending = PendingDiscontinuities::default();
+        pending.queue(0);
+        assert!(pending.before_frame_sent(), "队列为空时下一帧就是新段首帧");
+        assert!(!pending.before_frame_sent());
+    }
+
+    #[test]
+    fn discontinuity_boundaries_shift_on_drain_and_keep_order() {
+        // 2 帧旧数据，边界在旧帧之后；裁剪丢掉 1 帧旧数据后边界前移剩 1
+        let mut pending = PendingDiscontinuities::default();
+        pending.queue(2);
+        pending.after_drain(FRAME_INTERLEAVED);
+        assert_eq!(pending.entries.front(), Some(&1));
+        assert!(!pending.before_frame_sent());
+        pending.after_frame_sent();
+        assert!(pending.before_frame_sent(), "剩余旧帧发完后新段首帧置 M");
+
+        // 旧帧全被裁掉：下一帧立即是新段首帧
+        let mut pending = PendingDiscontinuities::default();
+        pending.queue(2);
+        pending.after_drain(FRAME_INTERLEAVED * 2);
+        assert!(pending.before_frame_sent());
+
+        // 不足一帧的零头也算跨过一帧边界（与 PendingTsAdvances 同口径）
+        let mut pending = PendingDiscontinuities::default();
+        pending.queue(2);
+        pending.after_drain(1);
+        assert_eq!(pending.entries.front(), Some(&1));
+
+        // 多个不连续各自独立：每段首帧都置 M，中间不连置
+        let mut pending = PendingDiscontinuities::default();
+        pending.queue(1);
+        assert!(!pending.before_frame_sent());
+        pending.after_frame_sent();
+        pending.queue(1); // 新段还有 1 帧未发出时又到一次不连续
+        assert!(pending.before_frame_sent(), "新段首帧置 M");
+        pending.after_frame_sent();
+        assert!(pending.before_frame_sent(), "下一新段首帧再置 M");
+        assert!(!pending.before_frame_sent());
+    }
+
+    #[test]
+    fn silent_with_discontinuity_flag_still_records_boundary() {
+        // SILENT|DATA_DISCONTINUITY、零帧+不连续都必须报边界，而不是被静音/空吞掉
+        assert_eq!(
+            no_media_outcome(AUDCLNT_BUFFERFLAGS_SILENT | AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY),
+            ReadOutcome::SilentDiscontinuity
+        );
+        assert_eq!(
+            no_media_outcome(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY),
+            ReadOutcome::SilentDiscontinuity
+        );
+        assert_eq!(
+            no_media_outcome(AUDCLNT_BUFFERFLAGS_SILENT),
+            ReadOutcome::Empty
+        );
+        assert_eq!(no_media_outcome(0), ReadOutcome::Empty);
+    }
+
+    #[test]
+    fn endpoint_switch_handles_unknown_and_unresolved_ids() {
+        // 正常切换 / 未切换
+        assert!(!endpoint_switch_detected(Some("A"), Some("A")));
+        assert!(endpoint_switch_detected(Some("A"), Some("B")));
+        // 解析失败（current=None）：不重建，避免音频服务抖动时反复拆建
+        assert!(!endpoint_switch_detected(Some("A"), None));
+        assert!(!endpoint_switch_detected(None, None));
+        // 创建时没解析到 id（recorded=None）：当前一旦可用就强制重建一次建立基准，
+        // 否则 device_id 永久 None、后续真实切换永远检测不到
+        assert!(endpoint_switch_detected(None, Some("A")));
+    }
+
+    #[test]
+    fn marker_is_set_for_discontinuity_and_long_gaps() {
+        assert!(should_set_marker(true, false, false), "会话首包");
+        assert!(should_set_marker(false, true, false), "采集不连续后的首包");
+        assert!(should_set_marker(false, false, true), "时间戳大断档");
+        assert!(!should_set_marker(false, false, false), "连续正常包不置 M");
+        // 大断档判据：墙钟或媒体时间戳任一超过阈值
+        assert!(!is_resync_gap(200, 200));
+        assert!(is_resync_gap(201, 0));
+        assert!(is_resync_gap(0, 201));
+        assert!(is_resync_gap(u128::MAX, 0));
+        assert!(is_resync_gap(0, u64::MAX));
+    }
+
+    #[test]
+    fn loopback_flags_distinguish_event_and_poll_modes() {
+        let event = loopback_stream_flags(true);
+        assert!(event & AUDCLNT_STREAMFLAGS_LOOPBACK != 0);
+        assert!(event & AUDCLNT_STREAMFLAGS_EVENTCALLBACK != 0);
+        let poll = loopback_stream_flags(false);
+        assert!(poll & AUDCLNT_STREAMFLAGS_LOOPBACK != 0);
+        assert!(
+            poll & AUDCLNT_STREAMFLAGS_EVENTCALLBACK == 0,
+            "回退轮询的重新初始化绝不能带 EVENTCALLBACK（否则 Start 必败）"
+        );
+    }
+
+    #[test]
+    fn bounded_wait_returns_false_after_timeout_without_real_sleeping() {
+        use std::cell::Cell;
+        // 模拟永不退出的线程：注入时钟，睡眠只推进虚拟时间
+        let clock = Cell::new(Instant::now());
+        let start = clock.get();
+        let finished = wait_until_finished(
+            || false,
+            Duration::from_millis(100),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        assert!(!finished, "必须超时返回 false（由调用方 detach）");
+        let elapsed = clock.get().saturating_duration_since(start);
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed <= Duration::from_millis(105),
+            "虚拟等待应停在超时边界附近：{elapsed:?}"
+        );
+
+        // 模拟第 4 次检查时线程已退出：在超时前返回 true
+        let clock = Cell::new(Instant::now());
+        let polls = Cell::new(0u32);
+        let finished = wait_until_finished(
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() > 3
+            },
+            Duration::from_millis(100),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        assert!(finished);
+        assert!(polls.get() <= 5);
     }
 }

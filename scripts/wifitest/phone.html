@@ -21,8 +21,8 @@
 <button id="stop">本地停止</button>
 <pre id="log"></pre>
 <script>
-const TOKEN = "__TOKEN__";
-const STUN_URL = "__STUN_URL__";
+const TOKEN = __TOKEN__;
+const STUN_URL = __STUN_URL__;
 const HEADER = 16;
 const $ = id => document.getElementById(id);
 let running = false, timer = null, metricsTimer = null;
@@ -139,14 +139,21 @@ function waitGather(pc) {
 }
 async function openTCP(cfg) {
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const list = [];
-  for (let i = 0; i < cfg.streams; i++) {
-    const ws = new WebSocket(`${scheme}//${location.host}/ws?t=${TOKEN}&s=${i}`);
-    ws.binaryType = 'arraybuffer';
-    ws.onmessage = onEcho;
-    list.push(waitOpen(ws));
+  const created = [];
+  try {
+    for (let i = 0; i < cfg.streams; i++) {
+      const ws = new WebSocket(`${scheme}//${location.host}/ws?t=${TOKEN}&s=${i}`);
+      ws.binaryType = 'arraybuffer';
+      ws.onmessage = onEcho;
+      created.push(ws);
+    }
+    transports = await Promise.all(created.map(waitOpen));
+  } catch (e) {
+    // 任一握手失败/超时：关闭本次已创建的所有 WS，避免残留连接占满服务端槽位
+    created.forEach(ws => { try { ws.close(); } catch (err) {} });
+    transports = [];
+    throw e;
   }
-  transports = await Promise.all(list);
 }
 async function openUDP(cfg) {
   peer = new RTCPeerConnection({ iceServers: [{ urls: STUN_URL }] });

@@ -71,7 +71,7 @@
     <string name="settings_mic_source">麦克风音源 (Mic Source)</string>
     <string name="settings_bandwidth">音频带宽 (Bandwidth)</string>
     <string name="settings_bitrate">码率 (Bitrate)</string>
-    <string name="settings_dtx">DTX (静音时不传输)</string>
+    <string name="settings_dtx">DTX (静音时发送精简静音帧)</string>
     <string name="settings_vbr">VBR (动态码率)</string>
     <string name="settings_vbr_constraint">VBR 码率约束</string>
     <string name="settings_fec_section">前向纠错与丢包容错</string>

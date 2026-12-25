@@ -77,8 +77,18 @@ class Logger:
         if log_dir is not None:
             log_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            self.path = log_dir / "{}-{}.log".format(name, stamp)
-            self._fp = open(self.path, "w", encoding="utf-8", errors="replace")
+            base_name = "{}-{}".format(name, stamp)
+            index = 1
+            while True:
+                suffix = "" if index == 1 else "-{}".format(index)
+                candidate = log_dir / "{}{}.log".format(base_name, suffix)
+                try:
+                    # "x" 原子独占创建，同秒并发构建会自动拿到递增后缀
+                    self._fp = open(str(candidate), "x", encoding="utf-8", errors="replace")
+                    self.path = candidate
+                    break
+                except FileExistsError:
+                    index += 1
 
     # ------------------------------------------------------------ 内部
 
@@ -104,8 +114,16 @@ class Logger:
         except Exception:
             pass
         if self._fp:
-            self._fp.write(plain + "\n")
-            self._fp.flush()
+            try:
+                self._fp.write(plain + "\n")
+                self._fp.flush()
+            except Exception:
+                # 磁盘满/句柄失效时降级为只输出控制台，绝不让日志失败中断构建
+                try:
+                    self._fp.close()
+                except Exception:
+                    pass
+                self._fp = None
 
     # ------------------------------------------------------------ 公共接口
 

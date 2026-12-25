@@ -12,6 +12,10 @@ import java.net.InetAddress
  * Android 从临时 socket 广播 DISCOVER_REQ 到 255.255.255.255:44043；
  * Windows 单播回复 DISCOVER_REPLY，负载里带 `listen_port` 与设备名——
  * **后续 CONNECT 的目标端口取自该字段**，而不是 44044。
+ *
+ * 规范 §5.6：DISCOVER_REPLY 的源端口为 44043；控制头中的设备 ID 必须
+ * 与发现/连接使用的是同一种有效性判定（8 字节且非全零），否则全零 ID
+ * 会让 ACK 的 device_id 校验退化成通配。
  */
 object DiscoveryManager {
     private const val BROADCAST_PORT = Udp2CalProtocol.DISCOVER_PORT
@@ -63,6 +67,8 @@ object DiscoveryManager {
 
                         val pcIp = recvPacket.address?.hostAddress ?: continue
                         if (results.any { it.ip == pcIp }) continue
+                        // 规范 §5.6：DISCOVER_REPLY 源端口为 44043，且设备 ID 不得全零
+                        if (!isAcceptableDiscoverReply(recvPacket.port, hdr.deviceId)) continue
 
                         val reply = Udp2CalProtocol.DiscoverReply.decode(
                             recvBuf, Udp2CalProtocol.CONTROL_HEADER_SIZE, hdr.payloadLen
@@ -84,12 +90,26 @@ object DiscoveryManager {
         return@withContext results
     }
 
+    /**
+     * 首次并发调用必须生成并持久化同一个设备 ID：
+     * 读取-生成-写入包在同步块内，否则两个调用会各自生成并覆盖，返回的
+     * ID 与 Prefs 中的不一致（发现/绑定身份漂移）。
+     */
+    @Synchronized
     fun getOrCreateDeviceId(): ByteArray {
         parseStoredDeviceId(Prefs.deviceId)?.let { return it }
         val newId = Udp2CalProtocol.generateDeviceId()
         Prefs.deviceId = Udp2CalProtocol.deviceIdToString(newId)
         return newId
     }
+
+    /** 设备 ID 合法性：长度 8 且非全零（全零会被 Windows 静默丢弃/退化成通配） */
+    internal fun isValidDeviceId(id: ByteArray): Boolean =
+        Udp2CalProtocol.DEVICE_ID_SIZE == id.size && id.any { it != 0.toByte() }
+
+    /** 发现回复校验：源端口必须是 44043，且 device_id 有效 */
+    internal fun isAcceptableDiscoverReply(sourcePort: Int, deviceId: ByteArray): Boolean =
+        sourcePort == Udp2CalProtocol.DISCOVER_PORT && isValidDeviceId(deviceId)
 
     /**
      * 解析已保存的 device_id；长度不符或全零（prefs 损坏/旧版写坏）都返回 null，
@@ -99,7 +119,8 @@ object DiscoveryManager {
         if (hex.length != Udp2CalProtocol.DEVICE_ID_SIZE * 2) return null
         // Character.digit 对非十六进制返回 -1；必须先拒绝，否则会拼出 0xEF 之类的垃圾字节
         if (hex.any { Character.digit(it, 16) < 0 }) return null
-        return hexStringToByteArray(hex).takeIf { id -> id.any { it != 0.toByte() } }
+        val bytes = hexStringToByteArray(hex)
+        return bytes.takeIf { isValidDeviceId(it) }
     }
 
     internal fun hexStringToByteArray(s: String): ByteArray {

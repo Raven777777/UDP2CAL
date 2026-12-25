@@ -73,6 +73,8 @@ fun OpusSettingsScreen(
     var vbr by remember { mutableStateOf(Prefs.opusVbr == 1) }
     // 码率固定为具体档位：不再有"自动分配"（它等价于用上限，且会强制开 VBR）
     var bitrate by remember { mutableStateOf(Prefs.opusBitrateKbps) }
+    // UI 哨兵值保持"非 0 即开"（Preference 中写作 2 以兼容旧版）；JNI 传给
+    // libopus 前会归一化为 1，两端 FEC 语义一致（见 cpp/opus_jni.c）。
     var fec by remember { mutableStateOf(Prefs.opusFec != 0) }
     var packetLoss by remember { mutableStateOf(Prefs.opusPacketLoss.toFloat()) }
     var vbrConstraint by remember { mutableStateOf(Prefs.opusVbrConstraint == 1) }
@@ -328,15 +330,23 @@ fun OpusSettingsScreen(
                 }
                 // 语言 tag 不是数值，滑块按选项下标定位，选中后再映射回 tag。
                 val tags = remember(languageOptions) { languageOptions.map { it.first } }
-                val current = tags.indexOf(Prefs.language).takeIf { it >= 0 } ?: 0
+                // 拖动过程中只预览本地下标，松手（onValueChangeFinished）才提交一次
+                // 语言切换，避免跨多档拖动触发多次 recreate()。
+                var languageIndex by remember(tags) {
+                    mutableStateOf(tags.indexOf(Prefs.language).takeIf { it >= 0 } ?: 0)
+                }
                 SettingsCard {
                     StepSlider(
                         label = stringResource(R.string.language_title),
-                        valueText = languageOptions[current].second,
-                        value = current,
+                        valueText = languageOptions[languageIndex].second,
+                        value = languageIndex,
                         values = IntArray(tags.size) { it },
                         tickLabels = languageOptions.map { it.second },
-                        onValueChange = { onLanguageChanged(tags[it]) },
+                        onValueChange = { languageIndex = it },
+                        onValueChangeFinished = {
+                            languageTagToCommit(languageIndex, tags, Prefs.language)
+                                ?.let(onLanguageChanged)
+                        },
                         fallbackIndex = 0
                     )
                 }
@@ -431,3 +441,10 @@ private fun StatusRow(
         )
     }
 }
+
+/**
+ * 滑块松手时决定是否提交语言切换：下标越界或选中的仍是当前语言时返回 null，
+ * 避免无意义的通知刷新与 Activity recreate。纯 Kotlin，便于 JVM 单测。
+ */
+internal fun languageTagToCommit(selectedIndex: Int, tags: List<String>, currentTag: String): String? =
+    tags.getOrNull(selectedIndex)?.takeIf { it != currentTag }

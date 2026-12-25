@@ -12,7 +12,7 @@
 //! `UDP2CAL_PLC_HOLD_MS` 环境变量对 hold 路径生效（与生产一致）。
 use std::time::Instant;
 
-use udp2cal_protocol::rtp::{JitterBuffer, Pull, RtpPacket, DECODE_LIMIT_MS, FRAME_SAMPLES};
+use udp2cal_protocol::rtp::{DECODE_LIMIT_MS, FRAME_SAMPLES, JitterBuffer, Pull, RtpPacket};
 
 fn main() {
     let mut scenario = String::from("inorder");
@@ -52,7 +52,9 @@ fn main() {
     let mut arrival: Vec<usize> = (0..frames).collect();
     let mut dropped = vec![false; frames];
     let mut rng = XorShift::new(seed);
-    let lens: Vec<usize> = (0..frames).map(|_| 60 + (rng.next() % 80) as usize).collect(); // 32 kbps 级别的载荷尺寸
+    let lens: Vec<usize> = (0..frames)
+        .map(|_| 60 + (rng.next() % 80) as usize)
+        .collect(); // 32 kbps 级别的载荷尺寸
 
     match scenario.as_str() {
         "inorder" => {}
@@ -142,7 +144,15 @@ fn main() {
             if debug {
                 eprintln!(
                     "tick={} pull={:?} ring={} next_ts={} stats: resync={} inserted={} late={} dup={} overflow={}",
-                    tick, "?", ring_ms, jb.next_ts(), jb.stats.resyncs, jb.stats.inserted, jb.stats.late, jb.stats.duplicate, jb.stats.overflow
+                    tick,
+                    "?",
+                    ring_ms,
+                    jb.next_ts(),
+                    jb.stats.resyncs,
+                    jb.stats.inserted,
+                    jb.stats.late,
+                    jb.stats.duplicate,
+                    jb.stats.overflow
                 );
             }
         }
@@ -175,9 +185,7 @@ struct XorShift {
 
 impl XorShift {
     fn new(seed: u64) -> Self {
-        Self {
-            s: seed | 1,
-        }
+        Self { s: seed | 1 }
     }
     fn next(&mut self) -> u64 {
         let mut x = self.s;

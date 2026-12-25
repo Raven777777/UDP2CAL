@@ -49,6 +49,59 @@ internal fun EncoderCfg.vbrMode(): VbrMode = vbrModeOf(vbr, vbrConstraint)
 internal fun shouldReportCaptureStall(readResult: Int, stillActive: Boolean): Boolean =
     readResult < 0 && stillActive
 
+/**
+ * 正向发送状态机（纯逻辑，便于表驱动单测）。
+ *
+ * 规则（规范 4.3/4.4/8.1）：
+ *   * 时间戳每帧无条件 +480（DTX/断连也保留媒体时间）；
+ *   * 序列号只属于真正发出的包：编码失败/发送失败/DTX/无新鲜 ACK 都不 +1；
+ *   * ACK 不新鲜时不编码不发送，时间戳照常推进；
+ *   * marker = 首包或距上一个成功发送的包超过 RESYNC_GAP_MS（断流恢复）。
+ */
+internal class TxFrameState(seedSeq: Int, seedTimestamp: Int) {
+    data class SendPlan(
+        val shouldEncode: Boolean,
+        val marker: Boolean,
+        val seq: Int,
+        val timestamp: Int,
+        val nowMono: Long,
+    )
+
+    var seq: Int = seedSeq and 0xFFFF
+        private set
+    var timestamp: Int = seedTimestamp
+        private set
+    var first: Boolean = true
+        private set
+    var lastSentMono: Long = 0L
+        private set
+    var sentPackets: Long = 0L
+        private set
+
+    fun plan(nowMono: Long, ackFresh: Boolean): SendPlan = SendPlan(
+        shouldEncode = ackFresh,
+        marker = first || (nowMono - lastSentMono > Udp2CalProtocol.RESYNC_GAP_MS.toLong()),
+        seq = seq,
+        timestamp = timestamp,
+        nowMono = nowMono,
+    )
+
+    /** 只有编码出数据且 send 成功才推出 seq/marker 状态（timestamp 由 [finishFrame] 推进）。 */
+    fun complete(plan: SendPlan, encodedLen: Int, sent: Boolean) {
+        if (plan.shouldEncode && encodedLen > 0 && sent) {
+            lastSentMono = plan.nowMono
+            first = false
+            seq = (plan.seq + 1) and 0xFFFF
+            sentPackets++
+        }
+    }
+
+    /** 每帧结束时无条件推进媒体时间戳（Int 自然回绕） */
+    fun finishFrame() {
+        timestamp += Udp2CalProtocol.OPUS_FRAME_SAMPLES
+    }
+}
+
 /** 音源描述见 [AudioSource]；界面按枚举映射资源字符串。 */
 
 /**
@@ -84,6 +137,14 @@ internal class ForwardLink(
 
         /** 反向播放器按需创建（AEC 需要麦克风的 sessionId） */
         fun ensurePlayer(voiceMode: Boolean, sessionId: Int)
+
+        /**
+         * 低频诊断日志（30 s 一次）：在后台线程做字符串格式化与 Log，
+         * 避免在采集热循环线程上分配/走 binder。默认同步执行便于测试替代实现。
+         */
+        fun runDiagnostic(block: () -> Unit) {
+            block()
+        }
     }
 
     private var encoder: OpusEncoder? = null
@@ -353,10 +414,7 @@ internal class ForwardLink(
         // 复用同一 DatagramPacket（本函数只在采集线程执行，无跨线程共享）
         val rtpPacket = DatagramPacket(packet, 0)
         val rnd = SecureRandom()
-        var seq = rnd.nextInt() and 0xFFFF
-        var timestamp = rnd.nextInt()
-        var first = true
-        var lastSentMono = 0L
+        val tx = TxFrameState(rnd.nextInt() and 0xFFFF, rnd.nextInt())
         var byteCount = 0L
         var lastReport = System.currentTimeMillis()
         /** 已累积但还不足一帧的样本数 */
@@ -416,11 +474,11 @@ internal class ForwardLink(
             // 背靠背发出。这里先对齐到本帧的 10 ms 槽位再发送。
             val paceNow = System.nanoTime()
             val lateNs = paceNow - nextSendAt
-            if (!first && lateNs > paceLateMaxNs) paceLateMaxNs = lateNs
+            if (!tx.first && lateNs > paceLateMaxNs) paceLateMaxNs = lateNs
             if (lateNs > frameNs / 2) {
                 // 采集/调度已落后超过半帧：重锚到当前时刻，不用突发补发
                 nextSendAt = paceNow
-                if (!first) paceRebases++
+                if (!tx.first) paceRebases++
             } else if (lateNs < 0L) {
                 val waitNs = -lateNs
                 if (waitNs >= 1_000_000L) delay(waitNs / 1_000_000L)
@@ -429,32 +487,26 @@ internal class ForwardLink(
             nextSendAt += frameNs
 
             val nowMono = SystemClock.elapsedRealtime()
-            if (sender.isAckFresh(nowMono)) {
+            val plan = tx.plan(nowMono, sender.isAckFresh(nowMono))
+            if (plan.shouldEncode) {
                 val encStart = System.nanoTime()
                 val n = enc.encodeTo(pcm, packet, Udp2CalProtocol.RTP_HEADER_SIZE)
                 encodeNs += System.nanoTime() - encStart
                 statFrames++
                 if (n > 0) {
-                    val marker =
-                        first || (nowMono - lastSentMono > Udp2CalProtocol.RESYNC_GAP_MS.toLong())
                     Udp2CalProtocol.writeRtpHeader(
-                        packet, 0, marker, seq, timestamp, sender.forwardSsrc
+                        packet, 0, plan.marker, plan.seq, plan.timestamp, sender.forwardSsrc
                     )
                     val sendStart = System.nanoTime()
                     rtpPacket.length = Udp2CalProtocol.RTP_HEADER_SIZE + n
                     val sent = sender.send(rtpPacket)
                     sendNs += System.nanoTime() - sendStart
-                    if (sent) {
-                        byteCount += n
-                        lastSentMono = nowMono
-                        first = false
-                        // 序号只属于真正发出的包；DTX/断连不占号（RFC 3550）
-                        seq = (seq + 1) and 0xFFFF
-                    }
+                    if (sent) byteCount += n
+                    tx.complete(plan, n, sent)
                 }
             }
             // 时间戳无条件按媒体时间推进（DTX/断连期间也走），恢复后时间轴自然留缺口
-            timestamp += FRAME
+            tx.finishFrame()
 
             if (now - lastReport >= 1000) {
                 val elapsed = (now - lastReport).coerceAtLeast(1)
@@ -464,15 +516,26 @@ internal class ForwardLink(
             }
             val statsElapsed = System.nanoTime() - statsAt
             if (statsElapsed >= 30_000_000_000L) {
-                val ms = statsElapsed / 1_000_000.0
-                Log.i(
-                    TAG,
-                    "tx30s frames=$statFrames read=${(readNs / 1e6 / ms * 1000).toInt()}us" +
-                        " encode=${(encodeNs / 1e6 / ms * 1000).toInt()}us" +
-                        " send=${(sendNs / 1e6 / ms * 1000).toInt()}us" +
-                        " assemble_peak=${maxFilled * 1000 / Udp2CalProtocol.OPUS_SAMPLE_RATE}ms" +
-                        " pace_late=${paceLateMaxNs / 1_000_000}ms rebase=$paceRebases"
-                )
+                // 诊断字符串格式化/Log 移出采集热循环线程
+                val sElapsed = statsElapsed
+                val sFrames = statFrames
+                val sRead = readNs
+                val sEncode = encodeNs
+                val sSend = sendNs
+                val sPeak = maxFilled
+                val sLate = paceLateMaxNs
+                val sRebases = paceRebases
+                host.runDiagnostic {
+                    val ms = sElapsed / 1_000_000.0
+                    Log.i(
+                        TAG,
+                        "tx30s frames=$sFrames read=${(sRead / 1e6 / ms * 1000).toInt()}us" +
+                            " encode=${(sEncode / 1e6 / ms * 1000).toInt()}us" +
+                            " send=${(sSend / 1e6 / ms * 1000).toInt()}us" +
+                            " assemble_peak=${sPeak * 1000 / Udp2CalProtocol.OPUS_SAMPLE_RATE}ms" +
+                            " pace_late=${sLate / 1_000_000}ms rebase=$sRebases"
+                    )
+                }
                 statsAt = System.nanoTime()
                 readNs = 0
                 encodeNs = 0

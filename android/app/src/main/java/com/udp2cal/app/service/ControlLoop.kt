@@ -1,7 +1,9 @@
 package com.udp2cal.app.service
 
+import android.util.Log
 import com.udp2cal.app.DiscoveryManager
 import com.udp2cal.app.EncoderCfg
+import com.udp2cal.app.Prefs
 import com.udp2cal.app.R
 import com.udp2cal.app.Udp2CalProtocol
 import com.udp2cal.app.UdpSender
@@ -9,6 +11,52 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import java.net.DatagramPacket
 import kotlin.coroutines.coroutineContext
+
+/**
+ * CONNECT `opus_flags` 推导（规范 §5.4）：
+ * bit0=VBR，bit1=DTX，bit2=VBR 约束，bit3=FEC。
+ * * DTX 强制 VBR（即使调用方直接构造 EncoderCfg 未归一）；
+ * * VBR 约束只在 VBR 开启时置位；
+ * * FEC 位由 `fec > 0` 决定。
+ */
+internal fun connectOpusFlags(cfg: EncoderCfg): Int {
+    val vbrOn = cfg.vbr == 1 || cfg.dtx == 1
+    var flags = 0
+    if (vbrOn) flags = flags or Udp2CalProtocol.OPUS_FLAG_VBR
+    if (cfg.dtx == 1) flags = flags or Udp2CalProtocol.OPUS_FLAG_DTX
+    if (vbrOn && cfg.vbrConstraint == 1) flags = flags or Udp2CalProtocol.OPUS_FLAG_VBR_CONSTRAINT
+    if (cfg.fec > 0) flags = flags or Udp2CalProtocol.OPUS_FLAG_FEC
+    return flags
+}
+
+/**
+ * 构造 CONNECT 负载（纯函数，便于表驱动单测）。
+ *
+ * @return 15 字节负载；配置不合法（`ConnectPayload.isValid()` 为 false）
+ *         或原生编码返回 null 时返回 null——调用方必须跳过本次发送，
+ *         不得伪造全零/非法负载。
+ */
+internal fun buildConnectPayloadFor(
+    reversePort: Int,
+    forwardSsrc: Int,
+    cfg: EncoderCfg,
+): ByteArray? {
+    val payload = Udp2CalProtocol.ConnectPayload(
+        reversePort = reversePort,
+        forwardSsrc = forwardSsrc,
+        payloadType = Udp2CalProtocol.OPUS_PAYLOAD_TYPE,
+        frameMs = Udp2CalProtocol.OPUS_FRAME_MS,
+        complexity = cfg.complexity,
+        signal = mapSignal(cfg.signal),
+        bandwidth = mapBandwidth(cfg.bandwidth),
+        opusFlags = connectOpusFlags(cfg),
+        // 码率归一：0（自动）→ 512，>512 → 512（规范 §5.4）
+        bitrateKbps = Udp2CalProtocol.clampBitrateKbps(cfg.bitrateKbps),
+        packetLoss = cfg.packetLoss,
+    )
+    if (!payload.isValid()) return null
+    return payload.encode()
+}
 
 /**
  * 控制面：CONNECT 保活 + ACK 状态 + 反向开关。
@@ -24,6 +72,8 @@ internal class ControlLoop(
     private val isWifiAwaitingReconnect: () -> Boolean,
 ) {
     companion object {
+        private const val TAG = SERVICE_TAG
+
         /** ACK 轮询周期：只用于检测连接状态与发送保活 */
         private const val TICK_MS = 200L
     }
@@ -31,20 +81,29 @@ internal class ControlLoop(
     suspend fun run() {
         var connected = false
         var sinceConnect = 0L
+        var invalidPayloadLogged = false
         // CONNECT 每秒按当前 reversePort/forwardSsrc 重建负载；包对象复用，
         // 只换数据与长度（发送时 send 会补上目标地址）。
         val connectPacket = DatagramPacket(ByteArray(0), 0)
         while (coroutineContext.isActive) {
             if (sinceConnect <= 0) {
                 val payload = buildConnectPayload()
-                val packet = Udp2CalProtocol.buildControl(
-                    Udp2CalProtocol.TYPE_CONNECT,
-                    DiscoveryManager.getOrCreateDeviceId(),
-                    payload
-                )
-                connectPacket.data = packet
-                connectPacket.length = packet.size
-                sender.send(connectPacket)
+                if (payload != null) {
+                    invalidPayloadLogged = false
+                    val packet = Udp2CalProtocol.buildControl(
+                        Udp2CalProtocol.TYPE_CONNECT,
+                        DiscoveryManager.getOrCreateDeviceId(),
+                        payload
+                    )
+                    if (packet.isNotEmpty()) {
+                        connectPacket.data = packet
+                        connectPacket.length = packet.size
+                        sender.send(connectPacket)
+                    }
+                } else if (!invalidPayloadLogged) {
+                    invalidPayloadLogged = true
+                    Log.w(TAG, "CONNECT 负载无效（配置越界/编码失败），跳过发送")
+                }
                 sinceConnect = 1000
             }
             sinceConnect -= TICK_MS
@@ -82,25 +141,10 @@ internal class ControlLoop(
     }
 
     /** CONNECT 负载固定 15 字节；Opus 参数只描述**反向**（Windows 编码器） */
-    private fun buildConnectPayload(): ByteArray {
+    private fun buildConnectPayload(): ByteArray? {
         // 自动档已移除：始终发送具体档位（0 仅作跨版本兼容保留在协议里）
         val cfg = EncoderCfg.fromPrefs()
-        var flags = 0
-        if (cfg.vbr == 1) flags = flags or Udp2CalProtocol.OPUS_FLAG_VBR
-        if (cfg.dtx == 1) flags = flags or Udp2CalProtocol.OPUS_FLAG_DTX
-        if (cfg.vbrConstraint == 1) flags = flags or Udp2CalProtocol.OPUS_FLAG_VBR_CONSTRAINT
-        if (cfg.fec > 0) flags = flags or Udp2CalProtocol.OPUS_FLAG_FEC
-
-        return Udp2CalProtocol.ConnectPayload(
-            reversePort = sender.reversePort,
-            forwardSsrc = sender.forwardSsrc,
-            complexity = cfg.complexity,
-            signal = mapSignal(cfg.signal),
-            bandwidth = mapBandwidth(cfg.bandwidth),
-            opusFlags = flags,
-            bitrateKbps = cfg.bitrateKbps,
-            packetLoss = cfg.packetLoss,
-        ).encode()
+        return buildConnectPayloadFor(sender.reversePort, sender.forwardSsrc, cfg)
     }
 }
 

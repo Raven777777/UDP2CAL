@@ -30,8 +30,13 @@ class OpusEncoder internal constructor(
 
     @Volatile private var handle: Long = 0
 
+    /** 最近一次被 native 拒绝的 update 参数（仅用于避免重复日志） */
+    private var lastRejectedUpdate: String? = null
+
+    // 与 start/encodeTo/update/stop 共用同一把实例锁：避免读 handle 后
+    // 与 stop() 释放 native 状态竞争（use-after-free）。
     val frameSize: Int
-        get() = if (handle != 0L) OpusNative.encoderGetFrameSize(handle) else 0
+        @Synchronized get() = if (handle != 0L) OpusNative.encoderGetFrameSize(handle) else 0
 
     @Synchronized
     fun start(): Boolean {
@@ -58,7 +63,12 @@ class OpusEncoder internal constructor(
 
     /**
      * 编码一帧到 `dest[payloadOffset .. payloadOffset+n]`（零分配）。
-     * @return 负载字节数；0 表示 DTX 空帧（不发包），-1 表示失败
+     *
+     * 协议允许 1–2 字节的 DTX 静音包（§4.2/§4.4）：libopus DTX 静音时返回
+     * 1 字节 TOC 等短负载，调用方按 `n > 0` 照常发包并占号；只有确实返回 0
+     * 才不发包。
+     *
+     * @return 写入的负载字节数（> 0）；0 表示未产出负载；-1 表示失败
      */
     @Synchronized
     fun encodeTo(pcm: ShortArray, dest: ByteArray, payloadOffset: Int): Int {
@@ -79,11 +89,23 @@ class OpusEncoder internal constructor(
     ): Boolean {
         val h = handle
         if (h == 0L) return false
+        val bitrate = Udp2CalProtocol.clampBitrateKbps(bitrateKbps)
         return try {
-            OpusNative.encoderUpdate(
+            val ok = OpusNative.encoderUpdate(
                 h, complexity, signalType, bandwidth, dtx, vbr,
-                Udp2CalProtocol.clampBitrateKbps(bitrateKbps), fec, packetLoss, vbrConstraint
+                bitrate, fec, packetLoss, vbrConstraint
             )
+            if (ok) {
+                lastRejectedUpdate = null
+            } else {
+                val key = "$complexity|$signalType|$bandwidth|$dtx|$vbr|$bitrate|" +
+                    "$fec|$packetLoss|$vbrConstraint"
+                if (key != lastRejectedUpdate) {
+                    lastRejectedUpdate = key
+                    Log.w(TAG, "Encoder update rejected by native: $key")
+                }
+            }
+            ok
         } catch (e: Exception) {
             Log.e(TAG, "Encoder update failed", e)
             false
@@ -97,5 +119,6 @@ class OpusEncoder internal constructor(
             try { OpusNative.encoderDestroy(h) } catch (_: Exception) {}
             handle = 0
         }
+        lastRejectedUpdate = null
     }
 }

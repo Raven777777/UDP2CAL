@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::header::{OPUS_MAX_PAYLOAD, RtpPacket, extend_seq, extend_ts};
-use super::{FRAME_MS, FRAME_SAMPLES, WATER_TARGET_MAX_MS, samples_to_ms};
+use super::{FRAME_MS, FRAME_SAMPLES, OPUS_SAMPLE_RATE, WATER_TARGET_MAX_MS, samples_to_ms};
 
 /// 重排槽位
 pub const MAX_REORDER_PACKETS: usize = 64;
@@ -85,6 +85,8 @@ pub fn plc_hold_frames() -> u32 {
 }
 /// 触发重同步的时间戳跳变阈值
 pub const RESYNC_GAP_MS: u32 = 200;
+/// 阈值换算成样本数（48 kHz × 200 ms = 9600），按样本精确比较。
+const RESYNC_GAP_SAMPLES: u64 = RESYNC_GAP_MS as u64 * OPUS_SAMPLE_RATE as u64 / 1000;
 /// 连续多少个“帧对齐、非 marker、远超重排窗口”的包才判定时间线断裂。
 ///
 /// 单个远跳可能是伪造（只丢弃）；连续多个更可能是 marker 丢失的合法断流，
@@ -125,10 +127,25 @@ pub enum Pull {
 enum HoldState {
     /// 不在 hold：初始 / 真包已拉出 / 重同步复位
     Idle,
-    /// 倒计时中，值为还可填充的帧数（每消费一帧 -1，不推进 `next_ts`）
-    Active(u32),
-    /// 倒计时耗尽：判定流已阻塞，之后每帧推进时间线并输出静音
-    TimedOut,
+    /// 倒计时中：`left` 为还可继续填充的帧数（每消费一帧 -1，不推进
+    /// `next_ts`）；`credit` 为已输出、尚待恢复后由时间线推进抵扣的 hold
+    /// PLC 帧数（它们已占用真实消费时间，不能在中段洞再补一遍 PLC）。
+    Active { left: u32, credit: u32 },
+    /// 倒计时耗尽：之后每帧推进时间线并输出静音。`credit` 保留超时前已输出
+    /// 的 hold PLC 帧数，供恢复包到达时抵扣；不能在超时分支丢失，否则发送端
+    /// 按墙钟缺口回填时间戳时，同一段缺口会在中段洞被再补一次 PLC，延迟被
+    /// 永久抬高。
+    TimedOut { credit: u32 },
+}
+
+impl HoldState {
+    /// 尚未结算的 hold PLC 帧数（已真实输出、但当时未推进 `next_ts`）。
+    fn credit(self) -> u32 {
+        match self {
+            HoldState::Idle => 0,
+            HoldState::Active { credit, .. } | HoldState::TimedOut { credit } => credit,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -334,7 +351,9 @@ impl JitterBuffer {
     /// [`Self::contiguous_frames`]。控制器使用跨度是因为它在队首乱序时不塌陷；
     /// 但任何“是否真的积压”的判断都必须结合占用/连续量，不能只看跨度。
     pub fn water_ms(&self) -> u32 {
-        if self.highest_ts < self.next_ts {
+        // 未 started（新建/刚 reset）时 highest_ts 与 next_ts 都是 0，若只判
+        // `highest_ts < next_ts` 会得到“1 帧 = 10 ms”的虚假水位。
+        if !self.started || self.highest_ts < self.next_ts {
             return 0;
         }
         let frames = ((self.highest_ts - self.next_ts) / FRAME_SAMPLES as u64 + 1)
@@ -418,13 +437,19 @@ impl JitterBuffer {
         // 合法且未重复的包就是**真实的新音频**：直接接纳，绝不因序号滞后而
         // 清空整条缓冲。DTX 期间发送端只推进时间戳不推进序号，恢复包必然
         // 落在这条路径上。
-        let gap_ms = samples_to_ms(ext_ts.saturating_sub(self.next_ts));
-        if ext_seq < self.next_seq {
+        let gap_samples = ext_ts.saturating_sub(self.next_ts);
+        let gap_ms = samples_to_ms(gap_samples);
+        // 序号落后但时间戳合法：只有当槽里没有更晚时间戳的待播包时才判为
+        // 真实断点/DTX 恢复；普通乱序（更高时间戳的包已在槽里等待）不是
+        // “断流自愈”，不计入 seq_realign。
+        if ext_seq < self.next_seq && !self.slots.iter().any(|s| s.valid && s.ts > ext_ts) {
             self.stats.seq_realign += 1;
         }
 
-        // M=1 且时间戳跳变超过阈值 → 重同步；跳变很小只更新标记状态
-        if pkt.marker && gap_ms > RESYNC_GAP_MS as u64 {
+        // M=1 且时间戳跳变超过阈值 → 重同步；跳变很小只更新标记状态。
+        // 按样本精确比较：`samples_to_ms` 向下取整会让 9601..9647 样本
+        // （200.02–200.98 ms）漏判为不超过 200 ms。
+        if pkt.marker && gap_samples > RESYNC_GAP_SAMPLES {
             self.last_rebase_reason = format!("M=1 且时间戳跳变 {}ms", gap_ms);
             self.rebase(ext_seq, ext_ts);
             self.store(pkt, ext_seq, ext_ts);
@@ -475,8 +500,7 @@ impl JitterBuffer {
                 self.stats.overflow += 1;
                 return InsertResult::Dropped;
             }
-            self.last_rebase_reason =
-                format!("M=0 连续远跳 {} 次，重同步", self.far_jumps);
+            self.last_rebase_reason = format!("M=0 连续远跳 {} 次，重同步", self.far_jumps);
             self.rebase(ext_seq, ext_ts);
             self.store(pkt, ext_seq, ext_ts);
             self.next_seq = ext_seq + 1;
@@ -593,25 +617,29 @@ impl JitterBuffer {
             // 更远处时，先把播放头推进这段已消费的时间，再对剩余洞做 PLC；
             // 否则同一段缺口会被 hold 与 mid-hole 各补一次，PLC 时长翻倍、
             // 播放延迟增加（hold 的“无损”只应保留内容，不应复制时间）。
-            let held = match self.hold {
-                HoldState::Active(left) => plc_hold_frames().saturating_sub(left),
-                _ => 0,
-            };
+            // 超时后的 `TimedOut` 同样保留 hold 帧数：发送端按完整墙钟缺口
+            // 回填时间戳时，超时静音已推进的帧 + 这里抵扣的 hold 帧数正好
+            // 等于墙钟缺口，不会凭空多出约 120 ms PLC。
+            let held = self.hold.credit();
             let mut skipped = false;
             if held > 0 {
                 let gap_frames = (self.highest_ts - self.next_ts) / FRAME_SAMPLES as u64;
                 let skip = (held as u64).min(gap_frames);
-                self.next_ts += skip * FRAME_SAMPLES as u64;
-                skipped = skip > 0;
+                if skip > 0 {
+                    self.next_ts += skip * FRAME_SAMPLES as u64;
+                    // 被 hold 覆盖的区间里可能已有真实包槽位：它们的时间戳已
+                    // 落在播放头之前，必须失效；否则会成为 `ts < next_ts` 的
+                    // 陈旧有效槽位（抬高 occupancy、白占重排槽位）。
+                    self.invalidate_slots_before(self.next_ts);
+                    skipped = true;
+                }
             }
             self.hold = HoldState::Idle;
 
-            // hold 已覆盖掉整段缺口：跳过后播放头正好落在迟到包上，
-            // 直接取包，不能把这一帧再当成洞补一次 PLC。
-            if skipped
-                && self.highest_ts == self.next_ts
-                && let Some(idx) = self.find_ts(self.next_ts)
-            {
+            // hold 已覆盖掉（部分）缺口：跳过后只要播放头正好落在真实包上
+            // 就直接消费，不能要求 `highest_ts == next_ts`——后面还有更晚的
+            // 包时同样应取走这一帧，否则会再补一帧 PLC 并把该包留在槽里。
+            if skipped && let Some(idx) = self.find_ts(self.next_ts) {
                 return match self.consume_at(idx, out) {
                     Some((len, ts)) => Pull::Packet { len, ts },
                     None => Pull::Wait,
@@ -637,16 +665,22 @@ impl JitterBuffer {
         // pull 仍能按原时间戳播出，整段无损。倒计时耗尽才判阻塞：推进一帧、
         // 转静音（消费侧接 10 ms 淡出），之后的损失上界就是 H。
         if matches!(self.hold, HoldState::Idle) {
-            self.hold = HoldState::Active(plc_hold_frames());
+            self.hold = HoldState::Active {
+                left: plc_hold_frames(),
+                credit: 0,
+            };
         }
         match self.hold {
-            HoldState::Active(0) | HoldState::TimedOut => {
-                self.hold = HoldState::TimedOut;
+            HoldState::Active { left: 0, credit } | HoldState::TimedOut { credit } => {
+                self.hold = HoldState::TimedOut { credit };
                 self.advance();
                 Pull::Silence { ts }
             }
-            HoldState::Active(left) => {
-                self.hold = HoldState::Active(left - 1);
+            HoldState::Active { left, credit } => {
+                self.hold = HoldState::Active {
+                    left: left - 1,
+                    credit: credit + 1,
+                };
                 self.stats.plc_frames += 1;
                 self.stats.hold_frames += 1;
                 Pull::Plc { ts }
@@ -696,6 +730,12 @@ impl JitterBuffer {
         let ts = self.next_ts;
         let max_run = PLC_MAX_MS / FRAME_MS;
         self.advance();
+        // `pull_trim` 在缺口处推进了一帧媒体时间线：这一帧正好偿还一帧
+        // 尚未结算的 hold 信用（hold PLC 已真实输出过，只欠时间线推进）。
+        // 不扣减的话，后续正常 `pull` 还会按旧 credit 再跳一遍 held 帧，
+        // 跳过真实包并留下陈旧槽位。信用耗尽后 hold 复位 Idle，后续尾洞
+        // 重新从完整倒计时开始。
+        self.spend_hold_credit();
         self.stats.step_trims += 1;
         if self.plc_run < max_run {
             self.plc_run += 1;
@@ -782,6 +822,30 @@ impl JitterBuffer {
         self.next_ts += FRAME_SAMPLES as u64;
     }
 
+    /// `pull_trim` 推进一帧时抵扣一帧尚未结算的 hold 信用；耗尽即回到 Idle。
+    fn spend_hold_credit(&mut self) {
+        self.hold = match self.hold {
+            HoldState::Active { left, credit } if credit > 0 => {
+                if credit == 1 {
+                    HoldState::Idle
+                } else {
+                    HoldState::Active {
+                        left,
+                        credit: credit - 1,
+                    }
+                }
+            }
+            HoldState::TimedOut { credit } if credit > 0 => {
+                if credit == 1 {
+                    HoldState::Idle
+                } else {
+                    HoldState::TimedOut { credit: credit - 1 }
+                }
+            }
+            other => other,
+        };
+    }
+
     /// 把槽位 `idx` 的负载拷进 `out`，返回载荷长度；`out` 放不下返回 `None`。
     fn payload_at(&self, idx: usize, out: &mut [u8]) -> Option<usize> {
         let len = self.slots[idx].len as usize;
@@ -816,6 +880,15 @@ impl JitterBuffer {
 
     fn slot_count(&self) -> usize {
         self.slots.iter().filter(|s| s.valid).count()
+    }
+
+    /// 使所有时间戳早于 `ts` 的有效槽位失效（播放头已越过，不能再播）。
+    fn invalidate_slots_before(&mut self, ts: u64) {
+        for s in self.slots.iter_mut() {
+            if s.valid && s.ts < ts {
+                s.valid = false;
+            }
+        }
     }
 
     fn store(&mut self, pkt: &RtpPacket<'_>, seq: u64, ts: u64) {
@@ -1379,7 +1452,13 @@ mod tests {
 
         // 新时间线整帧连续：必须能正常起播，而不是无限 PLC/静音
         for i in 1..=3u16 {
-            insert(&mut jb, 4 + i, jump_ts + 480 * i as u32, false, 10 + i as u8);
+            insert(
+                &mut jb,
+                4 + i,
+                jump_ts + 480 * i as u32,
+                false,
+                10 + i as u8,
+            );
         }
         assert_eq!(pull_tags(&mut jb, 0, 4), vec![9, 11, 12, 13]);
     }
@@ -1405,7 +1484,10 @@ mod tests {
         // 旧时间线的重排迟到包余数不同；不得触发第二次时间线重同步。
         let late_ts = 480 * 4 + 200;
         assert!(late_ts < next_ts as u32);
-        assert_eq!(insert(&mut jb, 5, late_ts, false, 10), InsertResult::Dropped);
+        assert_eq!(
+            insert(&mut jb, 5, late_ts, false, 10),
+            InsertResult::Dropped
+        );
 
         assert_eq!(jb.epoch, epoch, "迟到包不得递增 epoch");
         assert_eq!(jb.next_ts(), next_ts);
@@ -1661,13 +1743,7 @@ mod tests {
             "连续远跳必须重同步，不能永久丢弃"
         );
         for i in 8..12u16 {
-            insert(
-                &mut jb,
-                i,
-                base + 480 * (i as u32 - 5),
-                false,
-                i as u8,
-            );
+            insert(&mut jb, i, base + 480 * (i as u32 - 5), false, i as u8);
         }
         // 新时间线按序起播，后续真包能播出
         assert_eq!(pull_tags(&mut jb, 0, 3), vec![7, 8, 9]);
@@ -1955,5 +2031,281 @@ mod tests {
         // 重同步会清空记录，避免延迟估算跨会话跳变
         jb.reset();
         assert!(jb.arrival_of(480).is_none());
+    }
+
+    // ── hold 跳过 / 超时信用 / pull_trim / 阈值边界 / 统计口径回归 ──
+
+    #[test]
+    fn jb_hold_skip_directly_consumes_packet_even_with_later_packet_pending() {
+        let mut jb = JitterBuffer::new();
+        for i in 0..4u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        assert_eq!(pull_tags(&mut jb, 0, 4), vec![1, 2, 3, 4]);
+        let base = jb.next_ts();
+        let mut out = [0u8; OPUS_MAX_PAYLOAD];
+
+        // 正常进入尾部 hold，输出 1 帧 PLC（credit = 1）
+        assert_eq!(jb.pull(0, 0, &mut out), Pull::Plc { ts: base });
+        assert_eq!(jb.next_ts(), base, "hold 期间播放头不动");
+
+        // 网络突发交付 T+480 与 T+960 两包
+        assert_eq!(
+            insert(&mut jb, 4, (base + 480) as u32, false, 42),
+            InsertResult::Inserted
+        );
+        assert_eq!(
+            insert(&mut jb, 5, (base + 960) as u32, false, 43),
+            InsertResult::Inserted
+        );
+        assert_eq!(jb.occupancy_frames(), 2);
+
+        // 下一次 pull 跳过 1 帧 hold 覆盖时间后正落在 T+480 的真包上：
+        // 必须直接取出，不能因为后面还有 T+960 的包就改补 PLC
+        assert_eq!(
+            jb.pull(0, 0, &mut out),
+            Pull::Packet {
+                len: 1,
+                ts: base + 480
+            }
+        );
+        assert_eq!(out[0], 42);
+        assert_eq!(jb.next_ts(), base + 960);
+        assert_eq!(jb.occupancy_frames(), 1, "T+480 已消费，槽位里只应剩 T+960");
+        assert_eq!(jb.stats.plc_frames, 1, "不得在中段洞额外补 PLC");
+        assert_eq!(jb.find_ts(base + 480), None);
+        assert_eq!(pull_tags(&mut jb, 0, 1), vec![43]);
+        assert_eq!(jb.occupancy_frames(), 0);
+    }
+
+    #[test]
+    fn jb_hold_skip_invalidates_slots_in_skipped_interval() {
+        let mut jb = JitterBuffer::new();
+        for i in 0..4u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        assert_eq!(pull_tags(&mut jb, 0, 4), vec![1, 2, 3, 4]);
+        let base = jb.next_ts();
+        let mut out = [0u8; OPUS_MAX_PAYLOAD];
+
+        // 已输出 3 帧 hold PLC（credit = 3）
+        for _ in 0..3 {
+            assert_eq!(jb.pull(0, 0, &mut out), Pull::Plc { ts: base });
+        }
+        // T+480 与 T+960 两包到达；跳过 2 帧到 T+960 时，T+480 落在被
+        // hold 覆盖的区间内，槽位必须失效而不是变成陈旧有效槽位
+        insert(&mut jb, 6, (base + 480) as u32, false, 51);
+        insert(&mut jb, 7, (base + 960) as u32, false, 52);
+        assert_eq!(jb.occupancy_frames(), 2);
+
+        assert_eq!(
+            jb.pull(0, 0, &mut out),
+            Pull::Packet {
+                len: 1,
+                ts: base + 960
+            }
+        );
+        assert_eq!(out[0], 52);
+        assert_eq!(jb.next_ts(), base + 1440);
+        assert_eq!(jb.find_ts(base + 480), None, "被跳过区间的槽位必须失效");
+        assert_eq!(jb.occupancy_frames(), 0, "占用统计必须同步清掉陈旧槽");
+        assert_eq!(jb.stats.plc_frames, 3);
+        assert_eq!(jb.stats.hold_frames, 3);
+        assert_eq!(jb.plc_run(), 0);
+    }
+
+    #[test]
+    fn jb_timed_out_hold_credits_full_wall_gap_without_extra_plc() {
+        let mut jb = JitterBuffer::new();
+        for i in 0..4u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        assert_eq!(pull_tags(&mut jb, 0, 4), vec![1, 2, 3, 4]);
+        let base = jb.next_ts();
+        let hold = plc_hold_frames();
+        let mut out = [0u8; OPUS_MAX_PAYLOAD];
+
+        // 停顿时输出完整 hold PLC（不推进 next_ts）
+        for _ in 0..hold {
+            assert_eq!(jb.pull(0, 0, &mut out), Pull::Plc { ts: base });
+            assert_eq!(jb.next_ts(), base);
+        }
+        // 超时后再输出 3 帧静音（每帧推进 next_ts），共消耗 hold + 3 帧真实时间
+        let extra_silences = 3u64;
+        for k in 0..extra_silences {
+            let expected_ts = base + k * FRAME_SAMPLES as u64;
+            assert_eq!(jb.pull(0, 0, &mut out), Pull::Silence { ts: expected_ts });
+            assert_eq!(jb.next_ts(), effective_next(base, k + 1));
+        }
+        assert_eq!(jb.next_ts(), base + extra_silences * FRAME_SAMPLES as u64);
+
+        // 发送端恢复时按完整墙钟缺口（hold + 3 帧）回填时间戳，而不是当前 next_ts
+        let wall_gap_frames = hold as u64 + extra_silences;
+        let resume_ts = base + wall_gap_frames * FRAME_SAMPLES as u64;
+        let plc_before = jb.stats.plc_frames;
+        let hold_before = jb.stats.hold_frames;
+        assert_eq!(
+            insert(&mut jb, 4, resume_ts as u32, true, 77),
+            InsertResult::Inserted
+        );
+        // 下一 pull 必须直接出恢复包：超时前已输出的 hold 帧数仍要抵扣
+        assert_eq!(
+            jb.pull(0, 0, &mut out),
+            Pull::Packet {
+                len: 1,
+                ts: resume_ts
+            },
+            "超时后恢复不得把完整缺口再补一遍 PLC"
+        );
+        assert_eq!(out[0], 77);
+        assert_eq!(jb.next_ts(), resume_ts + FRAME_SAMPLES as u64);
+        assert_eq!(jb.stats.plc_frames, plc_before, "不得产生额外 PLC");
+        assert_eq!(jb.stats.hold_frames, hold_before);
+        assert_eq!(jb.stats.resyncs, 0, "120 ms 跳变 < 200 ms，不应重同步");
+        assert_eq!(jb.plc_run(), 0);
+    }
+
+    /// 静音逐帧推进辅助（仅测试内使用，避免重复算术）。
+    fn effective_next(base: u64, frames: u64) -> u64 {
+        base + frames * FRAME_SAMPLES as u64
+    }
+
+    #[test]
+    fn jb_pull_trim_spends_hold_credit_without_skipping_real_packet() {
+        let mut jb = JitterBuffer::new();
+        for i in 0..4u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        assert_eq!(pull_tags(&mut jb, 0, 4), vec![1, 2, 3, 4]);
+        let base = jb.next_ts();
+        let mut out = [0u8; OPUS_MAX_PAYLOAD];
+
+        // hold 中已输出 2 帧 PLC（credit = 2）
+        for _ in 0..2 {
+            assert_eq!(jb.pull(0, 0, &mut out), Pull::Plc { ts: base });
+        }
+        // frame5 (base+480) 缺失，frame6/7 到达
+        insert(&mut jb, 6, (base + 2 * 480) as u32, false, 61);
+        insert(&mut jb, 7, (base + 3 * 480) as u32, false, 62);
+        assert_eq!(jb.occupancy_frames(), 2);
+
+        // pull_trim 在缺口处推进一帧：应消费 1 帧 hold 信用（2 → 1）
+        assert_eq!(jb.pull_trim(&mut out), Pull::Plc { ts: base });
+        assert_eq!(jb.next_ts(), base + 480);
+        assert_eq!(jb.stats.step_trims, 1);
+
+        // 后续正常 pull 只允许再跳过 1 帧（frame5），正好落到 frame6 真包；
+        // 若未扣减，旧 credit=2 会把 frame6 跳过并把它留成陈旧槽位
+        assert_eq!(
+            jb.pull(0, 0, &mut out),
+            Pull::Packet {
+                len: 1,
+                ts: base + 2 * 480
+            },
+            "不得按未扣减的 hold credit 跳过真实包"
+        );
+        assert_eq!(out[0], 61);
+        assert_eq!(jb.next_ts(), base + 3 * 480);
+        assert_eq!(jb.find_ts(base + 2 * 480), None);
+        assert_eq!(jb.occupancy_frames(), 1, "只应剩 frame7 真包");
+        assert_eq!(pull_tags(&mut jb, 0, 1), vec![62]);
+        assert_eq!(jb.occupancy_frames(), 0);
+    }
+
+    #[test]
+    fn jb_marker_resync_boundary_and_branch_selection() {
+        // 200 ms 恰好 = 9600 样本（帧对齐）：M=1 阈值是严格大于，不触发重同步
+        let mut jb = JitterBuffer::new();
+        assert_eq!(insert(&mut jb, 0, 0, true, 1), InsertResult::Started);
+        let epoch = jb.epoch;
+        assert_eq!(
+            insert(&mut jb, 1, 9600, true, 2),
+            InsertResult::Inserted,
+            "恰好 200 ms 不得重同步"
+        );
+        assert_eq!(jb.epoch, epoch);
+        assert_eq!(jb.stats.resyncs, 0);
+        assert_eq!(jb.next_ts(), 0);
+        assert_eq!(jb.water_ms(), 210);
+
+        // 9601 样本 > 9600，但非整帧（9601 % 480 ≠ 0）会先被上方的相位检查
+        // 截获：在公开行为上它验证的是相位分支，而非 M=1 阈值分支。
+        let mut jb = JitterBuffer::new();
+        assert_eq!(insert(&mut jb, 0, 0, true, 1), InsertResult::Started);
+        let epoch = jb.epoch;
+        assert_eq!(
+            insert(&mut jb, 1, 9601, true, 2),
+            InsertResult::Resync,
+            "超过 200 ms 一个样本即应重同步"
+        );
+        assert!(jb.epoch > epoch);
+        assert_eq!(jb.stats.resyncs, 1);
+        assert!(
+            jb.last_rebase_reason.contains("非整帧"),
+            "9601 应先由非整帧相位分支截获: {}",
+            jb.last_rebase_reason
+        );
+
+        // 对齐的 210 ms（10080 样本）：唯一能落入 M=1 阈值分支的最小对齐跳变，
+        // 断言重同步原因确为 M=1（而非相位分支）。
+        let mut jb = JitterBuffer::new();
+        assert_eq!(insert(&mut jb, 0, 0, true, 1), InsertResult::Started);
+        assert_eq!(insert(&mut jb, 1, 480 * 21, true, 2), InsertResult::Resync);
+        assert!(
+            jb.last_rebase_reason.contains("M=1"),
+            "{}",
+            jb.last_rebase_reason
+        );
+        assert!(!jb.last_rebase_reason.contains("非整帧"));
+        assert_eq!(jb.stats.resyncs, 1);
+
+        // 覆盖范围说明：公开行为无法区分 M=1 分支的“按样本精确比较”与旧的
+        // `samples_to_ms` 向下取整比较——任何非整帧跳变都会被相位检查先截获，
+        // 而对齐跳变从 9600（不重同步）直接跳到 10080（210 ms，两种比较均触发）。
+        // 样本级阈值因此是对抗未来相位逻辑变化的冗余防护；本用例锁定当前可观测
+        // 的边界与分支归属（9601 → 相位分支，10080 → M=1 分支）。
+    }
+
+    #[test]
+    fn jb_seq_realign_counts_only_real_breaks_not_reordering() {
+        // 普通乱序：seq2 先到、seq1 后到（更高时间戳包仍在槽里等待），
+        // 这是重排而不是断流/DTX 自愈，不得计入 seq_realign
+        let mut jb = JitterBuffer::new();
+        insert(&mut jb, 0, 0, true, 1);
+        insert(&mut jb, 2, 960, false, 3);
+        insert(&mut jb, 1, 480, false, 2);
+        assert_eq!(jb.stats.seq_realign, 0, "普通乱序不得计入 seq_realign");
+        assert_eq!(pull_tags(&mut jb, 0, 3), vec![1, 2, 3]);
+
+        // 真实断流恢复：序号落后、时间戳合法且接续，槽内没有更晚待播包
+        let mut jb = JitterBuffer::new();
+        for i in 0..8u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        assert_eq!(pull_tags(&mut jb, 0, 8).len(), 8);
+        for _ in 0..(plc_hold_frames() as u64 + 2) {
+            let _ = jb.pull(0, 0, &mut [0u8; 1275]);
+        }
+        let resume_ts = jb.next_ts() as u32;
+        assert_eq!(
+            insert(&mut jb, 3, resume_ts, false, 9),
+            InsertResult::Inserted,
+            "序号落后但时间戳合法必须按时间戳接纳"
+        );
+        assert_eq!(jb.stats.seq_realign, 1);
+        assert_eq!(pull_tags(&mut jb, 0, 1), vec![9]);
+    }
+
+    #[test]
+    fn jb_water_ms_is_zero_before_start_and_after_reset() {
+        let mut jb = JitterBuffer::new();
+        assert_eq!(jb.water_ms(), 0, "未 started 不得报 10 ms 虚假水位");
+        assert_eq!(insert(&mut jb, 0, 0, true, 1), InsertResult::Started);
+        assert_eq!(jb.water_ms(), FRAME_MS, "首包建立基准后应为 1 帧");
+        insert(&mut jb, 1, 480, false, 2);
+        insert(&mut jb, 2, 960, false, 3);
+        assert_eq!(jb.water_ms(), 3 * FRAME_MS);
+        jb.reset();
+        assert_eq!(jb.water_ms(), 0, "reset 后未 started 同样归零");
     }
 }

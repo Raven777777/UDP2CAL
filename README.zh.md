@@ -52,7 +52,7 @@ build.bat doctor --fix                               :: 环境体检与自动修
 
 Android Release 构建未配置发布密钥时只告警并回落到本机调试密钥，产物适合自测/内部试用（见 [docs/BUILD.md](docs/BUILD.md#发布签名)）。
 
-**开发**：Windows Rust 1.96+、VS Build Tools 2022、CMake 3.22+；Android JDK 17~22、Android SDK 35、NDK 27.0.12077973，外加 Rust `aarch64-linux-android` target（协议层交叉编译成 `libudp2cal_protocol.so`，见 [docs/BUILD.md](docs/BUILD.md)）
+**开发**：Windows Rust 1.96+（要求/推荐，`Cargo.toml` 未强制声明版本）、VS Build Tools 2022、CMake 3.22+；Android JDK 17~22、Android SDK 35、NDK 27.0.12077973，外加 Rust `aarch64-linux-android` target（协议层交叉编译成 `libudp2cal_protocol.so`，见 [docs/BUILD.md](docs/BUILD.md)）
 
 ---
 
@@ -66,7 +66,7 @@ Android Release 构建未配置发布密钥时只告警并回落到本机调试�
 | [docs/FEATURES.md](docs/FEATURES.md)         | 两端功能特性、Opus 参数详解、界面截图           |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 项目结构、技术栈、运行时行为、代码落点、命名约定      |
 | [docs/PROTOCOL_V3_RTP.md](docs/PROTOCOL_V3_RTP.md) | **协议规范（现行）**：RTP 媒体面、控制面、时钟模型 |
-| [docs/LATENCY_CALIBRATION.md](docs/LATENCY_CALIBRATION.md) | 延迟口径、`playhead_ts` 与 DMA 缓冲、实测校准流程 |
+| [docs/LATENCY_CALIBRATION.md](docs/LATENCY_CALIBRATION.md) | 延迟口径（`water_ms`/`pipe_ms`/`audible_ts`）、DMA 缓冲、实测校准流程 |
 | [docs/PERF_PROFILE.md](docs/PERF_PROFILE.md) | 性能剖析工具链与 PLC/Opus 基准实测 |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md)       | 版本历史                            |
 | [docs/BUGFIX.md](docs/BUGFIX.md)             | 现行代码的 Bug 根因档案                  |

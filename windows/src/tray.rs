@@ -5,12 +5,12 @@ use crate::i18n;
 use crate::logf;
 use iced::futures::SinkExt;
 use std::sync::OnceLock;
-// 预期延迟档位（ms），直接派生自协议常量，与 Android 高级设置保持一致。
+// 预期延迟档位（ms），直接派生自协议常量，与 Android 首页 → 采集设置保持一致。
 use udp2cal_protocol::rtp::WATER_TARGET_STEPS_MS;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
-    SYNCHRONIZATION_ACCESS_RIGHTS,
+    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS,
+    SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowW, GetWindowTextLengthW,
@@ -50,7 +50,7 @@ pub(crate) fn load_icon_rgba() -> (Vec<u8>, u32, u32) {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TrayCommand {
     Restore,
     Quit,
@@ -58,18 +58,43 @@ enum TrayCommand {
     SetLanguage(String),
 }
 
-// 勾选态需要菜单项句柄；muda 的 CheckMenuItem 内部是 Rc（非 Send/Sync），
-// 不能放进 static。菜单事件在创建菜单的线程消息泵里派发，因此按线程保存。
+// 菜单事件在创建菜单的线程消息泵里派发，因此托盘对象按线程保存。
 thread_local! {
-    static WATER_TARGET_ITEMS: std::cell::RefCell<Vec<(u32, tray_icon::menu::CheckMenuItem)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// 托盘对象同样只能在创建它的线程上操作；语言切换时用它重建菜单。
+    /// 托盘对象只能在创建它的线程上操作；语言/水位切换时用它重建菜单，
+    /// 由实际生效的状态重新生成勾选态（不依赖 muda 点击时的临时翻转）。
     static TRAY_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
         const { std::cell::RefCell::new(None) };
 }
 
-static TRAY_COMMANDS: OnceLock<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<TrayCommand>>> =
-    OnceLock::new();
+static TRAY_COMMANDS: OnceLock<
+    tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<TrayCommand>>,
+> = OnceLock::new();
+
+/// 发送托盘命令。使用无界队列：用户点击频率极低，但 Quit/Restore 等一次性
+/// 命令绝不能因容量满被 `try_send` 静默丢弃——发送本身不会阻塞托盘线程。
+fn send_tray_command(
+    sender: &tokio::sync::mpsc::UnboundedSender<TrayCommand>,
+    command: TrayCommand,
+) -> bool {
+    sender.send(command).is_ok()
+}
+
+/// 把菜单事件 id 解析为托盘命令；未知/非本程序菜单项返回 None。
+fn parse_menu_command(id: &str) -> Option<TrayCommand> {
+    if id == "quit" {
+        Some(TrayCommand::Quit)
+    } else if let Some(ms) = id
+        .strip_prefix("water-")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        Some(TrayCommand::SetWaterTarget(ms))
+    } else if id == "lang-system" {
+        Some(TrayCommand::SetLanguage(String::new()))
+    } else {
+        id.strip_prefix("lang-")
+            .map(|code| TrayCommand::SetLanguage(code.to_string()))
+    }
+}
 
 /// 创建系统托盘。失败（explorer 未就绪、远程会话、资源不足）返回 None，
 /// 由调用方降级为"关窗即退出"，绝不能 panic：发布版没有控制台，
@@ -81,35 +106,21 @@ pub(crate) fn install_tray(
     water_target_ms: u32,
     language: &str,
 ) -> Option<tray_icon::TrayIcon> {
-    let (sender, receiver) = tokio::sync::mpsc::channel(16);
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     let _ = TRAY_COMMANDS.set(tokio::sync::Mutex::new(receiver));
 
     let restore_sender = sender.clone();
     tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
         if matches!(event, tray_icon::TrayIconEvent::DoubleClick { .. }) {
-            let _ = restore_sender.try_send(TrayCommand::Restore);
+            let _ = send_tray_command(&restore_sender, TrayCommand::Restore);
         }
     }));
     tray_icon::menu::MenuEvent::set_event_handler(Some(
         move |event: tray_icon::menu::MenuEvent| {
-            if event.id == "quit" {
-                let _ = sender.try_send(TrayCommand::Quit);
-            } else if let Some(ms) = event
-                .id
-                .0
-                .strip_prefix("water-")
-                .and_then(|s| s.parse::<u32>().ok())
-            {
-                WATER_TARGET_ITEMS.with(|slot| {
-                    for (value, item) in slot.borrow().iter() {
-                        item.set_checked(*value == ms);
-                    }
-                });
-                let _ = sender.try_send(TrayCommand::SetWaterTarget(ms));
-            } else if event.id.0 == "lang-system" {
-                let _ = sender.try_send(TrayCommand::SetLanguage(String::new()));
-            } else if let Some(code) = event.id.0.strip_prefix("lang-") {
-                let _ = sender.try_send(TrayCommand::SetLanguage(code.to_string()));
+            // 不在这里翻转 CheckMenuItem：muda 点击时已自动切换，
+            // 勾选态改由应用成功生效后经 refresh_menu 按真实状态重建。
+            if let Some(command) = parse_menu_command(&event.id.0) {
+                let _ = send_tray_command(&sender, command);
             }
         },
     ));
@@ -148,7 +159,6 @@ fn build_menu(water_target_ms: u32, language: &str) -> tray_icon::menu::Menu {
         i18n::t("menu.expected_latency"),
         true,
     );
-    let mut delay_items = Vec::new();
     for ms in WATER_TARGET_STEPS_MS {
         let item = tray_icon::menu::CheckMenuItem::with_id(
             format!("water-{ms}"),
@@ -158,16 +168,11 @@ fn build_menu(water_target_ms: u32, language: &str) -> tray_icon::menu::Menu {
             None,
         );
         let _ = delay_menu.append(&item);
-        delay_items.push((ms, item));
     }
-    WATER_TARGET_ITEMS.with(|slot| *slot.borrow_mut() = delay_items);
     let _ = tray_menu.append(&delay_menu);
 
-    let language_menu = tray_icon::menu::Submenu::with_id(
-        "language-menu",
-        i18n::t("menu.language"),
-        true,
-    );
+    let language_menu =
+        tray_icon::menu::Submenu::with_id("language-menu", i18n::t("menu.language"), true);
     let system_item = tray_icon::menu::CheckMenuItem::with_id(
         "lang-system",
         i18n::t("menu.system"),
@@ -303,7 +308,10 @@ pub(crate) fn signal_show_request() -> bool {
                 let _ = AllowSetForegroundWindow(pid);
             }
         }
-        let name: Vec<u16> = SHOW_EVENT_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        let name: Vec<u16> = SHOW_EVENT_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let Ok(event) = OpenEventW(
             SYNCHRONIZATION_ACCESS_RIGHTS(EVENT_MODIFY_STATE.0 | SYNCHRONIZE_ACCESS),
             false,
@@ -427,12 +435,12 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
                     TrayCommand::SetWaterTarget(ms) => Message::SetWaterTarget(ms),
                     TrayCommand::SetLanguage(code) => Message::SetLanguage(code),
                 };
-                // 托盘事件是可重复的用户点击：UI 卡住时丢一次点击比阻塞托盘
-                // 线程好；仅接收端已退出才退出转发循环。
-                if let Err(e) = output.try_send(message)
-                    && e.is_disconnected() {
-                        break;
-                    }
+                // 背压等待而不是 try_send：通道满时丢弃会让 Quit/Restore 等
+                // 一次性命令永久静默失效。等待只阻塞本订阅任务，不阻塞 UI
+                // 或托盘线程（托盘侧是无界命令队列）。
+                if output.send(message).await.is_err() {
+                    break;
+                }
             }
         },
     )
@@ -441,6 +449,40 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_event_ids_map_to_commands() {
+        assert_eq!(parse_menu_command("quit"), Some(TrayCommand::Quit));
+        assert_eq!(
+            parse_menu_command("lang-system"),
+            Some(TrayCommand::SetLanguage(String::new()))
+        );
+        assert_eq!(
+            parse_menu_command("lang-zh-CN"),
+            Some(TrayCommand::SetLanguage("zh-CN".to_string()))
+        );
+        assert_eq!(
+            parse_menu_command("water-120"),
+            Some(TrayCommand::SetWaterTarget(120))
+        );
+        assert_eq!(parse_menu_command("water-abc"), None);
+        assert_eq!(parse_menu_command("other"), None);
+    }
+
+    /// 命令队列必须无界/不丢：连续积压超过旧容量 16 后 Quit 仍能送达。
+    #[test]
+    fn tray_commands_are_not_dropped_when_queue_backs_up() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<TrayCommand>();
+        for ms in 0..64u32 {
+            assert!(send_tray_command(&sender, TrayCommand::SetWaterTarget(ms)));
+        }
+        assert!(send_tray_command(&sender, TrayCommand::Quit));
+        for ms in 0..64u32 {
+            assert_eq!(receiver.try_recv(), Ok(TrayCommand::SetWaterTarget(ms)));
+        }
+        assert_eq!(receiver.try_recv(), Ok(TrayCommand::Quit));
+        assert!(receiver.try_recv().is_err());
+    }
 
     /// 单实例唤醒事件必须可被后续实例打开并触发（默认 DACL 即可，无需手工 ACL）。
     /// 用独立测试名，避免与正在运行的本程序事件冲突。

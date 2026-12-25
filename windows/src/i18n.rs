@@ -76,23 +76,8 @@ impl State {
 
     /// 精确匹配或主语言前缀匹配（zh-CN → zh）。
     fn find(&self, wanted: &str) -> Option<usize> {
-        if wanted.is_empty() {
-            return None;
-        }
-        if let Some(index) = self
-            .langs
-            .iter()
-            .position(|lang| lang.code.eq_ignore_ascii_case(wanted))
-        {
-            return Some(index);
-        }
-        let primary = wanted.split(['-', '_']).next().unwrap_or(wanted);
-        self.langs.iter().position(|lang| {
-            lang.code
-                .split(['-', '_'])
-                .next()
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(primary))
-        })
+        let codes: Vec<&str> = self.langs.iter().map(|lang| lang.code.as_str()).collect();
+        match_language_index(&codes, wanted)
     }
 
     /// 匹配失败时回退英文。
@@ -101,14 +86,34 @@ impl State {
     }
 }
 
+/// 在可用语言代码表中匹配 `wanted`：
+/// 1. 空串不匹配；
+/// 2. 优先精确匹配（忽略大小写）；
+/// 3. 否则按主语言前缀（`-`/`_` 之前）匹配，如 `zh-CN`、`zh_TW`、`zh` 都命中 `zh`。
+fn match_language_index(codes: &[&str], wanted: &str) -> Option<usize> {
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(index) = codes
+        .iter()
+        .position(|code| code.eq_ignore_ascii_case(wanted))
+    {
+        return Some(index);
+    }
+    let primary = wanted.split(['-', '_']).next().unwrap_or(wanted);
+    codes.iter().position(|code| {
+        code.split(['-', '_'])
+            .next()
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(primary))
+    })
+}
+
 /// 解析 `key = value`。值内部允许出现 `=`；`#` / `;` 开头的行是注释。
 fn parse(text: &str) -> HashMap<String, String> {
     text.trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
-        .filter(|line| {
-            !line.is_empty() && !line.starts_with('#') && !line.starts_with(';')
-        })
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
         .filter(|(key, _)| !key.is_empty())
@@ -156,6 +161,15 @@ pub fn set_active(code: &str) {
         .find(&wanted)
         .or_else(|| state.find(&system_tag()))
         .unwrap_or(state.english);
+}
+
+/// 测试用：按语言代码直接查内嵌文案，不修改全局当前语言（避免并行测试竞态）。
+#[cfg(test)]
+pub(crate) fn text_for(code: &str, key: &str) -> Option<String> {
+    embedded::EMBEDDED_LANGS
+        .iter()
+        .find(|(lang, _)| *lang == code)
+        .and_then(|(_, text)| parse(text).get(key).cloned())
 }
 
 /// 取当前语言文案：当前语言 → 英文 → key 本身。
@@ -233,11 +247,7 @@ mod tests {
             let after = &rest[start + 1..];
             let Some(end) = after.find('}') else { break };
             let name = &after[..end];
-            if !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 found.insert(name.to_string());
             }
             rest = &after[end + 1..];
@@ -266,6 +276,163 @@ mod tests {
                     placeholders(value),
                     "{code} 的占位符不一致: {key}"
                 );
+            }
+        }
+    }
+
+    /// 语言标签匹配表：精确/大小写/分隔符/主语言前缀/未知/空串。
+    #[test]
+    fn language_tag_matching_table() {
+        let codes = ["en-US", "ja-JP", "zh-CN"];
+        let cases: &[(&str, Option<usize>)] = &[
+            ("en-US", Some(0)),
+            ("en-us", Some(0)),
+            ("EN", Some(0)),
+            ("en-GB", Some(0)),
+            ("ja-JP", Some(1)),
+            ("ja", Some(1)),
+            ("ja_jp", Some(1)),
+            ("zh-CN", Some(2)),
+            ("zh-TW", Some(2)),
+            ("zh", Some(2)),
+            ("zh_CN", Some(2)),
+            ("fr-FR", None),
+            ("unknown", None),
+            ("", None),
+        ];
+        for (wanted, expected) in cases {
+            assert_eq!(
+                match_language_index(&codes, wanted),
+                *expected,
+                "wanted={wanted:?}"
+            );
+        }
+    }
+
+    /// 从源码中提取 `t("key")` / `tf("key")` / `i18n::t("key")` /
+    /// `Notice::template("key", ...)` 等字面量 key（允许 key 跨行缩进）。
+    fn literal_keys_in_source(source: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        // 逐行剔除整行注释，保留行号/换行以便跨行调用
+        let filtered: String = source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bytes = filtered.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b != b'(' {
+                continue;
+            }
+            let mut matched = false;
+            for pattern in ["Notice::template", "i18n::tf", "i18n::t", "tf", "t"] {
+                let len = pattern.len();
+                if idx < len
+                    || !filtered.is_char_boundary(idx - len)
+                    || &filtered[idx - len..idx] != pattern
+                {
+                    continue;
+                }
+                let start = idx - len;
+                // 裸 `t(` / `tf(` 前面必须是分隔符，避免误匹配 format!(...) 等标识符结尾
+                let boundary_ok = !matches!(pattern, "t" | "tf") || start == 0 || {
+                    let prev = bytes[start - 1];
+                    !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' || prev == b':')
+                };
+                if boundary_ok {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                continue;
+            }
+            let mut quote = idx + 1;
+            while quote < bytes.len() && bytes[quote].is_ascii_whitespace() {
+                quote += 1;
+            }
+            if bytes.get(quote) != Some(&b'"') {
+                continue;
+            }
+            let rest = &filtered[quote + 1..];
+            let Some(end) = rest.find('"') else { continue };
+            let key = &rest[..end];
+            if !key.is_empty() && !key.contains('\n') && key.contains('.') {
+                keys.push(key.to_string());
+            }
+        }
+        keys
+    }
+
+    fn collect_source_keys(dir: &std::path::Path, keys: &mut std::collections::BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_source_keys(&path, keys);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                keys.extend(literal_keys_in_source(&content));
+            }
+        }
+    }
+
+    #[test]
+    fn literal_key_scanner_ignores_unrelated_calls() {
+        assert_eq!(
+            literal_keys_in_source(r#"let s = format!("{}", x);"#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            literal_keys_in_source(r#"output("x")"#),
+            Vec::<String>::new()
+        );
+        let commented = format!("// {}(\"ignored.key\")", "t");
+        assert_eq!(literal_keys_in_source(&commented), Vec::<String>::new());
+        assert_eq!(
+            literal_keys_in_source(r#"let a = t("status.stopped");"#),
+            vec!["status.stopped".to_string()]
+        );
+        assert_eq!(
+            literal_keys_in_source(r#"i18n::tf("notice.port_reserved", args)"#),
+            vec!["notice.port_reserved".to_string()]
+        );
+        assert_eq!(
+            literal_keys_in_source(
+                "let n = Notice::template(\n    \"notice.firewall_failed\",\n    level,\n    args,\n);"
+            ),
+            vec!["notice.firewall_failed".to_string()]
+        );
+    }
+
+    /// 源码中所有字面量 i18n key 必须在每个内嵌语言里存在（拼错不会退化成
+    /// 静默显示 raw key）。
+    #[test]
+    fn all_source_i18n_keys_exist_in_every_language() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut keys = std::collections::BTreeSet::new();
+        collect_source_keys(&src, &mut keys);
+        assert!(
+            keys.contains("app.tagline"),
+            "扫描结果缺少已知 key: {keys:?}"
+        );
+        assert!(keys.contains("notice.firewall_failed"));
+        assert!(keys.len() >= 20, "扫描到的 key 数量异常: {keys:?}");
+        // net.rs 使用动态变量 `i18n::t(key)`，其取值来自这三个字面量：
+        for key in [
+            "engine.decoder_failed",
+            "engine.device_failed",
+            "engine.audio_timeout",
+        ] {
+            keys.insert(key.to_string());
+        }
+        for (code, text) in embedded::EMBEDDED_LANGS {
+            let map = parse(text);
+            for key in &keys {
+                assert!(map.contains_key(key), "{code} 缺少源码引用的 key: {key}");
             }
         }
     }

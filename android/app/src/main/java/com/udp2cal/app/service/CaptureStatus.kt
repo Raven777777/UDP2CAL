@@ -2,6 +2,7 @@ package com.udp2cal.app.service
 
 import androidx.annotation.StringRes
 import com.udp2cal.app.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -9,6 +10,23 @@ import kotlinx.coroutines.flow.update
 
 /** 拆分后的各协程仍共用同一个 logcat tag，现场日志过滤方式保持不变 */
 internal const val SERVICE_TAG = "CaptureService"
+
+/**
+ * 关键循环的统一保护：取消异常原样重抛（协程正常退出），其余异常
+ * 转交 [onError]（记录/置错误状态/受控重启），避免未捕获 RuntimeException
+ * 沿作用域冒泡导致进程崩溃。
+ */
+internal suspend fun <T> guardedLoop(
+    onError: (Throwable) -> Unit,
+    block: suspend () -> T,
+): T? = try {
+    block()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    onError(e)
+    null
+}
 
 /** 正向编码模式：语音优化 / 全频。界面和通知按此值选文案。 */
 enum class CaptureMode { VOICE, FULLBAND }
@@ -81,9 +99,26 @@ data class CaptureStatus(
     val connected: Boolean = false,
     val deviceId: String = "",
     val reverseAudio: Boolean = false,
+    /** 反向解码器不可用/持续失败（已上报、等待受控重建）；UI 可据此提示 */
+    val reverseUnavailable: Boolean = false,
     val reverseBitrateKbps: Float = 0f,
     /** 反向抖动缓冲摘要（仅非零项），每秒刷新，空串表示无数据或全为零 */
     val reverseJitter: String = "",
+)
+
+/**
+ * 用户停止/挂起会话被停止后的终态：运行与连接标志归零、清除会话错误与反向统计。
+ * 挂起等待 Wi-Fi 的会话没有 captureJob 会执行 finally，必须由停止路径显式落该终态，
+ * 否则 isRunning/errorRes 会永久残留，界面无法重新开始采集。
+ */
+internal fun CaptureStatus.afterSessionStopped(): CaptureStatus = copy(
+    isRunning = false,
+    connected = false,
+    reverseAudio = false,
+    reverseBitrateKbps = 0f,
+    reverseJitter = "",
+    errorRes = 0,
+    errorArgs = emptyList(),
 )
 
 /**

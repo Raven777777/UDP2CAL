@@ -117,6 +117,7 @@ RTP 的合法首字节在 v3 中实际上只有 `0x80`（V=2、P=0、X=0、CC=0�
 
 - 正向 RTP 与 CONNECT 共用 Android 主 socket，因此源端口稳定；Windows 可以按“源 IP + 源端口”绑定。
 - 反向 RTP 的源端口由 Windows 临时 socket 决定，不能按端口绑定；Android 只校验源 IP + SSRC。
+- **源地址必须是单播源**：CONNECT 与 DISCOVER_REQ 的源地址必须为单播、端口非零；未指定地址（`0.0.0.0`）、广播、组播及其 IPv4-mapped 形式一律拒绝（不解析、不回复、不扣限流令牌）。Windows 反向发送目标由该已验证的同一单播源 IP + CONNECT 的 `reverse_port` 派生，不接受 CONNECT 另带目标地址。
 - `device_id` 只用于控制面，不出现在 RTP 中。它是公开标识，不是认证凭据。
 - v3 绑定期间 Windows 固定 CONNECT 的完整源 IP/端口；来源端点改变时不得仅凭相同 `device_id` 迁移绑定。端点变化需旧绑定超时释放后重新连接。
 - 这些校验只防误连和普通串流，不构成密码学安全；详见第 12 节。
@@ -211,6 +212,8 @@ v3 使用标准 RTP 固定头，12 字节，无 CSRC、无扩展、无填充。
 > 若未发送的帧也占号，链路一旦丢包，接收端看到的序号缺口就无法区分“发送端没发”与“网络丢了”，
 > 重排窗口/丢包统计全部失真。接收端在 PLC/静音期间**只推进 `next_ts`，不推进 `next_seq`**；
 > 恢复包若序号落后但时间戳合法，按时间戳接纳并计入 `seq_realign`，不得整段丢弃。
+> `seq_realign` 口径收窄为**真实断点**：仅当 `ext_seq < next_seq` 且槽内不存在更晚时间戳的待播包时计数；
+> 普通乱序/重排（后面时间戳的包已在槽里等待）不计入，避免把乱序当成断流自愈。
 > 旧表述“序列号与时间戳同频推进”与 RFC 3550 及当前实现都不自洽，已废止。
 
 ### 4.5 SSRC
@@ -359,7 +362,9 @@ CONNECT 负载固定 15 字节：
 - `bitrate_kbps > 512`：钳制到 512 kbps（`BITRATE_MAX_KBPS`）；不得按超过 512 kbps 的值配置编码器。
 - Android 每次发送完整 15 字节 CONNECT；不再有“首包只发 2 字节”的 v2 行为。
 - 连接期间每 1 秒发送一次 CONNECT，作为保活和参数同步。
-- 同一设备、同一 `forward_ssrc` 的周期 CONNECT 不重置 Windows 抖动缓冲。
+- 同一设备、同一 `forward_ssrc` 的周期 CONNECT 不重置 Windows 抖动缓冲；参数未变化的 1 Hz 保活**不消耗**变更限流令牌。
+- **参数变更限流**：仅对真正改变绑定/反向配置（`reverse_port`、Opus 参数等）的 CONNECT 扣令牌（突发 4、稳定 2 次/秒）；超限时**整包丢弃**——不回复 ACK、不刷新 `last_connect` 保活、不修改状态/时间线/编码器配置。因配置变化需要重启反向发送器时走合并队列（同一绑定代号下最新请求覆盖旧请求，过期任务按 `generation`/`restart_epoch` 丢弃，不触碰当前发送器）；仅 `worker_active` 为真时 `pending` 才算在途重启，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活识别（`reverse_restart_orphan_for`）并重新调度，不再永久压制死线程检测或配置更新。
+- 源地址必须为单播且端口非零（见 §3.3）；非单播源（含未指定/广播/组播及 IPv4-mapped）一律丢弃，不进入绑定状态机。
 - `forward_ssrc` 变化表示新会话：Windows 必须重置正向抖动缓冲/解码器，并更新绑定。
 - Busy 状态下，同一 `device_id` 的 CONNECT 只有在源 IP 与源端口均与当前绑定完全一致时才可刷新/更新会话；v3 不提供认证端点迁移。来源端点变化时丢弃该 CONNECT，不更新绑定或保活；旧绑定超时释放后才可从新端点重新连接。
 - CONNECT 同时携带反向 Opus 配置；Windows 只在配置变化时重新应用，避免每秒重置编码器状态。
@@ -406,10 +411,11 @@ ACK 负载固定 10 字节：
 
 规则：
 
-- Windows 收到 DISCOVER_REQ 后，向请求源地址单播回复。
-- Windows 在 Ready 状态每秒向 `255.255.255.255:44043` 广播一次 DISCOVER_REPLY；Busy 状态停止广播。
-- 回复源端口为 `44043`；负载中的 `listen_port` 才是后续 CONNECT 的目标端口。
-- Android 解析 `listen_port` 和设备名；设备 ID 从控制头读取。
+- Windows 收到 DISCOVER_REQ 后，向请求源地址单播回复；**不进行**周期广播/每秒广播（早期 `DISCOVER_REPLY` 广播线程已移除）。
+- 发现由 Windows 常驻监听 socket（绑定 `0.0.0.0:44043`）按请求应答；回复源端口为 `44043`；负载中的 `listen_port` 才是后续 CONNECT 的目标端口。
+- 处理顺序：先校验源地址合法（单播、端口非零）→ 解析控制头 → 校验 `DISCOVER_REQ`（类型 2、空负载、`device_id` 非全零）→ 检查 running / Busy（Busy 或未运行不回复、不扣令牌）→ 扣按源令牌（每源 5 次/秒）→ 扣全进程回复上限（64 次/秒令牌桶）。任一校验失败先丢弃，不消耗限流令牌。
+- 按源限流表上限 1024 项、条目 TTL 5 s；表满时先清理过期条目，仍满则淘汰最旧（最久未刷新）条目；不再依赖 30 s 周期清理。
+- Android 解析 `listen_port` 和设备名；设备 ID 从控制头读取。Android 需校验回复源端口为 44043 且 `device_id` 非全零。
 - 设备名超过 254 字节时截断，且不得截断 UTF-8 多字节字符中间。
 
 ### 5.7 控制包校验
@@ -464,7 +470,7 @@ Android                                   Windows
    |  DISCOVER_REPLY (unicast, listen_port)  |
    |<----------------------------------------|
    |                                         |
-   |  （Windows Ready 时也会每秒广播）         |
+   |  （Windows 只在收到 DISCOVER_REQ 时单播回复；无常驻周期广播） |
 ```
 
 ### 6.2 建连与 SSRC 交换
@@ -534,8 +540,8 @@ Busy  ──(异设备 CONNECT)──> Busy（静默忽略，不回 ACK）
 
 | 状态 | 行为 |
 |------|------|
-| Ready | 每秒广播 DISCOVER_REPLY；接受 CONNECT（合法即绑定并 ACK）；丢弃所有 RTP |
-| Busy | 停止广播；只接受绑定设备的 CONNECT；只接受绑定源地址 + SSRC 的 RTP；异设备 CONNECT 静默丢弃 |
+| Ready | 监听 44043 并单播应答 DISCOVER_REQ（不再周期广播）；接受 CONNECT（合法即绑定并 ACK）；丢弃所有 RTP |
+| Busy | 停止发现应答；只接受绑定设备的 CONNECT；只接受绑定源地址 + SSRC 的 RTP；异设备 CONNECT 静默丢弃 |
 
 **Android 连接状态**
 
@@ -571,7 +577,7 @@ Reconnecting ──(ACK)──> Connected
 | `FRAME_MS` | 10 ms | 固定 |
 | `FRAME_SAMPLES` | 480 | 48 kHz |
 | `JITTER_START_MS` | 30 ms | 预缓冲硬下限（3 帧可解码；基准包后已知终点的中段洞由 PLC 补齐）；实际启动还要求水位达到本方向的启动目标 |
-| `WATER_TARGET_MS` | 默认 120 ms（两方向各自） | 目标**总**水位（抖动缓冲 + PCM 环 + 声卡缓冲）。每个方向独立定值，**不要求两端同值**；运行时可在 Windows 托盘 / Android 高级设置调整，见 §7.10.1 |
+| `WATER_TARGET_MS` | 默认 120 ms（两方向各自） | 目标**总**水位（抖动缓冲 + PCM 环 + 声卡缓冲）。每个方向独立定值，**不要求两端同值**；运行时可在 Windows 托盘 / Android 首页“采集设置”调整，见 §7.10.1 |
 | `WATER_TARGET_MIN_MS` / `WATER_TARGET_MAX_MS` | 80 / 600 ms | 运行时设置与环境变量覆盖值的允许区间，越界钳位 |
 | `STEP_TRIM_GROWTH_MS` | 80 ms | 仅诊断：记录“单次 tick 增长超过该值”的次数，**不再作为裁剪判据** |
 | `STEP_TRIM_EXCESS_MS` | 100 ms | 阶跃判据：总水位 > `target + 100` ms 且持续 `STEP_TRIM_HOLD_MS` |
@@ -583,9 +589,9 @@ Reconnecting ──(ACK)──> Connected
 | `PLC_HOLE_MAX_MS` | 300 ms | 中段洞（`highest_ts > next_ts`，终点已知）的 PLC 上限（30 帧） |
 | `PLC_HOLD_MS` | 120 ms | 尾部洞（终点未知）hold 上限（12 帧）；桌面端可用 `UDP2CAL_PLC_HOLD_MS` 覆盖，钳到 10–600 ms |
 | `MAX_REORDER_PACKETS` | 64 | 编码包重排槽位 |
-| `RESYNC_GAP_MS` | 200 ms | 触发重同步的时间戳跳变阈值 |
+| `RESYNC_GAP_MS` | 200 ms | 触发重同步的时间戳跳变阈值（对应 `RESYNC_GAP_SAMPLES = 9600` 样本，按样本严格 `>` 比较；`9600` 不触发、`9601` 触发并走非整帧分支） |
 | `RESAMPLE_MAX_ADJUST` | ±0.005 | 重采样比率微调上限（±0.5%） |
-| `RATIO_SLEW_STEP` | 0.0001 | 单次比率步进（1%/s 斜坡，按真实 dt 缩放） |
+| `RATIO_SLEW_STEP` | 0.0001 | 单次比率步进（按真实 `dt_ms / FRAME_MS` 缩放，约 1%/s；5 ms 间隔为 0.5×步进，不取 `max(1.0)`） |
 | `PI_KP_PER_MS` | 0.00002 | 反馈比例增益：每 1 ms 长期水位偏差给 20 ppm（1 音分=578 ppm） |
 | `PI_TI_S` | 180 s | 积分时间常数；配合 KP 得到 ζ≈0.67 的慢环，只修长期残差 |
 | `PI_INTEGRAL_MAX` | 0.001 | 积分项权限（±1000 ppm），限住长饱和后的余振 |
@@ -593,8 +599,10 @@ Reconnecting ──(ACK)──> Connected
 | `WATER_SMOOTH_TAU_MS` | 4000 ms | 水位一阶低通时间常数：90 ms 攒批衰减约 20 倍，只留长期均值 |
 | `RATE_WINDOW_S` / `RATE_BUCKETS` | 30 s / 30 | 设备时钟估计窗与桶数（每桶 1 s；每桶只取该桶**首个**设备进度/QPC 观测点，再对最近 ≤30 个点整体做最小二乘） |
 | `RATE_MIN_BUCKETS` | 6 | 起算所需最少桶数（没攒够宁可不出估计） |
+| `RATE_OBS_GAP_RESET_S` | 3.0 s | 相邻有进展观测间隔超过 3 s（暂停/休眠/时间轴断裂）时整窗 reset，并以当前观测重建基准 |
 | `RATE_JUMP_MAX_SAMPLES` | 96000（2 s） | 设备帧单次跳变上限：超过即判时间线被重建，整窗作废 |
 | `RATE_FEEDFORWARD_MAX` | ±0.02 | 设备时钟前馈钳位（±2%：超出说明不是钟差） |
+| `MAX_UDP_DATAGRAM` | 65535 字节 | 主/发现 UDP 接收缓冲上限（覆盖最大 UDP 数据报，避免 `WSAEMSGSIZE` 打瘫接收循环） |
 
 > UDP2CAL v1.3.0 起删除了 `JITTER_TARGET_MS`（被 `WATER_TARGET_MS` 取代，口径并入声卡缓冲）、
 > `JITTER_HIGH_MS`/`JITTER_LOW_MS`（从未被读）、全部 `SLIP_*` 与
@@ -614,12 +622,14 @@ JitterBuffer {
     started: bool                 // 是否已建立基准
     playing: bool                 // 是否已进入 PLAYING
     plc_run: u32                  // 中段洞连续 PLC 帧数（hold 不计入）
-    hold: Idle | Active(n) | TimedOut  // 尾部洞 hold 状态；Active 期间不推进 next_ts
-    stats: ...                    // 含 seq_realign、hold_frames（PLC 总数中 hold 的部分）
+    hold: Idle | Active { left, credit } | TimedOut { credit }  // 尾部洞 hold；Active 期间不推进 next_ts，credit 记录已输出的 hold 帧
+    stats: ...                    // 含 seq_realign、plc_frames、hold_frames（PLC 总数中 hold 的部分）
 }
 ```
 
 `PacketSlot` 至少保存：扩展序列号、扩展时间戳、负载长度、负载字节（最大 1275）、有效标志、到达顺序（可选）。
+
+`HoldState` 的 `Active { left, credit }` 与 `TimedOut { credit }` 共同保存“已输出但尚未由时间线推进结算”的 hold 帧数：超时后仍保留已输出计数；真实包恢复时按 `min(credit, gap_frames)` 抵扣时间线（并 `invalidate_slots_before` 失效被跳过的槽位、同步占用统计），避免对同一段缺口再补一次 PLC。
 
 ### 7.4 插入算法
 
@@ -640,8 +650,9 @@ JitterBuffer {
      若 ext_seq < next_seq：
          说明发送端发生过"时间戳前进、序号不占号"的断点（ACK 中断 / DTX），
          或断流跨过了 i16 差值边界（>32767 个包 ≈ 5.4 分钟）。
-         此时**不重建缓冲**：时间戳合法且未重复就照常入槽，计入 seq_realign，
-         并保持 next_seq 不动；恢复包按时间戳播放。
+         此时**不重建缓冲**：时间戳合法且未重复就照常入槽，并保持 next_seq 不动；
+         仅当槽内没有比该包更晚时间戳的待播包时计 seq_realign（普通乱序/重排不计）；
+         恢复包按时间戳播放。
 8. 若 M=1 且时间戳向前跳变超过 RESYNC_GAP_MS：按 §7.7 重同步。
 9. 若 M=0 且时间戳跳过重排窗口：连续远跳按 §7.7 规则决定丢弃或重同步；普通窗口溢出只丢弃并计数。
 10. 将包拷入 slot；更新 highest_seq/highest_ts。
@@ -671,7 +682,7 @@ if (!playing):
         # 队首空洞可跳过；基准包后已知终点的中段洞由 PLC 补齐，不要求 3 帧连续
         playing = true
     else:
-        return 等待;
+        return 等待;                   # 未 started 或刚 reset（highest_ts < next_ts）时 water_ms 为 0
 
 if slot[next_ts] 存在:
     if ring_ms >= DECODE_LIMIT_MS:      # 解码缓冲已到上限，先把数据放掉
@@ -689,6 +700,10 @@ if ring_ms > PLC_LEAD_MS:               # 还有提交余量，继续等
 
 ts = next_ts
 if highest_ts > next_ts:                # 中段洞：缺帧后已有真包，终点已知
+    # 若此前尾部 hold 已输出 held 帧（含超时后的 credit）：先按
+    # min(credit, gap_frames) 抵扣时间线并失效被跳过槽位（invalidate_slots_before），
+    # 使 hold 已播放时长不被重复补 PLC；抵扣后若 next_ts 正好落在真实包上，
+    # 直接消费该包（不要求 highest_ts == next_ts）。
     hold = Idle
     next_ts += 480
     if plc_run < PLC_HOLE_MAX_MS / 10:  # 上限 30 帧（300 ms）
@@ -699,12 +714,12 @@ if highest_ts > next_ts:                # 中段洞：缺帧后已有真包，�
 
 # 尾部洞：后面没有真包，终点未知。hold 期间 PLC 只消费、不推进时间线
 if hold == Idle:
-    hold = Active(PLC_HOLD_MS / 10)     # 默认 12 帧
-if hold == Active(n > 0):
-    hold = Active(n - 1)
+    hold = Active { left: PLC_HOLD_MS / 10, credit: 0 }   # 默认 12 帧
+if hold == Active { left: n > 0, credit }:
+    hold = Active { left: n - 1, credit: credit + 1 }
     return opus_plc_10ms()              # 迟到包在倒计时内到达 → 下一轮直接播出
-# Active(0) 或已 TimedOut
-hold = TimedOut
+# Active{left: 0} 或已 TimedOut
+hold = TimedOut { credit }              # 保留已输出 hold 帧计数，等恢复时抵扣
 next_ts += 480
 return silence_10ms()                   # 消费侧接 10 ms 淡出
 ```
@@ -723,7 +738,11 @@ return silence_10ms()                   # 消费侧接 10 ms 淡出
   - 尾部洞（`highest_ts <= next_ts`）：终点未知，hold 期内返回 PLC 但 `next_ts` 不动；
     倒计时耗尽才推进一帧并转 `Pull::Silence`。迟到包在倒计时内到达 `next_ts` 时
     下一轮 pull 直接取出，内容无损；损失上界因此是 `H`（默认 120 ms）。
+- 尾部 hold 已输出的帧数只记入 `HoldState.credit`（`Active`/`TimedOut` 都保留）；
+  后续 `pull`/`pull_trim` 每推进一帧时间线消耗一帧 credit（耗尽后 hold 复位 `Idle`），
+  真实包恢复时按 `min(credit, gap_frames)` 抵扣时间线并同步失效过期槽位，避免重复 PLC。
 - 有真实包到达但 `next_ts` 已经越过它：按迟到丢弃；不得回退 `next_ts`。
+- `jb.water_ms()` 在未 started 或刚 reset（`highest_ts < next_ts`）时返回 0，不得给出“1 帧=10 ms”的虚假水位（§7.10）。
 - `PLC_LEAD_MS` 是“下一次向设备提交 PCM 的最后时刻”，不是“可听点还剩多少”。
   Windows 的 `ring_ms` 只统计 PCM 环；Android 的 AudioTrack 阻塞写没有独立环，
   用 `written − playbackHead` 作为同一口径（它反映尚未被混音器消费的提交量）。
@@ -747,7 +766,7 @@ PREBUFFER ──(可解码 >= 3 帧且水位 >= start_ms；已知终点洞由 PL
   │                              │     └─ 否则（尾部洞，终点未知）
   │                              │           └─> hold（PLC 不推进，最多 12 帧）→ 静音
   │                              │
-  │                              ├─ M=1 且跳变 > 200ms
+  │                              ├─ M=1 且 gap_samples > 9600
   │                              │     └─> RESYNC
   │                              │
   │                              └─ 时间戳非整帧（§7.7）
@@ -781,12 +800,14 @@ PREBUFFER ──(可解码 >= 3 帧且水位 >= start_ms；已知终点洞由 PL
 
 **重同步**
 
-触发条件：
+触发条件（按样本精确比较，`RESYNC_GAP_SAMPLES = RESYNC_GAP_MS × 48000 / 1000 = 9600`，严格 `>`）：
 
-- `M=1` 且 `ext_ts - next_ts > 200 ms`；
+- `M=1` 且 `gap_samples = ext_ts - next_ts > 9600`（即 200 ms；恰为 9600 不触发；9601–9647 触发后因非整帧走下面的相位分支；对齐的 10080 样本 = 210 ms 走 `M=1` 分支）；
 - 或连续 3 个 `M=0`、帧对齐、`ext_ts - next_ts > 640 ms` 的远跳（§7.4 注意）；
 - 或时间戳非整帧：`ext_ts % 480 ≠ next_ts % 480`（发送端按墙钟补缺口会出现 35 ms 这类跳变，播放头只按 ±480 前进，必然永久失配）；
 - 或发送端 SSRC 变化（由控制面触发）。
+
+判定顺序：先按 `ext_ts < next_ts` 丢弃迟到包，再检查非整帧相位与 `M=1` 阈值；迟到包不得借相位差触发二次重同步。
 
 动作：
 
@@ -862,6 +883,7 @@ i_next     = clamp(i + (PI_KP_PER_MS / PI_TI_S) × err × dt_s, ±PI_INTEGRAL_MA
   Windows 由音频回调在读取 `IAudioClock` 时间戳的同一刻写入；Android 用播放头与
   `System.nanoTime()`。这样测到的是“声卡设备时钟相对本机单调钟”的频差。
 - 每 1 s 取一个点，最近 30 个点做最小二乘，得到设备帧/秒斜率。
+- 相邻**有进展**的观测间隔超过 `RATE_OBS_GAP_RESET_S = 3.0 s`（暂停/休眠/时间轴断裂）时整窗 reset，并以当前观测重建基准，避免把断档两端硬拟合出一段假斜率。
 - `ratio_err = slope / device_rate − 1`（`device_rate` = 设备标称采样率（优先 48 kHz；不支持时取设备最大率，常见 44.1 kHz）；用 48000 会把 44.1 kHz 设备误判成 −8.125%（随后被 ±2% 前馈钳位吃掉）的钟差）；`ff = clamp(−ratio_err, ±RATE_FEEDFORWARD_MAX)`。
   设备时钟偏快 → `ff` 为负 → 重采样比率变小 → 每输入帧产出更多设备帧。
 - 桶数不足 `RATE_MIN_BUCKETS`（6）时**不发布**估计（宁可用 0，也不用噪声）；
@@ -888,10 +910,17 @@ ratio  = 源采样率/设备采样率 × (1 + adjust)
 
 ```text
 water_ms    = jb.water_ms() + ring_ms + device_latency_ms
-jb.water_ms = ((jb.highest_ts() − jb.next_ts()) / 480 + 1) × 10   # 上限 64 帧
-ring_ms     = 环内已解码帧数 × 1000 / device_rate
-pipe_ms     = ring_ms + device_latency_ms          # 仅用于可听点/诊断
+jb.water_ms = 0                                        # 未 started 或刚 reset（highest_ts < next_ts）
+            = ((jb.highest_ts() − jb.next_ts()) / 480 + 1) × 10   # 上限 64 帧
+ring_ms     = ceil(环内已解码帧数 × 1000 / device_rate)
+pipe_ms     = ceil((ring_frames + device_latency_frames) × 1000 / device_rate)
+device_latency_ms = cpal 写入后在途量 = buffered_before + 本回调 need_frames + stream_latency
+            （= playback − callback + 本批时长；`buffered_before` 为该回调开始前设备队列，
+              因此 `played_after − device_latency_post` 等于回调开始时的可听位置）
 ```
+
+`ring_ms` / `pipe_ms` / `device_latency_ms` 的换算统一使用**向上取整**（`frames_to_ms_ceil`），使 `DECODE_LIMIT_MS=40` 与 `PLC_LEAD_MS=20` 成为实际时长上界，而不是被截断后多出不足 1 ms。
+`WaterSnapshot` 在 `jb.pull` **之前**的同一时刻同时取 `jb.water_ms()`、`ring_frames`、`dev_frames`，避免 `pull` 后读水位少算一帧（10 ms）。
 
 `jb.water_ms()` 是**媒体跨度**：它包含空洞与尚未到达的帧，不等于“真实可解码音频”。
 因此另有两个只读诊断量：
@@ -912,16 +941,19 @@ jb.contiguous_ms   = 从 next_ts 起连续可解码的帧 × 10
 | `ring_ms >= DECODE_LIMIT_MS` | 解码缓冲到上限 → 暂停生产 |
 | `occupancy_ms + pipe_ms` | 阶跃吸收的积压判据 |
 
-`device_latency_ms` 来自 `OutputCallbackInfo::timestamp()` 的 `playback − callback`
-（Windows）；Android 没有等价的独立 PCM 环，`ring_ms` 用 `written − playbackHead`，
-设备延迟按 0 处理，避免同一段缓冲被计算两次。
+`device_latency_ms` 由 Windows 音频回调按**写入后**口径发布：`buffered_before + 本回调 need_frames + stream_latency`（等价于 cpal `playback − callback` 再加本批时长；`stream_latency` 为回调事件延迟）。这样 `played_after − device_latency_post` 正好等于回调开始时的可听位置，且 `ring + device_latency` 在“数据从环搬进驱动”这一步守恒。没有新的采样时**跳过本次估算**、保持上一次 `LATENCY_MS` 值（不伪造 0），`DEVICE_LATENCY_MS` 每轮仍按当前值发布。Android 没有等价的独立 PCM 环，`ring_ms` 用 `written − playbackHead`，设备延迟按 0 处理，避免同一段缓冲被计算两次。
+
+**欠载（`underrun`）与 FEC 统计口径**：
+- `underrun` 只在解码线程处于**活跃播放**（`playback_active`，即已进入 PLAYING 且正在出声）时累计；空闲、预缓冲或停止期间音频回调补静音不计入。
+- `FEC_FRAMES` 只统计真实携带 LBRR 且 `decode_fec` 成功、且上一包不是 CELT-only 的帧；无 LBRR 的包调用 `decode_fec` 会由 libopus 退化成 PLC 并同样返回 480，不得计入 FEC。`decode` 失败、`decode_fec` 失败或 PLC 之后，上一包模式记为未知并保守不计 FEC，直到下一次成功 `decode` 恢复模式记录。
 
 **可听点对应的媒体时间戳**（只用于总延迟估算与日志）：
 
 ```text
-queued_media = (ring_frames + device_latency_frames) × current_ratio()
+queued_media = (ring_frames + device_latency_post_frames) × current_ratio()
 audible_ts   = jb.next_ts() − queued_media
-total_latency = now − arrival_of(audible_ts)          # 不再额外加 device_latency
+audible      = played_after − device_latency_post      # 回调侧可听位置
+total_latency = now − arrival_of(audible_ts)          # = now − arrival(audible_ts)，不再额外加 device_latency
 ```
 
 `audible_ts` 已经减掉了 PCM 环与声卡缓冲，`now − arrival(audible_ts)` 就是“这个样本从
@@ -1021,7 +1053,7 @@ NACK/WSOLA/双流同样受“数据必须在播放头前到”的约束，均不
   `HKCU\Software\UDP2CAL\water_target_ms` 并立即生效（`Session` 原子值 → 解码线程
   `DriftController::set_target()`）。注册表值为 0（未设置）时回退环境变量
   `UDP2CAL_WATER_TARGET_MS` / 默认 120；该环境变量仍保留作现场调试入口。
-- **Android（反向接收）**：高级设置“预期延迟”滑块，写入 SharedPreferences 并经
+- **Android（反向接收）**：首页 → 采集设置“预期延迟”滑块，写入 SharedPreferences 并经
   `ProtocolNative.dcSetTargetMs` 立即生效；服务常驻时每次起流也会重新读取当前设置。
 - 目标经 `DriftController::with_target()` / `set_target()` 注入，PI 的 `err` 仍只对比这一个量；
   起播预缓冲 `start_ms` 同步取当前目标。
@@ -1050,7 +1082,7 @@ NACK/WSOLA/双流同样受“数据必须在播放头前到”的约束，均不
 - 单次 tick 增长 `> STEP_TRIM_GROWTH_MS`（80 ms）只记诊断计数，**不再单独触发裁剪**：
   一次 90 ms 断供后 9 帧一起到，只要缓冲原本盖住了它，水位很快就会回落，裁剪反而制造跳音。
 - 裁剪后用 `occupancy_ms`（真实占槽）而不是媒体跨度判定；媒体空洞由 PLC 消费，不应算作积压。
-- `can_trim`（= `jb.is_playing()`）为 false 时不裁剪；首次调用只登记基准（`primed`）。
+- `can_trim` 必须同时满足“正在播放”和“不在欠载/PLC 恢复期”：Windows 为 `jb.is_playing() && !in_recovery`（`underrun_at` 距当前不足 `STEP_TRIM_HOLD_MS` 即视为恢复期）；Android 为 `jitter.playing && !isStepTrimRecovery(underrunAt, now)`（同一 1500 ms 窗口）。两端不得在刚补过 PLC/欠载后立刻裁剪恢复回填。`can_trim` 为 false 时不裁剪；首次调用只登记基准（`primed`）。
 
 **裁多少**：
 
@@ -1081,8 +1113,7 @@ PLC/解码器状态自然覆盖，听感成本低于在实时路径引入 WSOLA 
 
 - 每 60 s 最多裁剪 `STEP_TRIM_MAX_PER_MIN`（3）次；超限时 `StepDecision.frames` 仍有值但
   `limited = true`，调用方**只记录不裁剪**。
-- 被限额压制时判据会每个 tick 再次命中；限额日志用 `take_limited_log()` 做闸门，
-  每个 60 s 窗口只打一条。
+- 被限额压制时**不清零** `over_since`，判据会每个 tick 持续命中 `limited = true`；调用方用 `take_limited_log()` 按 60 s 窗口节流日志（每窗口只打一条）。只有真正裁剪后才清 `over_since` 并进下一窗口。
 - `StepAbsorber` 是纯判定器：只看数字、不碰缓冲。决策与 `pull_trim` 在同一把锁内完成，
   日志在锁外打。
 
@@ -1119,7 +1150,14 @@ cpal 输出回调（只 pop PCM、填静音、更新 played_frames）
 - cpal 回调内**不得**加锁、分配、调用 Opus、写日志、做重采样比率的复杂计算。
 - 解码线程等待用条件变量/事件；不得用 `recv_timeout`、`sleep(10ms)` 或“60 ms PLC 定时器”驱动播放。
 - PCM 环容量至少 200 ms；建议 16384 帧（约 341 ms）或按设备缓冲调整。
-- 解码线程只在环有空间且水位未超过目标时解码；不得无限预解码。
+- 解码线程只在环有空间时解码，且生产门控为 **`ring_ms < DECODE_LIMIT_MS`**（`frames_to_ms_ceil` 口径，`DECODE_LIMIT_MS=40` 是实际时长上界；到顶 `>= 40 ms` 就暂停生产）。水位 target 是 PI 设定值，**不是**每帧生产门控；不得无限预解码。
+- 解码输出缓冲只给一帧（480 采样/声道）；调用 `decode_float` 前先校验包帧样本数恰为 480，2.5/5/20/40 ms 等非 10 ms 帧直接拒绝，避免污染 libopus 后续状态。
+- FEC 前瞻（`peek_current`）与 trim 解码在抖动缓冲锁**外**执行（先只读拷贝负载并释放锁）；trim 解码失败补一帧 `conceal`，保持解码器时间线连续。
+- 设备时钟采样以 seqlock（成对奇偶序号）发布，解码线程读到一致快照才喂前馈；`device_clock_sample()` 无采样时跳过本次前馈，不混入 `Instant::now()`。
+- `WaterSnapshot` 在 `jb.pull` 之前同一时刻取 `jb.water_ms()`、`ring_frames`、`dev_frames`，并用向上取整换算 ms（§7.10）。`underrun` 仅在 `playback_active` 时累计；`FEC_FRAMES` 仅统计真实携带 LBRR、解码成功且上一包非 CELT-only 的帧；`decode`/`decode_fec` 失败或 PLC 后模式置未知，保守不计 FEC 直到下一次成功解码。
+- Windows 主/发现接收缓冲为最大 UDP 数据报 65535 字节；接收错误按 `classify_udp_recv_error` 分类：`WSAEMSGSIZE`/中断不睡眠，`WSAECONNRESET` 短退避 10 ms，其它 50 ms。500 ms 周期 `StatusUpdate` 在所有路径（含超时/丢弃 RTP）末尾执行；无新包时推送 0 码率/当前电平。仅被接纳或超时 reset 的 RTP 唤醒解码线程。
+- 反向采集 `LoopbackCapture` 在 `SetEventHandle` 失败时释放当前 client，用不含 `EVENTCALLBACK` 的 flags 重建 client 以轮询模式运行；采集侧 `endpoint_switch_detected`/连续读错不重置 `last_frame_at` 等时间线状态。
+- `Pull::Wait` 兜底轮询间隔为 20 ms（原 4 ms），避免无事件唤醒时的高频轮询。
 - **空闲恢复**：RTP 连续空闲超过 1 s（`RTP_IDLE_RESET_MS`）后，下个通过校验的包到达时先比较其扩展时间戳与抖动缓冲的下一个期望时间戳：只有落后于 `next_ts` 才 `JitterBuffer.reset()` 并按首包重新起播；时间戳接续（DTX 静音恢复）的包直接正常插入，不得无条件复位。
 - `played_frames`、设备时钟采样与 `device_latency_us` 用原子变量发布；解码线程据此算
   `ring_ms`/`pipe_ms` 与可听点，但不用它们反算“播放头媒体时间戳”去驱动播放判定。
@@ -1149,7 +1187,9 @@ AudioTrack / 声卡
 - 若设备不支持 48 kHz，使用受控重采样；Android 没有独立 PCM 环，
   `ring_ms` 取 `written − playbackHead`（即尚未被混音器消费的提交量），
   生产节拍由 `AudioTrack.write` 的阻塞本身提供（见 7.10）。
-- 预缓冲：写线程先在 AudioTrack 里累积 2 帧（20 ms）再 `play()`；之后按播放头拉取。
+- 预缓冲：AudioTrack 创建后立即 `play()`（`BUFFER_FRAMES = 2 帧 = 20 ms` 只是请求的最小缓冲，不预写 2 帧）；起播等待由 `start_ms` 水位决定（§7.7）。之后按播放头拉取；播放头失效/读失败时原地重建 AudioTrack 而不是永久退出。
+- 反向解码器/播放异常退出是**自愈型状态**：置 `reverseUnavailable=true`、`reverseAudio=false`（不写全局 `errorRes`），2 s 冷却后受控重建/重启；解码器帧长不匹配（`decode`/`decodeFec`）返回 -1，由调用方按丢包 PLC 处理。
+- 阶跃裁剪门控与 Windows 同构：`can_trim = jitter.playing && !isStepTrimRecovery(underrunAt, now)`，刚发生 PLC/欠载后的 `STEP_TRIM_HOLD_MS`（1500 ms）恢复期内不裁剪（§7.10.2）。
 - **空闲期供数**：发送端只在有真实媒体时发 RTP，不再为空闲合成静音（否则端点
   失效会被静音掩盖）。没有可播放包且播放缓冲低于 `PLC_LEAD_MS` 时，Android 写线程
   本地写静音，保持 AudioTrack 不断流。这种“起播/无包可拉”的本地静音不是媒体时间线
@@ -1172,8 +1212,9 @@ AudioTrack / 声卡
   观测桶数；
 - **总延迟估算**（见 7.14）；
 - 解码错误数、超长包丢弃数；
-- 输出欠载次数；
-- 当前 SSRC、当前播放头时间戳。
+- 输出欠载次数（仅解码线程处于活跃播放 `playback_active` 时累计；空闲/预缓冲/停止期补静音不计）；
+- FEC 重建帧数（仅真实携带 LBRR、`decode_fec` 成功且上一包非 CELT-only 的帧；`decode` 失败、`decode_fec` 失败或 PLC 后模式未知并保守不计，直到下次成功解码恢复；不含 libopus 退化的 PLC）；
+- 当前 SSRC、当前可听点/水位与设备延迟。
 
 ### 7.14 总延迟估算
 
@@ -1228,12 +1269,18 @@ total_latency_ms = now − arrival_time(audible_ts 那一帧)
 
 ```
 next_send_at = advance_slot(next_send_at, now)
-  now > next_send_at + 5 ms → now + 10 ms   // 迟到超过半帧：网格失真，相位重锚
+  now > next_send_at + 5 ms → now + 10 ms   // 发送开始迟到超过半帧：网格失真，相位重锚
   否则                       → next_send_at + 10 ms
-wait = next_send_at − now
+next_send_at = next_slot_after_send(slot, gap, completed)
+  completed > slot + gap → advance_slot(...)   // 发送完成已跨过整个周期才重锚
+  否则                    → slot + gap         // 编码/发送耗时 < 一个周期仍留原 10 ms 网格
+wait = next_sync_at − now
 wait ≥ 1 ms   → sleep/delay(wait)
 0 < wait < 1 ms → yield
 ```
+
+`next_slot_after_send` 不能按“完成时刻是否超过半帧”重锚：正常编码+发送耗时 6 ms 仍在 10 ms 节拍内，按半帧重锚会把周期永久拉成 10 ms + 耗时。只有完成时刻跨过整周期（`completed > slot + gap`）才重锚到 `completed + gap`，否则保持原 10 ms 网格。
+采集侧的 `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` 不直接改已入队的帧：由 `PendingDiscontinuities` 记录待兑现帧数，在新段首包（或静音段）按帧边界兑现为 `M=1`，避免把 marker 打在旧段尾帧或漏掉静音段。
 
 重锚阈值是**半帧**而不是"落后 4 帧"：发送循环本身是 10 ms 周期，一次卡顿
 （线程启动、设备重开、调度停滞）造成的偏移量如果不立刻重锚，就会被忠实
@@ -1257,6 +1304,7 @@ wait ≥ 1 ms   → sleep/delay(wait)
 - 每次读 480 采样（10 ms）；不得累积成 20 ms 帧。
 - 编码器 JNI 已按 10 ms 创建；Kotlin 侧不再写 v2 头，RTP 头从偏移 0 开始，Opus 负载从偏移 12 开始。
 - 编码输出直接写进预分配发送缓冲；不得每帧 `ByteArray` 分配。
+- DTX 口径：Android 的 libopus 在 DTX 静音时返回 1–2 字节 TOC 精简静音负载（`n > 0`），按普通 RTP 包发送并正常占用序列号（§4.2/§4.4）；只有编码返回 0 或策略决定不发送时才不占号。不得把 1–2 字节 DTX 包当成错误丢弃。
 - 发送线程使用音频优先级；`UdpSender.send` 直接调用，不切协程。
 - 控制/ACK 由独立线程处理；音频线程只读 `connected` 和配置快照。
 - 删除 `Channel<ShortArray>(3)`、生产者/消费者双协程、`ShortArrayPool`、`soTimeout=40ms`、`delay(20)`。
@@ -1265,7 +1313,8 @@ wait ≥ 1 ms   → sleep/delay(wait)
 ### 8.3 Windows 反向发送
 
 - WASAPI loopback，事件驱动；端点混音率不是 48 kHz 时先重采样到 48 kHz。
-- 累积 480 个立体声帧（10 ms）后编码；不得用 20 ms 或更大帧。
+- `LoopbackCapture` 若 `SetEventHandle` 失败，释放当前 client 并以**不含 `EVENTCALLBACK`** 的 flags 重建 client 走轮询模式；带 EVENTCALLBACK 初始化过的 client 不能只清事件句柄继续用。
+- 累积 480 个立体声帧（10 ms）后编码；不得用 20 ms 或更大帧。DTX 静音包（1–2 字节）同样按正常帧发送并占号。
 - 发送队列上限 2 帧（当前时隙 + 下一时隙）；卡顿造成的超额积压丢弃最旧帧并计
   `dropped_samples`，不推进时间戳/序号，也不连发。
 - RTP 头发送目标为 CONNECT 的 `reverse_port`；源 socket 为临时端口。
@@ -1282,6 +1331,7 @@ wait ≥ 1 ms   → sleep/delay(wait)
   “每个 `OPUS_SET_*` 都会重置编码器”是错误结论：只有 `OPUS_RESET_STATE` 与少数
   隐式模式切换会重置状态；不做无谓重配是为了避免瞬时毛刺，不是因为每个 CTL 都重置。
 - 正向编码器配置由 Android 本地决定；Windows 不需要知道。
+- Android 设置里 FEC 以 `2` 作为“开启”哨兵存储（`0` 关 / `2` 开）；`opus_jni.c` 的 `normalize_fec_config(fec) = fec != 0 ? 1 : 0` 在编码器 create/update 时归一化后传给 `OPUS_SET_INBAND_FEC`，与 Windows 侧布尔 `1` 等价；音乐源也会自动切到 SILK 生成 LBRR。
 - 帧长固定 10 ms；任何一方收到 `frame_ms != 10` 都拒绝连接，不做动态切换。
 - 码率 `0`（自动）= 上限 512 kbps；最大 512 kbps；手动五档 64/128/256/384/512。
 
@@ -1342,7 +1392,7 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 | PCM 环满“最新优先” | `windows/src/audio.rs` `Ring::push_latest` | 环满时丢弃**未播旧数据**（生产者只投递 `request_flush`，`tail` 仍归消费者） | 历史实现只丢新样本 → 环永久满载 → 可听位置永远落后一个环容量，多出的延迟再也散不掉。丢旧数据只需一次 ≤10 ms 缺口，水位立即回正。计数见 `[Audio] 统计` 的 `满丢旧数据` |
 | 节拍迟到统计 | `windows/src/capture.rs` 的 `ReverseStats.late_*` 与 `reanchors`，30 s 汇总 | 实际发送时刻 − 计划时刻的 min/avg/max，**不做 EWMA**；迟到超过半个帧（该重锚）的帧不计入，只累加 `重锚=` 计数 | 只报 min/max/avg 才能看见偶发的百毫秒级卡顿；EWMA 会把卡顿抹平。反过来，一次 8 s 的无声间隔也不该被当成"迟到"——它描述的是停顿多久，不是网格多准，混进来会把均值从 0.3 ms 拉到 4.2 ms（实测）。日志行 `[Pacer] 30s` |
 | 抖动缓冲满即覆盖最旧槽 | `protocol/rtp/jitter.rs` `JitterBuffer::store` | 槽位满时覆盖序号最小的槽 | 等价于 Sunshine 的 `drop_oldest`：宁可少一段历史，也不让播放头被旧包拖住 |
-| Opus 带内 FEC 重建（两个方向） | Windows 接收：`windows/src/session/audio.rs`（`Pull::Plc` 分支）、`protocol/rtp/jitter.rs` `JitterBuffer::peek_current`、`windows/src/decoder.rs` `OpusDecoder::decode_fec`；Android 接收：`ReverseLink.kt` 的 `Pull.PLC` 分支、`ProtocolNative.jbPeek`、`cpp/opus_jni_decoder.c` `decoderDecodeFec` | 丢帧时先用**下一个包**里的 LBRR 冗余重建该帧（`opus_decode(..., fec = 1)`），下一个包也还没到才退回 PLC；`peek_current` 只读不消费，同一个包随后照常解码 | 实测一次 >100 ms 的到达停顿会连丢 3 帧 = 30 ms PLC，听感就是“音量塌一下”。同一测试音源实测：FEC 重建与原始帧的平均绝对误差 0.0064，PLC 外推是 0.297（约 1/46）。前提是发送端开了 in-band FEC；没开时 libopus 自动退化成 PLC，所以接收端不需要先知道对端配置。`opus_decode(fec = 1)` 会把调用方给的输出缓冲填满（传 5760 就返回 5760），因此必须只交 480 采样，否则多出的帧会被当成“这一帧”写进播放环。计数见 Windows 的 `[RTP]` 行 `FEC=` 与 Android 的 `反向延迟` 行 `FEC=n` |
+| Opus 带内 FEC 重建（两个方向） | Windows 接收：`windows/src/session/audio.rs`（`Pull::Plc` 分支）、`protocol/rtp/jitter.rs` `JitterBuffer::peek_current`、`windows/src/decoder.rs` `OpusDecoder::decode_fec`；Android 接收：`ReverseLink.kt` 的 `Pull.PLC` 分支、`ProtocolNative.jbPeek`、`cpp/opus_jni_decoder.c` `decoderDecodeFec` | 丢帧时先用**下一个包**里的 LBRR 冗余重建该帧（`opus_decode(..., fec = 1)`），下一个包也还没到才退回 PLC；`peek_current` 只读不消费，同一个包随后照常解码 | 实测一次 >100 ms 的到达停顿会连丢 3 帧 = 30 ms PLC，听感就是“音量塌一下”。同一测试音源实测：FEC 重建与原始帧的平均绝对误差 0.0064，PLC 外推是 0.297（约 1/46）。前提是发送端开了 in-band FEC；没开时 libopus 自动退化成 PLC，所以接收端不需要先知道对端配置。`opus_decode(fec = 1)` 会把调用方给的输出缓冲填满（传 5760 就返回 5760），因此必须只交 480 采样，否则多出的帧会被当成“这一帧”写进播放环。`decode` 失败、`decode_fec` 失败或 PLC 后上一包模式置未知，保守不计 FEC，直到下一次成功 `decode` 恢复；仍要求上一包非 CELT-only 且当前包真带 LBRR。计数见 Windows 的 `[RTP]` 行 `FEC=` 与 Android 的 `反向延迟` 行 `FEC=n` |
 
 **实测（v1.5.1，同一条 Wi-Fi 链路、同一台机器）**：加高精度定时器之前 `[Pacer]` 迟到
 `min/avg/max=11204/15788/17927 µs`（稳定 15.8 ms ≈ 一个系统 tick，且槽位偏移一旦形成就逐帧复制）；
@@ -1382,7 +1432,7 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 | `DISCOVER_PORT` | `44043` | 发现广播端口 |
 | `DEFAULT_LISTEN_PORT` | `44044` | Windows 默认监听端口 |
 | `JITTER_START_MS` | `30` | 预缓冲（3 帧） |
-| `WATER_TARGET_MS` | `120` | 每方向默认可听总水位（抖动缓冲 + PCM 环 + 声卡）；运行时可在 Windows 托盘 / Android 高级设置调整 |
+| `WATER_TARGET_MS` | `120` | 每方向默认可听总水位（抖动缓冲 + PCM 环 + 声卡）；运行时可在 Windows 托盘 / Android 首页“采集设置”调整 |
 | `WATER_TARGET_ENV` | `"UDP2CAL_WATER_TARGET_MS"` | Windows 注册表未设置目标水位时的回退覆盖（现场调试） |
 | `WATER_TARGET_MIN_MS` / `WATER_TARGET_MAX_MS` | `80` / `600` | 运行时设置与环境变量覆盖值的允许区间，越界钳位 |
 | `STEP_TRIM_GROWTH_MS` | `80` | 仅诊断：不再单独触发裁剪 |
@@ -1396,8 +1446,9 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 | `PLC_HOLD_MS` | `120` | 尾部洞（终点未知）hold 上限（12 帧）；桌面可用 `UDP2CAL_PLC_HOLD_MS` 覆盖 |
 | `MAX_REORDER_PACKETS` | `64` | 重排槽位 |
 | `RESYNC_GAP_MS` | `200` | 重同步阈值 |
+| `RESYNC_GAP_SAMPLES` | `9600` | 重同步阈值（样本，`200 ms × 48`；严格 `>` 比较） |
 | `RESAMPLE_MAX_ADJUST` | `0.005` | 比率微调上限（±0.5%） |
-| `RATIO_SLEW_STEP` | `0.0001` | 比率单次步进（1%/s） |
+| `RATIO_SLEW_STEP` | `0.0001` | 比率单次步进（按 `dt_ms / FRAME_MS` 缩放，1%/s） |
 | `PI_KP_PER_MS` | `0.00002` | 反馈比例增益 |
 | `PI_TI_S` | `180.0` | 积分时间常数 |
 | `PI_INTEGRAL_MAX` | `0.001` | 积分项权限（1000 ppm） |
@@ -1405,8 +1456,10 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 | `WATER_SMOOTH_TAU_MS` | `4000.0` | 水位低通时间常数（4 s） |
 | `RATE_WINDOW_S` / `RATE_BUCKETS` | `30.0` / `30` | 前馈观测窗 / 桶数 |
 | `RATE_MIN_BUCKETS` | `6` | 前馈最少桶数 |
+| `RATE_OBS_GAP_RESET_S` | `3.0` | 相邻有进展观测间隔超过 3 s 时整窗 reset 并重建基准 |
 | `RATE_JUMP_MAX_SAMPLES` | `96000` | 设备帧单次跳变上限（2 s），超过即重建窗口 |
 | `RATE_FEEDFORWARD_MAX` | `0.02` | 前馈钳位（±2%） |
+| `MAX_UDP_DATAGRAM` | `65535` | 主/发现 UDP 接收缓冲（最大数据报） |
 | `BITRATE_AUTO_KBPS` | `512` | `0` 的兼容映射（= 上限） |
 | `BITRATE_MAX_KBPS` | `512` | 码率上限 |
 | `BITRATE_STEPS_KBPS` | `[64,128,256,384,512]` | 手动档位（UI 滑块） |
@@ -1470,8 +1523,12 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 - 迟到包；
 - 丢包 + PLC 10 ms × N；
 - 中段洞（缺帧后已有真包）：整段洞用 PLC 填满，上限 30 帧；
-- 尾部洞 hold：填充期间 `next_ts` 不动、`plc_run` 保持 0、`hold_frames` 计数；
-  迟到包在倒计时内到达后按原时间戳无损播出；超时推进一帧转静音；真包出现后不再 hold；
+- 尾部洞 hold：填充期间 `next_ts` 不动、`plc_run` 保持 0、`hold_frames` 与 `HoldState.credit` 递增；
+  迟到包在倒计时内到达后按原时间戳无损播出；超时后保留 `credit` 并以 `TimedOut` 继续静音；
+  真实包恢复时按 `min(credit, gap_frames)` 抵扣时间线、失效被跳过槽位并同步占用统计，
+  跳过后若 `next_ts` 正好落在真实包上直接消费（不要求 `highest_ts == next_ts`），不重复补 PLC；
+- `pull_trim` 每推进一帧时间线消耗一帧 hold credit，耗尽后复位 `Idle`，避免后续 pull 按旧 credit 重复跳过；
+- 重同步阈值按样本精确比较：`RESYNC_GAP_SAMPLES = 9600` 严格 `>`（9600 不触发；9601 触发但走非整帧相位分支；对齐的 10080 走 `M=1` 分支）；
 - 连续 PLC 上限（`pull_trim` 仍为 12 帧）；
 - `pull_trim(out)`：调用方循环最多 `n` 次，逐帧取包并走正常解码/PLC 路径，PCM 由调用方丢弃；
   不得越过 `highest_ts`（`next_ts >= highest_ts` 时返回 `Wait`）；未进入 PLAYING 时不动作；
@@ -1480,41 +1537,53 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
   target + STEP_TRIM_EXCESS_MS` 持续 `STEP_TRIM_HOLD_MS` 才触发；首次 `decide` 只登记基准；
   `can_trim = false` 时不下结论；每 60 s 最多 `STEP_TRIM_MAX_PER_MIN` 次，超限时
   `limited = true` 且不裁剪；
-- `M=1` + 200 ms 跳变重同步；
+- `M=1` 且样本跳变 `> 9600`（恰为 9600 不触发；9601 走相位分支；10080 走 `M=1` 分支）重同步；
 - 16/32 位回绕；
-- 序号冻结后恢复（ACK 中断 / DTX）必须自愈；
+- 序号冻结后恢复（ACK 中断 / DTX）必须自愈；`seq_realign` 只在真实断点（无更晚时间戳待播包）时计数，普通乱序不计；
 - 序号跨度超过 32767 的断流必须自愈；
+- 设备钟差观测间隔超过 `RATE_OBS_GAP_RESET_S`（3 s）整窗 reset 并重建基准；
+- 设备钟差前馈：未攒够 `RATE_MIN_BUCKETS` 不发布；200 ppm / −300 ppm 钟差在 30 s 窗内
+  误差 ≤15 ppm；网络到达抖动不进入观测；钳位 ±`RATE_FEEDFORWARD_MAX`；
+  `reset()` 后重新起算；设备帧跳变超过 `RATE_JUMP_MAX_SAMPLES` 时旧窗口作废；
+- 漂移限速：5 ms 间隔下步进不超过 0.5×`RATIO_SLEW_STEP`（按 `dt_ms/FRAME_MS` 缩放，不再 `max(1.0)`）；
 - 反馈 PI：目标水位上不动；偏大给正比率、偏小给负比率且 |Δu| ≤ `RESAMPLE_MAX_ADJUST`；
   单次变化 ≤ `RATIO_SLEW_STEP`×(dt/10 ms)；闭环仿真收敛到目标且**无静差**；
   抗饱和生效；±4 ms 抖动带内比率几乎不动；`dt` 不足 `PI_MIN_UPDATE_MS` 时不出量；
   44.1 kHz 设备率下同样收敛；
-- 设备钟差前馈：未攒够 `RATE_MIN_BUCKETS` 不发布；200 ppm / −300 ppm 钟差在 30 s 窗内
-  误差 ≤15 ppm；网络到达抖动不进入观测；钳位 ±`RATE_FEEDFORWARD_MAX`；
-  `reset()` 后重新起算；设备帧跳变超过 `RATE_JUMP_MAX_SAMPLES` 时旧窗口作废；
 - 调度节流：`ring_ms >= DECODE_LIMIT_MS` 时不生产；`ring_ms <= PLC_LEAD_MS` 才补 PLC；
   阈值序 `PLC_LEAD_MS < DECODE_LIMIT_MS < WATER_TARGET_MS`；
 - 重采样器：48k→48k 与 48k→44.1k 的输出帧数正确、跨块相位连续、DC 精确通过、
-  块边界无台阶、12 kHz 幅度波动 <0.1 dB、比率钳位；
+  块边界无台阶、12 kHz 幅度波动 <0.1 dB、比率钳位；截止/抽头按最坏比率动态扩展
+  （44.1→48 为 48 抽头、48→44.1 为 54、96→48 为 96、192→48 为 194、384→48 为 386，历史长度随表动态），
+  降采样截止按 `0.5 / max(1, worst_ratio)` 量化；`max_output_frames(frames)` 给出按次紧上界
+  （仅 `frames <= MAX_INPUT_FRAMES(4096)` 时不超过 `MAX_OUTPUT_FRAMES`）；
+- JNI 句柄：类型化全局注册表分配单调正 `jlong` ID（非零、不复用），按类型校验；0/负/过期/错类型句柄安全返回默认值；
+  destroy 原子摘除且幂等，在途调用持 `Arc`；`ConnectPayload/ConnectAckPayload.encode` 非法返回 null；
+  `read_device_id` 要求精确 8 字节；JNI 入口按协议上限先拒绝超长输入；
 - 水位边界：`ring_ms` 在 `PLC_LEAD_MS` 上下切 PLC/正常、在 `DECODE_LIMIT_MS` 上下切生产/暂停；
   设备缓冲为 10/20/30/50 ms 时 PLC 仍由 PCM 环触发。
 
 **Opus**
 
-- 10 ms 解码返回 480 采样；
-- PLC 每次返回 480 采样；
+- 10 ms 解码返回 480 采样；解码输出缓冲只给 480 样本，非 480 帧（2.5/5/20/40 ms）在调用前拒绝；
+- PLC 每次返回 480 采样；`decode_fec` 只交一帧容量，无 LBRR/上一包 CELT-only 时不计 FEC；`decode`/`decode_fec` 失败或 PLC 后上一包模式记未知，保守不计 FEC，直到下一次成功解码恢复；
 - 超过 1275 字节的包被拒绝；
-- DTX 1–2 字节包可解码。
+- DTX 1–2 字节包可解码并正常占号。
 
 ### 11.2 跨端一致性
 
 v1.5.0 起协议只有一份实现（Rust，见 [ARCHITECTURE.md](ARCHITECTURE.md)「协议单一实现」）：Kotlin 通过 JNI
 调用同一份代码，不再存在"两份实现跑偏"。一致性由三道闸门看守：
 
-- `Udp2CalProtocolTest`（57 例）在桌面 JVM 上加载 `udp2cal_protocol.dll`，与 Android 真机跑的是
-  **同一份机器码**：字节向量、回绕、边界全部照旧；
+- `Udp2CalProtocolTest`（当前 65 例）在桌面 JVM 上加载 `udp2cal_protocol.dll`，与 Android 真机跑的是
+  **同一份机器码**：字节向量、回绕、边界、JNI 句柄安全与参数校验全部覆盖；
 - `nativeConstantsMatchKotlinConstants` / `nativeRealConstantsMatchKotlinConstants`：Rust 导出的
-  46 个整数常量与 7 个浮点常量必须与 Kotlin 的 `const val` 逐项相等（Kotlin 常量仅为编译期需要）；
+  57 个整数常量与 7 个浮点常量必须与 Kotlin 的 `const val` 逐项相等（Kotlin 常量仅为编译期需要）；
 - 附录 B 的十六进制向量仍是跨版本（v3 各实现）的互通基准：换实现、换语言时以它为准。
+
+测试数量（当前代码树，离线运行）：`protocol/` `cargo test` 默认 126 项、`--features jni` 139 项；
+Windows `cargo test` 170 单测 + 2 集成；Android `:app:testDebugUnitTest` 193 项；Python `scripts/tests` 175 项；
+`scripts/wifitest/test_app.py` 28 项；`tools/probe` `cargo test` 13 项。
 
 ### 11.3 集成测试
 
@@ -1583,6 +1652,7 @@ FEC 的超限保护（码率上限 512 kbps，最坏情况 640 + 冗余仍远低
    此时在对应端的“预期延迟”里重定目标（§7.10.1）；Windows 也可用
    `UDP2CAL_WATER_TARGET_MS`（仅注册表未设置时生效）。
 4. **干净断代**：v2/v3 不能互通，发布时必须同时升级两端（见第二章）。
+5. **已知安全残留风险（v3 不修复）**：CONNECT 无认证且源地址可伪造。同网段攻击者可伪造单播源 IP（及端口）发送合法 CONNECT，使 Windows 在 Ready 状态下建立绑定并把环回音频 RTP 发往任意单播 `IP:port`（反射/信息泄露）。当前缓解为 CONNECT 参数变更限流（突发 4、稳定 2/s）、重启请求合并队列与绑定代号、单播源校验、发现限流/输入校验、4.5 s 无 CONNECT 超时释放；彻底修复需要协议 v4 的带 cookie/认证握手（不在本次协议线格式范围内）。
 
 ---
 
@@ -1591,19 +1661,20 @@ FEC 的超限保护（码率上限 512 kbps，最坏情况 640 + 冗余仍远低
 v3 的安全模型与 v2 相同，仅适用于可信局域网：
 
 - 控制包和 RTP 均为明文；
-- `device_id` 和 SSRC 不是密码学凭据；
-- 源地址/SSRC 校验只能降低误连和普通串流风险；
-- Windows 端没有本机确认或配对机制：Ready 时任何能发送合法 CONNECT 的局域网主机都可直接建立绑定，成为绑定设备并可收到反向音频；`device_id` 在发现与连接中明文传输，**不是凭据**；
-- 占用期间对异设备 CONNECT 的静默忽略只防抢占现有会话，不验证对方身份；同设备端点迁移校验只比较 `(device_id, 源端点)`，源地址可被伪造；
+- `device_id` 和 SSRC 不是密码学凭据，且随 `DISCOVER_REPLY` 明文发送；
+- 源地址/SSRC 校验只能降低误连和普通串流风险；非单播源、未指定/广播/组播及 IPv4-mapped 源会被直接拒绝；
+- Windows 端没有本机确认或配对机制：Ready 时任何能发送合法 CONNECT 的局域网主机都可直接建立绑定，成为绑定设备并可收到反向音频；
+- 占用期间对异设备 CONNECT 的静默忽略只防抢占现有会话，不验证对方身份；同设备 CONNECT 必须同时匹配 `device_id` 与源 IP+端口，源 IP+端口不匹配的同设备 CONNECT 直接丢弃（不再因 `device_id` 碰撞回复 `CONNECT_ACK`）。但源地址可被伪造，因此这不是认证；
+- **残留风险（已知、本版不修复）**：伪造绑定源 IP+端口的无认证 CONNECT 在 Ready 状态可触发绑定，使 Windows 把环回音频 RTP 发往攻击者指定的单播 IP:port（UDP 反射/音频内容泄露）；占用期也可被同源伪造保活。缓解措施见 §5.4/§5.6/§11.5，不能根治；
 - 不防御同网段主动注入、窃听、重放、DoS；
-- 不实现 SRTP、DTLS、认证或密钥交换。
+- 不实现 SRTP、DTLS、认证或密钥交换；彻底修复需协议 v4 的带 cookie/认证握手与密钥派生。
 
 部署建议：
 
 - 仅在可信 Wi-Fi/有线局域网使用；
 - Windows 防火墙只放行必要的 UDP 端口；
 - 不要在公共 Wi-Fi、咖啡馆、宿舍共享网络等不可信环境使用；
-- 后续若需公网/不可信网络，必须引入 SRTP/DTLS 或受控中继，不属于 v3。
+- 后续若需公网/不可信网络，必须引入 SRTP/DTLS、认证会话或受控中继，不属于 v3。
 
 ---
 

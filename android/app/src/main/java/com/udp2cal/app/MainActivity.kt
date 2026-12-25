@@ -207,9 +207,12 @@ class MainActivity : ComponentActivity() {
                                     onBack = { showOpusSettings = false },
                                     service = serviceState.value,
                                     onLanguageChanged = { tag ->
-                                        Prefs.language = tag
-                                        captureService?.refreshNotification()
-                                        recreate()
+                                        // 同语言不重建 Activity；滑块已改为松手提交一次
+                                        if (tag != Prefs.language) {
+                                            Prefs.language = tag
+                                            captureService?.refreshNotification()
+                                            recreate()
+                                        }
                                     }
                                 )
                             } else {

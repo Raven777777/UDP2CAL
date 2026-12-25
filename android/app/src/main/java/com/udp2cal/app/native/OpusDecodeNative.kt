@@ -10,7 +10,8 @@ object OpusDecodeNative {
 
     /**
      * 解码 Opus 包为 PCM
-     * @return 解码出的采样数，或 -1 失败
+     * @return 解码出的交错采样数，或 -1 失败（含帧长不是恰好一帧 10 ms；
+     *         帧长不匹配时 libopus 解码器状态可能已推进，调用方按丢包处理退回 PLC）
      */
     external fun decoderDecode(
         handle: Long, opusData: ByteArray, offset: Int, length: Int,

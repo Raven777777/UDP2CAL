@@ -38,7 +38,8 @@ class OpusDecoder(val sampleRateHz: Int = Udp2CalProtocol.OPUS_SAMPLE_RATE, val 
 
     /**
      * 解码一个 10 ms Opus 包。
-     * @return 解码出的交错采样数，或 -1（失败按丢包处理）
+     * @return 解码出的交错采样数，或 -1（失败/帧长不匹配按丢包处理；
+     *         帧长不匹配时解码器状态可能已推进，调用方随后用 PLC 补齐时间线）
      */
     @Synchronized
     fun decode(data: ByteArray, offset: Int, length: Int, pcmOut: ShortArray): Int {

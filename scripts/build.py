@@ -58,6 +58,7 @@ class Ctx:
         self.java_home = None
         self.sdk_dir = None
         self.adb_path = None
+        self.locked = None
         self.__dict__.update(kwargs)
 
 
@@ -78,10 +79,10 @@ def _check_projects(logger) -> int:
             logger.warn("{} 缺少 gradle/wrapper".format(project.name))
             problems += 1
         sdk_dir_value = deps.read_sdk_dir(project)
-        if sdk_dir_value is None:
+        if not sdk_dir_value:
             logger.warn("{} local.properties 未设置 sdk.dir".format(project.name))
             problems += 1
-        elif not Path(sdk_dir_value).is_dir():
+        elif not envmod.is_valid_sdk(deps.resolve_sdk_path(project, sdk_dir_value)):
             logger.warn("{} local.properties 的 sdk.dir 无效: {}".format(project.name, sdk_dir_value))
             problems += 1
         else:
@@ -106,6 +107,7 @@ def doctor(args) -> int:
     tool_problems = 0
     sdk_component_problems = 0
     rust_target_problems = 0
+    fix_problems = 0
 
     logger.section("JDK（受支持区间 {}-{}）".format(config.JDK_MIN_MAJOR, config.JDK_MAX_MAJOR))
     javas = envmod.detect_javas()
@@ -166,8 +168,7 @@ def doctor(args) -> int:
 
     cmake_path, cmake_version = envmod.detect_cmake()
     if cmake_path:
-        version_parts = tuple(int(part) for part in cmake_version.split(".") if part.isdigit())
-        if len(version_parts) < 2 or version_parts < (3, 22):
+        if not envmod.cmake_version_supported(cmake_version):
             logger.error("CMake {} 不满足版本要求（需要 3.22+）".format(cmake_version or "版本未知"))
             tool_problems += 1
         else:
@@ -201,17 +202,20 @@ def doctor(args) -> int:
 
     if getattr(args, "fix", False):
         logger.section("自动修复")
+        proxy = proxymod.resolve(getattr(args, "proxy", "direct"), logger)
         if opus_state is not True:
-            opus_problems = 0 if opusmod.ensure(logger, proxymod.resolve("auto", logger)) else 1
+            opus_problems = 0 if opusmod.ensure(logger, proxy) else 1
+        tool_env = runner.clean_env()
+        proxymod.apply_env(tool_env, proxy)
+        if chosen:
+            tool_env["JAVA_HOME"] = str(chosen.home)
+            tool_env = runner.prepend_path(tool_env, chosen.home / "bin")
+            if proxy is not None:
+                # sdkmanager 也是 Java 程序，需要与 Gradle 相同的代理 JVM 参数
+                tool_env["JAVA_TOOL_OPTIONS"] = " ".join(proxymod.jvm_args(proxy))
         if not sdks:
             logger.error("缺少 SDK，无法修复 local.properties")
         else:
-            tool_env = None
-            if chosen:
-                tool_env = runner.prepend_path(
-                    runner.clean_env({"JAVA_HOME": str(chosen.home)}),
-                    chosen.home / "bin",
-                )
             sdk_component_problems = 0
             for key, target in config.ANDROID_TARGETS.items():
                 project = Path(target["dir"])
@@ -220,14 +224,16 @@ def doctor(args) -> int:
                 deps.ensure_gradle_wrapper(project, logger)
                 # 与 build 一致：Gradle 会读 local.properties，组件与属性文件必须是同一个 SDK
                 sdk = deps.resolve_sdk(project, sdks[0], logger)
-                deps.ensure_local_properties(project, sdk, logger)
+                if not deps.ensure_local_properties(project, sdk, logger):
+                    logger.error("{} 自动修复 local.properties 失败".format(project.name))
+                    fix_problems += 1
                 deps.ensure_sdk_components(sdk, key, logger, env=tool_env)
                 sdk_component_problems += len(envmod.missing_components(sdk, key))
         if rust and rust.rustup:
             for triple in config.WINDOWS_TARGETS.values():
-                deps.ensure_rust_target(rust, triple, logger)
+                deps.ensure_rust_target(rust, triple, logger, env=tool_env)
             for triple in config.ANDROID_RUST_TARGETS.values():
-                deps.ensure_rust_target(rust, triple, logger)
+                deps.ensure_rust_target(rust, triple, logger, env=tool_env)
         # 修复后必须复检：否则摘要恒为"发现 N 项待处理"，与实际情况不符
         logger.section("修复后复检")
         project_problems = _check_projects(logger)
@@ -237,7 +243,7 @@ def doctor(args) -> int:
                 triple not in installed
                 for triple in (*config.WINDOWS_TARGETS.values(), *config.ANDROID_RUST_TARGETS.values())
             )
-        problems = tool_problems + sdk_component_problems + rust_target_problems + project_problems + opus_problems
+        problems = tool_problems + sdk_component_problems + rust_target_problems + project_problems + opus_problems + fix_problems
 
     logger.blank()
     if problems == 0:
@@ -260,6 +266,9 @@ def cmd_win(args) -> int:
     ctx.arch = "x86" if getattr(args, "x86", False) else "x64"
     ctx.win_type = "Debug" if getattr(args, "debug", False) else "Release"
     ctx.upx = True if getattr(args, "upx", False) else False
+    no_locked = getattr(args, "no_locked", None)
+    # 未指定时留给 windows_build 按 windows/Cargo.lock 是否存在决定
+    ctx.locked = False if no_locked else None
     try:
         return winmod.build(ctx, logger)
     finally:
@@ -512,6 +521,12 @@ def build_parser() -> argparse.ArgumentParser:
     win_arch.add_argument("--x64", action="store_true", help="64 位 x86_64（默认）")
     win_arch.add_argument("--x86", action="store_true", help="32 位 i686")
     p_win.add_argument("--upx", action="store_true", help="使用 UPX 压缩（仅 Release）")
+    p_win.add_argument(
+        "--no-locked",
+        action="store_true",
+        default=None,
+        help="不向 cargo 传 --locked（默认在存在 Cargo.lock 时锁定依赖版本）",
+    )
     add_common(p_win)
     p_win.set_defaults(func=cmd_win)
 
@@ -550,6 +565,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--java-home", help="指定 JDK 目录")
     p_doctor.add_argument("--sdk-dir", help="指定 Android SDK 目录")
     p_doctor.add_argument("--adb", help="指定 adb.exe 路径")
+    p_doctor.add_argument(
+        "--proxy",
+        default="direct",
+        metavar="MODE",
+        help="--fix 时 sdkmanager/rustup/opus 使用的代理策略: direct(默认) | auto | host:port",
+    )
+    p_doctor.add_argument(
+        "--mirror",
+        default="auto",
+        choices=("auto", "force", "off"),
+        help="镜像策略（与构建命令保持参数一致；doctor 不执行 Gradle/Cargo 构建）",
+    )
     p_doctor.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS)
     p_doctor.set_defaults(func=doctor)
 

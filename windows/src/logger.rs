@@ -57,7 +57,10 @@ impl LogFile {
             // 触发轮转，文件便无上限地长下去——与模块承诺的 2 MiB 上限相惖。
             // 退一步：原地截断（内容本来也转不出去，保留一半旧日志没有意义）。
             // 连截断都失败才保留计数，让下一次写入再试一次。
-            eprintln!("[{}] [Logger] 轮转失败，原地截断日志", timestamp());
+            // 不能用 eprintln!：GUI 子系统/控制台句柄无效时写 stderr 会失败，
+            // std 的 print 宏对写入失败会 panic（panic hook 内会再次 panic abort）。
+            let msg = format!("[{}] [Logger] 轮转失败，原地截断日志\n", timestamp());
+            write_stderr(&msg);
             self.truncate_in_place();
         }
         if self.file.write_all(line.as_bytes()).is_ok() {
@@ -134,9 +137,10 @@ pub fn init() {
 
     // 启动时文件已超限：直接轮转，避免把上一轮日志和新会话混在一个文件里
     if let Ok(meta) = std::fs::metadata(&path)
-        && meta.len() > MAX_BYTES {
-            let _ = std::fs::rename(&path, base.join(ROTATED_NAME));
-        }
+        && meta.len() > MAX_BYTES
+    {
+        let _ = std::fs::rename(&path, base.join(ROTATED_NAME));
+    }
 
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
         let banner = format!(
@@ -165,6 +169,13 @@ pub fn path() -> Option<&'static PathBuf> {
     LOG_PATH.get()
 }
 
+/// 发布版/双击启动时进程没有控制台，stderr 句柄可能无效或写入失败。
+/// `eprint!`/`eprintln!` 在写入失败时会 panic（panic hook 内还会再次 panic
+/// 导致 abort），因此所有旁路输出都必须走这里，忽略写入错误。
+fn write_stderr(line: &str) {
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
 /// 写入一行日志。任意线程可调用。
 ///
 /// Release 构建下为空操作（连时间戳与字符串格式化都跳过）；正常情况下
@@ -174,16 +185,17 @@ pub fn write_line(args: std::fmt::Arguments<'_>) {
         return;
     }
     let line = format!("[{}] {}\n", timestamp(), args);
-    // 开发期（从命令行启动）仍输出到 stderr；release 下句柄无效，write 会被忽略
-    eprint!("{line}");
 
-    let Some(lock) = LOG.get() else { return };
-    // 锁中毒也要继续写：日志丢了比锁丢了更糟
-    let mut log = match lock.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    log.append(&line);
+    if let Some(lock) = LOG.get() {
+        // 锁中毒也要继续写：日志丢了比锁丢了更糟
+        let mut log = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        log.append(&line);
+    }
+    // 先落文件再旁路 stderr：开发期从命令行启动仍能直接看到，GUI 下写失败被忽略
+    write_stderr(&line);
 }
 
 /// 安装 panic hook：把 panic 的线程名/位置/信息（及可用时的 backtrace）落盘。
@@ -220,11 +232,13 @@ pub fn install_panic_hook() {
             msg,
             bt
         );
-        eprint!("{line}");
-        let Some(lock) = LOG.get() else { return };
-        if let Ok(mut log) = lock.try_lock() {
+        if let Some(lock) = LOG.get()
+            && let Ok(mut log) = lock.try_lock()
+        {
             log.append(&line);
         }
+        // 锁定失败或文件未初始化时仍尽量旁路输出；写入失败绝不能 panic
+        write_stderr(&line);
     }));
 }
 

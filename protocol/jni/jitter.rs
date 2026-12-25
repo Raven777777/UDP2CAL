@@ -25,11 +25,17 @@ fn with_scratch<R>(g: &mut JbInner, f: impl FnOnce(&mut JitterBuffer, &mut Vec<u
     result
 }
 
-unsafe fn jb_ref(h: Handle) -> Option<&'static JbHandle> {
-    if h == 0 {
-        return None;
+fn jb_ref(h: Handle) -> Option<Arc<JbHandle>> {
+    lookup_handle(h)
+}
+
+/// Java `byte[]` 的当前长度；null/负值视为 0（调用方据此拒绝过小缓冲）。
+unsafe fn jbyte_array_len(env: Env, arr: jbyteArray) -> usize {
+    if arr.is_null() {
+        return 0;
     }
-    (h as *const JbHandle).as_ref()
+    let n = (fns(env).GetArrayLength)(env, arr);
+    if n < 0 { 0 } else { n as usize }
 }
 
 // ═══════════════════════ JitterBuffer ═══════════════════════
@@ -39,16 +45,13 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbCreat
     _env: Env,
     _this: jobject,
 ) -> Handle {
-    let handle = Box::new(JbHandle {
+    register_handle(JbHandle {
         inner: Mutex::new(JbInner {
             jb: JitterBuffer::new(),
             scratch: vec![0u8; OPUS_MAX_PAYLOAD],
             pulled_len: 0,
         }),
-    });
-    // SAFETY: `Box::into_raw` 把所有权交给 Kotlin 侧（见模块头部 unsafe
-    // 契约第 3 条）；此后 Rust 侧不再持有该指针。
-    Box::into_raw(handle) as Handle
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -57,11 +60,8 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbDestr
     _this: jobject,
     h: Handle,
 ) {
-    if h != 0 {
-        // SAFETY: `h` 必须来自 `jbCreate` 且未被释放过（Kotlin 侧 `close()` 保证
-        // 只调用一次）；`jlong` → `*mut JbHandle` 还原的是同一个分配。
-        drop(Box::from_raw(h as *mut JbHandle));
-    }
+    // 注册表原子摘除：重复/并发销毁只有第一次生效；错误类型不会误删别的对象
+    let _ = unregister_handle::<JbHandle>(h);
 }
 
 #[unsafe(no_mangle)]
@@ -123,6 +123,10 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbInser
     offset: jint,
     length: jint,
 ) -> jboolean {
+    // 协议上限：超长负载不可能被接纳，必须在 `read_bytes` 按 length 扩容前拒绝
+    if !len_within_limit(length, OPUS_MAX_PAYLOAD) {
+        return false;
+    }
     let handle = match jb_ref(h) {
         Some(x) => x,
         None => return false,
@@ -130,7 +134,7 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbInser
     let mut g = lock(&handle.inner);
     // 暂存区借出：同一结构字段的不可变/可变借用无法通过 `g.` 路径共存
     with_scratch(&mut g, |jb, scratch| {
-        if !read_bytes(env, buf, offset, length, scratch) {
+        if !read_bytes(env, buf, offset, length, OPUS_MAX_PAYLOAD, scratch) {
             return false;
         }
         let len = scratch.len();
@@ -145,21 +149,23 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbInser
     })
 }
 
-/// `jbPull` / `jbPullTrim` 的公共部分：加锁、借暂存区、`Pull → (code, len)`
-/// 映射，以及“帧已从缓冲取走、但写回 Java 数组失败”时降级成 PLC。
-unsafe fn jb_pull_common(
-    env: Env,
-    h: Handle,
-    out: jbyteArray,
+/// 不触碰 JNI 的拉取核心：**先按输出容量决定是否消费**，再执行 `op`。
+///
+/// 容量不足（`out_capacity < OPUS_MAX_PAYLOAD`）时直接返回 `WAIT`(0)，不改动
+/// `g` 的任何字段（播放游标、`pulled_len`、暂存区都不动），因此调用方之后换
+/// 足够大的 `out` 仍能取到这一帧。正常情况下容量预检保证 `write` 不会因数组
+/// 太小失败；若 JNI 写回仍异常失败，才退回 PLC 并记 `pulled_len = 0`。
+fn jb_pull_checked(
+    g: &mut JbInner,
+    out_capacity: usize,
     op: impl FnOnce(&mut JitterBuffer, &mut [u8]) -> Pull,
+    write: impl FnOnce(&[u8]) -> bool,
 ) -> jint {
-    let handle = match jb_ref(h) {
-        Some(x) => x,
-        None => return 0,
-    };
-    let mut g = lock(&handle.inner);
+    if out_capacity < OPUS_MAX_PAYLOAD {
+        return 0;
+    }
     g.pulled_len = 0;
-    let result = with_scratch(&mut g, |jb, scratch| op(jb, &mut scratch[..]));
+    let result = with_scratch(g, |jb, scratch| op(jb, &mut scratch[..]));
     let (code, len) = match result {
         Pull::Packet { len, .. } => (1, len),
         Pull::Plc { .. } => (2, 0),
@@ -170,7 +176,7 @@ unsafe fn jb_pull_common(
         return code;
     }
     g.pulled_len = len as jint;
-    if len > 0 && !write_bytes(env, out, 0, &g.scratch[..len]) {
+    if len > 0 && !write(&g.scratch[..len]) {
         // 帧已经从缓冲里取走了（游标已前进）：不能对外报 Wait（那会让上层
         // 以为没东西可播，而时间轴其实已经跳了一帧）。降级成 PLC，
         // 时间轴与声音都不缺，代价只是这一帧的载荷丢了。
@@ -180,7 +186,32 @@ unsafe fn jb_pull_common(
     code
 }
 
+/// `jbPull` / `jbPullTrim` 的公共部分：校验输出容量后加锁取帧。
+///
+/// `out` 必须至少 [`OPUS_MAX_PAYLOAD`] 字节：容量不足时返回 0（WAIT）且**不
+/// 消费**任何帧、不推进播放头，避免旧实现“先消费再发现写不下”永久丢帧。
+unsafe fn jb_pull_common(
+    env: Env,
+    h: Handle,
+    out: jbyteArray,
+    op: impl FnOnce(&mut JitterBuffer, &mut [u8]) -> Pull,
+) -> jint {
+    let handle = match jb_ref(h) {
+        Some(x) => x,
+        None => return 0,
+    };
+    let capacity = jbyte_array_len(env, out);
+    if capacity < OPUS_MAX_PAYLOAD {
+        return 0;
+    }
+    let mut g = lock(&handle.inner);
+    jb_pull_checked(&mut g, capacity, op, |data| write_bytes(env, out, 0, data))
+}
+
 /// 返回 `Pull` 的判别值（0=WAIT、1=PACKET、2=PLC、3=SILENCE）。
+///
+/// `out` 容量必须 ≥ [`OPUS_MAX_PAYLOAD`]，否则返回 WAIT 且不消费（见
+/// [`jb_pull_common`]）。
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbPull(
     env: Env,
@@ -197,9 +228,10 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbPull(
 
 /// 前瞻播放位上的包而**不消费**它（供 Opus 带内 FEC 重建丢帧使用）。
 ///
-/// 返回负载长度；`0` 表示播放位的包还没到（或句柄无效），调用方退回 PLC。
-/// 与 `jbPull` 的 `WAIT`(0) 同值但语义不同：本函数**不推进**任何游标，
-/// 也不会改变 `pulledLen`（它描述的是上一次 `jbPull` 的结果）。
+/// 返回负载长度；`0` 表示播放位的包还没到（或句柄无效 / `out` 容量不足），
+/// 调用方退回 PLC。与 `jbPull` 的 `WAIT`(0) 同值但语义不同：本函数**不推进**
+/// 任何游标，也不会改变 `pulledLen`（它描述的是上一次 `jbPull` 的结果）。
+/// `out` 必须至少 [`OPUS_MAX_PAYLOAD`] 字节。
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbPeek(
     env: Env,
@@ -211,6 +243,9 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbPeek(
         Some(x) => x,
         None => return 0,
     };
+    if jbyte_array_len(env, out) < OPUS_MAX_PAYLOAD {
+        return 0;
+    }
     let mut g = lock(&handle.inner);
     let len = match with_scratch(&mut g, |jb, scratch| jb.peek_current(&mut scratch[..])) {
         Some(n) => n,
@@ -222,6 +257,8 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbPeek(
 
 /// 阶跃裁剪：按播放顺序取一帧，调用方必须**解码后丢弃 PCM**，
 /// 让有状态 Opus 解码器跟住发送端。返回判别值同 `jbPull`。
+///
+/// `out` 容量必须 ≥ [`OPUS_MAX_PAYLOAD`]，否则返回 WAIT 且不消费。
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbPullTrim(
     env: Env,
@@ -368,6 +405,85 @@ pub unsafe extern "system" fn Java_com_udp2cal_app_native_ProtocolNative_jbLastR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inner() -> JbInner {
+        JbInner {
+            jb: JitterBuffer::new(),
+            scratch: vec![0u8; OPUS_MAX_PAYLOAD],
+            pulled_len: 0,
+        }
+    }
+
+    fn insert(g: &mut JbInner, seq: u16, ts: u32, marker: bool, payload: &[u8]) {
+        let pkt = RtpPacket {
+            marker,
+            seq,
+            timestamp: ts,
+            ssrc: 0x1122_3344,
+            payload,
+        };
+        let _ = g.jb.insert(&pkt);
+    }
+
+    /// 输出数组容量不足时必须在**消费之前**拒绝：不丢帧、不推进播放头、
+    /// 不改 `pulled_len`；换成足够大的缓冲后仍取到真实包。
+    #[test]
+    fn short_output_rejected_before_consuming() {
+        let mut g = inner();
+        insert(&mut g, 100, 4800, true, &[0x11]);
+        insert(&mut g, 101, 5280, false, &[0x22, 0x23]);
+        insert(&mut g, 102, 5760, false, &[0x33, 0x34, 0x35]);
+
+        // 预缓冲到 3 帧后应可起播；先记录基准状态
+        g.pulled_len = 7; // 哨兵：拒绝路径不得改动它
+        let seq0 = g.jb.next_seq();
+        let ts0 = g.jb.next_ts();
+        let mut wrote = false;
+        let code = jb_pull_checked(
+            &mut g,
+            OPUS_MAX_PAYLOAD - 1,
+            |jb, buf| jb.pull(0, 40, buf),
+            |_| {
+                wrote = true;
+                false
+            },
+        );
+        assert_eq!(code, 0, "容量不足应返回 WAIT");
+        assert!(!wrote, "容量不足不得写输出");
+        assert_eq!(g.pulled_len, 7, "拒绝路径不得改 pulled_len");
+        assert_eq!(g.jb.next_seq(), seq0, "不得推进播放头");
+        assert_eq!(g.jb.next_ts(), ts0);
+
+        // 换成足够大的输出缓冲：第一帧真实载荷仍在
+        let mut got = Vec::new();
+        let code = jb_pull_checked(
+            &mut g,
+            OPUS_MAX_PAYLOAD,
+            |jb, buf| jb.pull(0, 40, buf),
+            |data| {
+                got.extend_from_slice(data);
+                true
+            },
+        );
+        assert_eq!(code, 1, "足够容量应返回 PACKET");
+        assert_eq!(got, vec![0x11]);
+        assert_eq!(g.pulled_len, 1);
+
+        // 下一帧也没丢（VBR 变长 2 字节）
+        got.clear();
+        let code = jb_pull_checked(
+            &mut g,
+            OPUS_MAX_PAYLOAD,
+            |jb, buf| jb.pull(0, 40, buf),
+            |data| {
+                got.extend_from_slice(data);
+                true
+            },
+        );
+        assert_eq!(code, 1);
+        assert_eq!(got, vec![0x22, 0x23]);
+        assert_eq!(g.pulled_len, 2);
+    }
 
     /// 复用缓冲的尺寸必须与 `OPUS_MAX_PAYLOAD` 恰好一致：偏小会把可播帧当
     /// `Wait`，偏大会让一次超大 insert 永久抬高该句柄的常驻内存。

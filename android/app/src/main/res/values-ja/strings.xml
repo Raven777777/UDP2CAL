@@ -71,7 +71,7 @@
     <string name="settings_mic_source">マイク音源 (Mic Source)</string>
     <string name="settings_bandwidth">音声帯域幅 (Bandwidth)</string>
     <string name="settings_bitrate">ビットレート (Bitrate)</string>
-    <string name="settings_dtx">DTX (無音時に送信しない)</string>
+    <string name="settings_dtx">DTX (無音時は圧縮された無音フレームを送信)</string>
     <string name="settings_vbr">VBR (可変ビットレート)</string>
     <string name="settings_vbr_constraint">VBR ビットレート制約</string>
     <string name="settings_fec_section">前方誤り訂正とパケットロス耐性</string>

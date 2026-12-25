@@ -5,6 +5,52 @@
 
 ---
 
+## 未发布 — 2026-12-25 · 全仓审计修复与安全/健壮性加固
+
+本轮为全仓审计后的统一修复（未改变协议版本，仍为 v3；不兼容旧行为之处已在协议规范同步）。
+
+### 协议与同步
+
+- 抖动缓冲尾部洞 hold 引入 `HoldState::Active{left,credit}`/`TimedOut{credit}`：保留已输出 hold 帧计数，恢复时按 `min(credit,gap_frames)` 抵扣时间线并失效被跳过槽位，跳过 hold 后落在真实包上直接消费，`pull_trim` 每推进一帧消耗一帧 credit；重同步阈值改为样本精确比较（`RESYNC_GAP_SAMPLES=9600`，严格 `>`）；`water_ms()` 在未 started/刚 reset 时返回 0；`seq_realign` 仅统计真实断点；`StepAbsorber` 限额分支不清 `over_since`，`take_limited_log()` 按 60 s 节流；阶跃裁剪两端增加欠载/PLC 后 1500 ms 恢复期门控。
+- 漂移限速按真实 `dt_ms/FRAME_MS` 缩放（去掉 `max(1.0)`）；设备钟估计器新增 `RATE_OBS_GAP_RESET_S=3.0`，观测间隔超 3 s 整窗 reset 并重建基准。
+- 重采样器 `RESAMPLE_CUTOFF=0.5`、`RESAMPLE_BETA=6.0`，抽头按最坏比率动态扩展（44.1→48 48 抽头、48→44.1 54、96→48 96、192→48 194、384→48 386 等），降采样截止按最坏比率量化；`max_output_frames(frames)` 按次紧上界，JNI `rsProcess` 校验 `frames<=4096` 并按本次帧数计算容量。
+- JNI 句柄改为类型化全局注册表（单调正 `jlong` ID、非零不复用、按类型校验；destroy 原子摘除幂等，在途持 `Arc`）；Kotlin `close()` 用 `AtomicLong.getAndSet(0)`；读入口按协议上限先拒绝后分配；`read_device_id` 要求精确 8 字节；`ConnectPayload/ConnectAckPayload.encode()` 返回 `ByteArray?` 并复用 `validate()`；`jbPull/pullTrim/peek` 要求输出 ≥1275，不足返回 WAIT/0 不消费。
+- DTX 口径统一为“libopus 静音返回 1–2 字节精简静音帧，按正常 RTP 发送并占号；编码返回 0 或策略不发才不占号”；Android 设置 `fec=2` 哨兵在 `opus_jni.c` 的 `normalize_fec_config` 归一化后传 `OPUS_SET_INBAND_FEC`。
+
+### Windows 接收端 / 控制面 / 发现 / 防火墙
+
+- 解码：`decode/conceal/decode_fec` 输出只给 480 样本；调用前校验帧样本数恰 480（拒绝 2.5/5/20/40 ms）；`ring_ms`/`pipe_ms` 改用 `frames_to_ms_ceil` 向上取整；`WaterSnapshot` 在 `jb.pull` 前同一时刻取快照；设备延迟改“写入后”口径（`buffered_before + need_frames + stream_latency`），`audible = played_after - device_latency_post`，`LATENCY_MS = now - arrival(audible_ts)` 不再叠加 `DEVICE_LATENCY_MS`，无采样时跳过 `LATENCY_MS` 更新保持旧值；设备时钟采样 seqlock 成对发布；FEC 前瞻/trim 解码移出 jitter 锁，trim 解码失败补 `conceal`；`Pull::Wait` 兜底轮询 4→20 ms；`underrun` 仅活跃播放时累计；`FEC_FRAMES` 仅统计真实 LBRR 且解码成功、上一包非 CELT-only 的帧；`decode` 失败、`decode_fec` 失败或 PLC 之后上一包模式记为未知，保守不计 FEC，直到下一次成功解码恢复。
+- 发送：`next_slot_after_send` 仅当发送完成跨过整周期（`completed > slot + gap`）才重锚，否则保持 10 ms 网格；`PendingDiscontinuities` 按帧边界兑现 `DATA_DISCONTINUITY`（静音段同样记录）；`LoopbackCapture` 在 `SetEventHandle` 失败时用无 `EVENTCALLBACK` flags 重建 client；采集侧 `endpoint_switch_detected`/连续读错不重置 `last_frame_at`；`ReverseSender::stop` 2.5 s 有界等待后分离、`Drop` 仅置取消标志不 join；`RestartQueue` 合并最新重启请求并以 `generation/restart_epoch` 丢弃过期任务，仅 `worker_active` 为真时 `pending` 才算在途，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 识别并重新调度；`stop_before_generation` 区分新会话；CONNECT 参数变更限流（突发 4、稳定 2/s，超限整包丢弃），不变保活不限流；非单播/端口 0 源拒绝，反向目标由同一单播源派生。
+- 发现：移除 Windows 周期 `DISCOVER_REPLY` 广播线程，仅保留 44043 常驻监听单播应答；处理顺序改为源校验→控制头→请求校验→running/Busy→按源令牌（1024 项/TTL 5 s/表满淘汰最旧，去 30 s 周期清理）→全进程 64 次/秒上限；Android 校验回复源端口 44043 与设备 ID 非零；底栏 `footer.broadcasting` 改名 `footer.discoverable`（可被发现）。
+- 接收循环：主/发现 UDP 接收缓冲 65535；`classify_udp_recv_error`（EMSGSIZE/中断不睡、CONNRESET 10 ms、其它 50 ms）；500 ms `StatusUpdate` 覆盖所有路径，仅 accepted/reset RTP 唤醒解码线程，无包推 0 码率/当前电平。
+- 控制面/启动：音频初始化 3 s 超时 `Pending→DeviceFailed` 原子 CAS（不覆盖 Ready）；单实例 `ERROR_ACCESS_DENIED` 按已有实例唤醒且判定在 logger/i18n 之前；防火墙检查/添加/恢复移到 UI 外（`spawn_offline`+`FirewallGate`+`FIREWALL_LOCK`，pending 锁输入、12 s 超时、保留托盘降级告警、拆分 `PersistentNotices`）；`firewall::rule_matches` 补 `remote_ports` 不限与 `service` 为空，增删前快照回滚并 `verify_added_rule` 复核；`Config::save` 事务回滚；`set_auto_start` 用 `create_subkey` 后更新内存；`listen_ip` 经 `sanitize_listen_ip`（先判 IP 字面量：合法 IPv6 最长 45 字符含内嵌 IPv4 不受主机名限制；仅非 IP 才套 ≤40 字符多段 `[A-Za-z0-9-]` 主机名限制，非法回退 `0.0.0.0`）；设备 ID 兼容 REG_QWORD/DWORD/BIG_ENDIAN/BINARY(8)/SZ/EXPAND_SZ 并回退文件 `%LOCALAPPDATA%\UDP2CAL\device_id`（通用字符串仅 `0x` 前缀或含 `a-f/A-F` 按 hex，16 位纯数字仍按十进制；回退文件严格 16 位 hex）。
+- 防火墙超时/提示合并：`firewall.rs` 所有 `netsh` 调用有界执行（`NETSH_TIMEOUT=6 s`，每 25 ms `try_wait`，超时 kill+wait 返回 `error.firewall_timeout`）；后台等 `FIREWALL_LOCK` 改 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending），超时返回 `FirewallOutcome::Busy`（Start 清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 可重试；启动路径返回 `error.firewall_timeout` 写入持续告警）；持锁 `add_firewall_rule` 返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期最多一次收敛到当前有效端口/回退旧端口。新增 `NoticeContent::Combined`（按当前语言渲染，同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 合并保留，Info 不覆盖未解决 Error），`persist_config` 成功定向清 `notice.config_save_failed`，`finish_start`/`PortChangeFailed`/`start_interrupted`/`start_timeout` 均走合并写入。三语移除未使用的旧托盘合并提示键（保留 `notice.firewall_and_tray_failed`）、新增 `error.firewall_timeout`；`tray.rs` 注释改为“Android 首页 → 采集设置”。
+- UI：窗口 320×290/内容区 292×262、提示区固定 2 行 26px 可滚动（4+4 px 滚动条、文字 284px）、各字号与宽度表测试；新增 `notice.applying_firewall/start_timeout/start_interrupted/firewall_and_tray_failed/firewall_and_config_save_failed` 与 `error.firewall_timeout`；连接态改由 `p2p.is_busy()` 驱动；`UDP2CAL_AUTOSTART=1` 直接运行；`LATENCY_MS` 口径与 `diag.rs` 注释同步。
+
+### Android
+
+- 反向链路：`reverseUnavailable` 自愈状态（不写全局 `errorRes`），2 s 冷却重建/重启；解码帧长不符返回 -1 按 PLC；`ReverseLink` 停机 join 纳入 `jobs()`，`DeferredStopper` 排空；阶跃裁剪增加 1500 ms 欠载恢复门控；新增进程级共享 `AudioRouteController`（活跃 owner 引用计数、仅首个语音 owner 捕获应用外原始 `AudioManager.mode`/speakerphone 基线、后续复用基线、仅最后 owner 释放且当前路由仍等于控制器最后设置值才恢复），`AudioPlayer` 不再各自保存/恢复全局路由快照，旧 play 协程延后 `stop()` 只释放自身 owner，不破坏新会话 `VOICE_COMMUNICATION`/听筒/AEC 路由且不残留 `IN_COMMUNICATION`。
+- 生命周期/并发：`ForegroundGate`/`ShutdownGate`/`createSupervisedScope`/`guardedLoop`/`stopExecutor`/`WifiRecoveryState`（parked、500 ms→5 s 退避、仅新 onAvailable 立即重试）/`SenderSessionGuard`/`resolveHostBlocking` 3 s 可中断/`TxFrameState`/`connectOpusFlags`/`buildConnectPayloadFor`/`AudioPlayer` 创建即 `play()` 与播放头回绕纯函数/`HomeNoticeState` 3 s 通知与显式重试/`normalizeTargetPortInput` 失焦回写/`Prefs` 统一钳制/`AppLocale` 缓存/`SettingSwitchRow` 整行/语言滑块松手单次提交/`onStartCommand` 失败回滚；`requestLinkRestartLocked` 把重启决策、`pendingRestart`/`restartPending` 写入、取消 `captureJob`、取消恢复退避定时器放入同一 `lifecycleLock` 临界区，锁内若 `captureJob == null && hasNewCapture && activeParams != null` 直接 `doStartCapture`，`cancelRecoveryRetryLocked` 仅在确实排队或直接启动后调用，`onWifiLost` 保留 `PARK_WAIT`；`MainActivity` 用 `startService`，`ForegroundGate.onStartCommand` 在会话已结束/被撤销时直接 `Ended`、不调用 `startForeground`，由 `runServiceStartCommand` 执行 `stopSelf(startId)`（未来若改用 `startForegroundService` 须先满足 5 s 契约再停）；`ReverseLink` 新增 `sessionLock`（锁序 `sessionLock → linkLock`），`startSession` 代次递增与 `stop(expectedGeneration)` 的“代次校验+取消 playJob+清缓冲+状态”同临界区，`applyRemoteSsrc`/`resetSession` 捕获进入时代次，代次变化则丢弃后续动作。
+- JNI：`opus_jni.c` ctl 返回值逐个检查（DRED OFF 容忍 `OPUS_UNIMPLEMENTED`）、null 参数检查、`normalize_fec_config`、解码器帧长不符 -1；三语 `settings_dtx` 文案改为“静音时发送精简静音帧”。
+- 默认参数：编码复杂度 3、码率 128 kbps（见同日本轮“Android 设置界面精简与默认编码参数调整”记录）。
+
+### 构建 / 工具链
+
+- `build.bat win` 默认在 `windows/Cargo.lock` 存在时传 `--locked`（`--no-locked` 关闭）；显式清除外部 `CARGO_TARGET_DIR`；`--java-home/--sdk-dir` 支持相对路径，`local.properties` `sdk.dir` 绝对化并合并重复键，空/纯空白 `sdk.dir` 视为缺失（`read_sdk_dir` 归一为 `None`），`_check_projects` 用 `is_valid_sdk` 判定；`--proxy` 默认 direct 并校验 host/port；`doctor` 新增 `--proxy/--mirror`，`doctor --fix` 检查 `ensure_local_properties()` 返回值，失败计入未解决并返回非 0；`find_apk` 仅查直接文件并优先 `app-<type>.apk`；`build.bat` 恢复控制台代码页、`--version` 显示 1.5.4；图标/编译失败强制失败；`build.rs` 监视 `build.rs`/`icon.png`/`lang`；跨进程文件锁与原子写；`opus.py` 缓存目录创建失败（`OSError`/`FileExistsError`）记录错误并返回失败，不再抛异常堆栈。
+- Gradle `cargoBuild*` 已声明 `inputs`/`outputs`（增量 UP-TO-DATE）。
+- `tools/probe` 严格参数校验与非法输入退出码/JSON 合法输出；`measure.ps1`/`analyze.ps1` 参数化、CSV 校验与清理；`measure.ps1` 新增 `Invoke-Native`（PS 5.1 下临时 `ErrorActionPreference=Continue` 捕获 stdout/stderr 并显式检查 `$LASTEXITCODE`），`-Adb`/`-Probe`/`-LocalDir` 相对路径统一 `Resolve-Path` 绝对化，`CSV=` 始终输出绝对路径。
+- `scripts/wifitest` 安全加固：`--host/--ip/--stun-host`、TUN/回环/198.18/100.64 排除、有效会话 token、JS 字面量注入、Windows 独占绑定、默认 0.0.0.0 无鉴权提示、`start.bat` Python ≥3.8 与退出码透传；WS 空闲超时或收到客户端 Close 后立即发送 FIN 并释放槽位（约 1× `WS_IDLE_TIMEOUT_S`，此前约 2×）；任意 `Transfer-Encoding`（含 chunked）返回 400 + `Connection: close`，重复/冲突 `Content-Length` 返回 400 且必须匹配 `^[0-9]+$`（拒绝 `+N`/`2_1`/负数）；排空预算 `DRAIN_MAX_BYTES = MAX_BODY_BYTES = 1 MiB`（单次 recv 64 KiB、时间上限 75 ms）；连接超限拒绝改为固定拒绝工作池 `REJECT_WORKERS = 4` + 有界队列 `REJECT_QUEUE_SIZE = 64`，队列满/关闭中由 accept 线程短超时直接发 503 并关闭，不再每连接新建线程；WS/会话/连接/请求体上限与 30 s 超时。
+
+### 验证
+
+- `protocol/`：`cargo test --offline` 126 项；`--features jni` 139 项。
+- `windows/`：`cargo test --offline` 170 单测 + 2 集成。
+- `android/`：`:app:testDebugUnitTest --offline` 193 项。
+- Python：`python -m pytest scripts/tests -q` 175 项；`scripts/wifitest/test_app.py` 28 项；`tools/probe` `cargo test` 13 项。
+- 未执行：Android/Windows 真机听感与 Wi-Fi 漫游/公共网络 profile 实测；残留安全风险见协议 §12。
+
+---
+
 ## 未发布 — 2026-12-25 · Android 设置界面精简与默认编码参数调整
 
 - Android 首页采集设置下移除“麦克风音源”“预期延迟”的说明文字；高级设置移除各选项下方的说明文字

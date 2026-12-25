@@ -158,14 +158,17 @@ impl StepAbsorber {
         // 只跳到目标：向上取整到整帧，且不超过 PLC 上限（避免一次跳掉半秒）
         let excess = total.saturating_sub(target_ms);
         let frames = excess.div_ceil(FRAME_MS).min(PLC_MAX_MS / FRAME_MS);
-        // 裁剪后必须重新积累一个完整的确认窗口，避免连续 tick 连跳
-        self.over_since = None;
         if self.trims_in_window >= STEP_TRIM_MAX_PER_MIN {
+            // 被限额压制：保留 `over_since`，让后续每个 tick 立即再次命中
+            // （调用方用 `take_limited_log()` 把日志节流到每窗口一条），
+            // 不能在这里清零又把确认计时拖回 1.5 s。
             return StepDecision {
                 frames,
                 limited: true,
             };
         }
+        // 真正执行裁剪后必须重新积累一个完整的确认窗口，避免连续 tick 连跳
+        self.over_since = None;
         self.trims_in_window += 1;
         StepDecision {
             frames,
@@ -262,6 +265,75 @@ mod tests {
         }
         assert_eq!(trimmed, STEP_TRIM_MAX_PER_MIN as i32);
         assert!(limited >= 1, "超限必须只记录不裁剪");
+    }
+
+    #[test]
+    fn step_absorber_limited_stays_hit_and_logs_once_per_window() {
+        let mut a = StepAbsorber::new();
+        let t0 = Instant::now();
+        // 首次调用只登记基准
+        assert_eq!(a.decide_at(150, 44, true, 150, t0), StepDecision::NONE);
+        let mut now = t0;
+
+        // 用满 60 s 窗口内的 3 次限额；每次真正裁剪后需重新持续超额 1.5 s
+        for i in 0..STEP_TRIM_MAX_PER_MIN {
+            now += Duration::from_millis(10);
+            assert_eq!(a.decide_at(270, 44, true, 150, now), StepDecision::NONE);
+            now += Duration::from_millis(STEP_TRIM_HOLD_MS as u64 + 100);
+            let d = a.decide_at(270, 44, true, 150, now);
+            assert!(!d.limited, "第 {} 次应正常裁剪", i + 1);
+            assert!(d.frames > 0);
+            assert_eq!(a.trims_in_window(), i + 1);
+        }
+
+        // 第 4 次：持续超额已确认，但超限 → limited=true 且仍给出建议帧数
+        now += Duration::from_millis(10);
+        assert_eq!(a.decide_at(270, 44, true, 150, now), StepDecision::NONE);
+        now += Duration::from_millis(STEP_TRIM_HOLD_MS as u64 + 100);
+        let d1 = a.decide_at(270, 44, true, 150, now);
+        assert!(d1.limited, "超限必须标记 limited");
+        assert!(d1.frames > 0);
+
+        // 被压制期间每个 tick 都必须立即再次命中，不需要再等 1.5 s
+        let hits_before = a.hits;
+        now += Duration::from_millis(10);
+        let d2 = a.decide_at(270, 44, true, 150, now);
+        assert!(d2.limited, "被压制期间每个 tick 都应再次命中");
+        assert_eq!(d2.frames, d1.frames);
+        assert_eq!(a.hits, hits_before + 1, "连续 limited 决策必须累计 hits");
+        assert_eq!(a.trims_in_window(), STEP_TRIM_MAX_PER_MIN);
+
+        // 同一 60 s 窗口内限额日志只放行一条
+        assert!(a.take_limited_log(), "本窗口第一条限额日志放行");
+        assert!(!a.take_limited_log(), "同一窗口第二条必须被节流");
+
+        // 窗口滚动（>60 s）后：限额与日志闸门都重置
+        now = t0 + Duration::from_secs(61);
+        // 超限期间保留的 over_since 已持续足够久，新窗口立即恢复裁剪
+        let d3 = a.decide_at(270, 44, true, 150, now);
+        assert!(!d3.limited, "新窗口应恢复裁剪");
+        assert_eq!(a.trims_in_window(), 1);
+
+        // 再填满新窗口限额并再次进入 limited，验证新窗口可再打一条日志
+        for _ in 0..(STEP_TRIM_MAX_PER_MIN - 1) {
+            now += Duration::from_millis(10);
+            assert_eq!(a.decide_at(150, 44, true, 150, now), StepDecision::NONE);
+            now += Duration::from_millis(10);
+            assert_eq!(a.decide_at(270, 44, true, 150, now), StepDecision::NONE);
+            now += Duration::from_millis(STEP_TRIM_HOLD_MS as u64 + 100);
+            let d = a.decide_at(270, 44, true, 150, now);
+            assert!(!d.limited);
+        }
+        assert_eq!(a.trims_in_window(), STEP_TRIM_MAX_PER_MIN);
+        now += Duration::from_millis(10);
+        assert_eq!(a.decide_at(150, 44, true, 150, now), StepDecision::NONE);
+        now += Duration::from_millis(10);
+        assert_eq!(a.decide_at(270, 44, true, 150, now), StepDecision::NONE);
+        now += Duration::from_millis(STEP_TRIM_HOLD_MS as u64 + 100);
+        let d4 = a.decide_at(270, 44, true, 150, now);
+        assert!(d4.limited);
+        assert!(a.take_limited_log(), "新窗口必须重新放行一条限额日志");
+        assert!(!a.take_limited_log());
     }
 
     #[test]

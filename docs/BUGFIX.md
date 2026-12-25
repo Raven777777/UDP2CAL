@@ -9,6 +9,65 @@
 
 ---
 
+## 2026-12-25 — 全仓审计修复（协议/Windows/Android/构建与工具链）
+
+本轮覆盖协议算法、Windows 接收/发送/控制面、Android 生命周期与 JNI、构建脚本、probe/wifitest 的安全与健壮性修复，并补入最后一轮矫正（Windows 有界防火墙等待与提示合并、`listen_ip`/REG_SZ 口径、FEC 未知模式保守统计、反向重启孤立 pending、Android 音频路由所有权/恢复重试/迟到启动/停止代次原子性、wifitest HTTP/WS 与拒绝线程池、doctor/opus 缓存健壮性）。验证：`protocol` `cargo test` 126（`--features jni` 139）、Windows 170 单测 + 2 集成、Android `:app:testDebugUnitTest` 193、Python `scripts/tests` 175、`scripts/wifitest/test_app.py` 28、`tools/probe` `cargo test` 13 全部通过。
+
+### 协议与同步
+
+| 模块 | 现象 / 复现 | 根因 | 修复 |
+|---|---|---|---|
+| 抖动缓冲 hold | 尾部洞 hold 输出若干 PLC 后超时，迟到包恢复时同一段缺口被再补一次 PLC，时长翻倍 | 超时/恢复只清 hold 状态，未记录已输出 hold 帧数 | `HoldState::Active{left,credit}`/`TimedOut{credit}` 保留信用；恢复按 `min(credit,gap_frames)` 抵扣 `next_ts` 并 `invalidate_slots_before` 失效被跳过槽位（同步占用统计）；跳过 hold 后 `next_ts` 落在真实包上直接消费（不要求 `highest_ts==next_ts`）；`pull_trim` 每推进一帧消耗一帧 credit，耗尽复位 Idle |
+| 重同步阈值 | 200.02–200.98 ms（9601–9647 样本）的 `M=1` 跳变被漏判为不超 200 ms | 用 `samples_to_ms` 向下取整后再与 ms 比较 | 改为样本精确比较 `RESYNC_GAP_SAMPLES=9600` 严格 `>`；9600 不触发、9601 触发但非整帧走相位分支、对齐的 10080 走 `M=1` 分支 |
+| `water_ms()` 未起播 | 未 started/刚 reset 时 `highest_ts` 与 `next_ts` 都为 0，返回虚假 1 帧=10 ms | 只判断 `highest_ts < next_ts` | 未 started 或 `highest_ts < next_ts` 时返回 0（§7.10 口径） |
+| `seq_realign` 统计 | 普通乱序/重排也累计 `seq_realign`，被误读为断流自愈 | 只判断 `ext_seq < next_seq`，未区分是否已有更晚时间戳待播包 | 仅当 `ext_seq < next_seq` 且槽内不存在更晚时间戳包时计数；乱序不计 |
+| `StepAbsorber` 限额日志 | 连续超限时每个 tick 都命中但日志刷屏，或只命中一次 | 限额分支清零 `over_since`；日志无窗口节流 | 限额分支不清 `over_since`，`limited` 持续命中；`take_limited_log()` 按 60 s 窗口只打一条 |
+| 漂移斜率限速 | 5 ms 间隔调用 `DriftController` 时 slew 放大到 2 倍 | `steps = (dt/10).max(1.0)` 抹掉了小于一帧的 dt | 去掉 `max(1.0)`，按真实 `dt_ms/FRAME_MS` 缩放（5 ms 为 0.5×步进） |
+| 设备钟估计器 | 暂停/休眠后恢复，3 s 以上的观测间隔被当成连续时间轴拟出假斜率 | 没有观测间隔上限 | 新增 `RATE_OBS_GAP_RESET_S=3.0`：相邻有进展观测间隔 >3 s 整窗 reset 并重建基准 |
+| 阶跃裁剪恢复期 | 刚补 PLC/欠载后水位回升的恢复回填被立刻裁剪，接缝跳音 | `can_trim` 只看 `is_playing()` | 两端一致：`can_trim = playing && !恢复期`，`STEP_TRIM_HOLD_MS=1500 ms` 内不裁剪（Windows `in_recovery`，Android `isStepTrimRecovery`） |
+| DTX 口径 | 文档/注释写“静音期间停止传输/不占号”，与 libopus 实际返回 1–2 字节精简静音负载矛盾 | 旧文案未跟随实现 | 统一为“发送 1–2 字节精简静音帧并占号；编码返回 0 或策略不发时才不占号”，同步三语 Android `settings_dtx` 文案与文档 |
+| FEC 归一化 | Android 设置 `fec=2` 直接映射可能被当成“非 0/非 1”传错 | UI 哨兵值与 libopus 布尔值混用 | `normalize_fec_config(fec)=fec!=0?1:0` 在 create/update 归一化后传 `OPUS_SET_INBAND_FEC`（与 Windows 一致） |
+
+### 重采样与 JNI
+
+| 模块 | 现象 / 复现 | 根因 | 修复 |
+|---|---|---|---|
+| 重采样器质量/容量 | 高倍率降采样混叠；长输入按次上界被全局 41215 截断少报 | 固定 32 相×48 抽头；`max_output_frames` 封顶全局常量；截止固定 0.5 | `RESAMPLE_CUTOFF=0.5`、`RESAMPLE_BETA=6.0`；抽头按 `max(1, worst_ratio)` 动态扩展（44.1→48 48 抽头、48→44.1 54、96→48 96、192→48 194、384→48 386），历史随表动态；降采样截止按 `0.5/max(1,worst_ratio)` 量化；`max_output_frames(frames)` 返回按次紧上界（仅 `frames<=4096` 时 ≤ `MAX_OUTPUT_FRAMES`）；JNI `rsProcess` 按本次 `frames` 计算 needed 并仍校验 `frames<=4096` |
+| JNI 句柄安全 | 裸指针句柄重复 destroy/过期/错类型/并发调用可能 UAF 或误用 | 指针语义无类型/生命周期防御；Kotlin 侧 close 非原子 | 类型化全局注册表分配单调正 `jlong` ID（非零不复用），按类型校验；destroy 原子摘除幂等，在途持 `Arc`；0/负/过期/错类型安全返回默认值；Kotlin `AtomicLong.getAndSet(0)` |
+| JNI 参数校验 | 非法/截断输入可能越界读或按调用方长度分配巨量内存；`read_device_id` 静默截断 9+ 字节；`encode` 非法参数仍产全零数组 | 读入口缺少协议上限预检；长度只判下界；DTO 未复用 Rust `validate()` | 入口按协议上限先拒绝后分配（parseRtp 13..=1287、parseControl ≤527、connectDecode 15、ackDecode 10、jbInsert ≤1275、discoverName 等）；`read_device_id` 要求精确 8 字节；`ConnectPayload/ConnectAckPayload.encode()` 返回 `ByteArray?` 复用 `validate()`（含新增 ACK validate：PT=111/frame_ms=10）；`jbPull/pullTrim/peek` 要求输出 ≥1275，不足返回 WAIT/0 不消费（`jb_pull_checked`） |
+
+### Windows 接收 / 音频 / 控制面
+
+| 模块 | 现象 / 复现 | 根因 | 修复 |
+|---|---|---|---|
+| Opus 解码缓冲/帧长 | `decode_fec`/`conceal` 一次填满调用方容量（5760 采样）导致时间线棘轮；2.5/5/20/40 ms 非法包污染 libopus 状态 | 输出缓冲按大容量给出；调用前未校验帧样本数 | `decode/conceal/decode_fec` 输出只给 480 样本（10 ms）；调用 `decode_float` 前校验恰为 480，非 10 ms 帧直接拒绝 |
+| 毫秒换算与水位快照 | `ring_ms`/`pipe_ms` 向下取整使 40/20 ms 上界实际超出；`pull` 后读水位每轮少算一帧（10 ms） | 除法截断；水位与环深跨 pull 取样 | `frames_to_ms_ceil` 统一向上取整；`WaterSnapshot` 在 `jb.pull` 之前同一时刻取 `jb.water_ms()`/`ring_frames`/`dev_frames` |
+| 设备延迟/总延迟口径 | `device_latency` 用写入前 `playback-callback` 少算本批；文档/公式仍写 `total = now - arrival + device_latency` | 回调把本批搬进驱动后未计入；旧公式重复加声卡等待 | 回调按写入后口径 `buffered_before + need_frames + stream_latency` 发布，`audible = played_after - device_latency_post`；`LATENCY_MS = now - arrival(audible_ts)` 不再叠加 `DEVICE_LATENCY_MS`；无采样时跳过 `LATENCY_MS` 更新保持旧值，`DEVICE_LATENCY_MS` 每轮仍写；`diag.rs` 注释与文档同步 |
+| 设备时钟采样/锁 | seqlock 采样成对值偶发撕裂；FEC 前瞻/trim 解码持 jitter 锁执行导致接收线程阻塞 | 发布/读取未成对；解码在锁内 | seqlock 奇偶序号成对发布 `device_clock_sample`；FEC 前瞻与 trim 解码移到锁外（先只读拷贝负载），trim 解码失败补 `conceal`；`Pull::Wait` 兜底轮询 4 ms→20 ms |
+| 欠载与 FEC 统计 | 空闲/预缓冲期回调补静音被计为欠载；`FEC_FRAMES` 把 libopus 退化的 PLC 计成 FEC；解码失败后仍沿用旧模式判定 | 欠载无条件累计；只看 `decode_fec` 返回 480；失败/PLC 未清模式记录 | `underrun` 仅在 `playback_active` 时累计；`FEC_FRAMES` 仅统计真实带 LBRR、解码成功且上一包非 CELT-only 的帧；`decode` 失败、`decode_fec` 失败或 PLC 之后上一包模式记为未知并保守不计 FEC，直到下一次成功解码恢复 |
+| 反向发送节拍 | 正常编码+发送耗时 6 ms 时按完成时刻半帧重锚，周期被永久拉长；采集不连续 marker 丢/错位 | `next_slot_after_send` 用半帧判据；`DATA_DISCONTINUITY` 直接置标志 | 仅 `completed > slot + gap` 才重锚，否则保持 10 ms 网格；`PendingDiscontinuities` 按帧边界在新段首包（含静音段）兑现 `M=1` |
+| Loopback 采集 | `SetEventHandle` 失败后带 EVENTCALLBACK 的 client 不能继续用；端点切换/连续读错重置时间线 | 初始化/回退处理不完整 | 失败时释放 client，以无 `EVENTCALLBACK` flags 重建走轮询；采集侧 `endpoint_switch_detected`/连续读错不重置 `last_frame_at` |
+| 反向发送器停止/重启 | UI 停止可能在持锁/UI 线程无限 join 发送线程；重启请求竞态覆盖新会话；保活重启期误判发送器死亡；线程创建失败留下的 pending 永久压制死线程检测/配置更新 | 停止/重启队列无代号与合并；join 无界；`pending` 不区分是否有活跃 worker | `ReverseSender::stop` 2.5 s 有界等待后分离、`Drop` 只置取消标志不 join；`RestartQueue` 单 worker 最新请求覆盖（`ReverseRequest{generation,seq,restart_epoch}`），过期任务不触碰当前 sender；UI 停止用 `stop_before_generation` 阈值；仅 `worker_active` 为真时 `pending` 才算在途，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 识别并重新调度 |
+| CONNECT 限流/原子提交 | 参数高频变化可放大反向重启；超限仍 ACK/刷新保活；失败 ACK 竞争刷新旧会话 | 无变更令牌桶；提交非同锁 | 仅参数变更 CONNECT 扣令牌（突发 4、稳定 2/s），超限整包丢弃（不 ACK、不刷保活、不改状态/时间线/编码器）；不变 1 Hz 保活不限流；重启走合并队列；绑定状态/代号与提交同锁 |
+| 接收循环/错误分类 | 大于接收缓冲的数据报触发 `WSAEMSGSIZE` 后每包睡 10 ms 拖慢接收；超时/丢包路径跳过周期统计；无包时仍推旧码率 | 缓冲 2048；错误统一退避；`StatusUpdate` 只在成功路径末尾 | 主/发现接收缓冲 65535；`classify_udp_recv_error`（WSAEMSGSIZE/中断不睡、CONNRESET 10 ms、其它 50 ms）；500 ms `StatusUpdate` 在所有路径末尾执行，仅 accepted/reset RTP 唤醒解码线程，无包推 0 码率/当前电平 |
+| 音频初始化/发现/单实例/防火墙 | 初始化卡死永久 Pending；发现回复前未校验即扣限流；单实例 `ERROR_ACCESS_DENIED` 未按已有实例唤醒；日志初始化早于单实例；防火墙 add/delete 无回滚；`rule_matches` 漏 `remote_ports`/`service`；UI 线程执行防火墙；`listen_ip` 把长 IPv6 按 40 字符主机名误拒；16 位纯数字 REG_SZ 被当 hex 导致 ID 漂移 | 状态转换/校验顺序/事务缺失；IP 字面量判定晚于长度限制；通用字符串解析未区分十进制历史值 | `Pending→DeviceFailed` 原子 CAS（3 s 超时）不覆盖 Ready；发现先校验源/控制头/请求类型/running/Busy 再扣按源令牌（1024 项/TTL 5 s/淘汰最旧），新增全进程 64/s；单实例判定提前到 logger/i18n 之前，ACCESS_DENIED 按已有实例处理；`FirewallGate`+`spawn_offline`+`FIREWALL_LOCK`、pending 锁输入/12 s 超时/`notice.*`；`rule_matches` 要求 remote_ports 不限与 service 为空，增删前 COM 快照，失败恢复旧规则并 `verify_added_rule` 复核；`Config::save` 事务回滚；`set_auto_start` 用 `create_subkey` 后更新内存；`sanitize_listen_ip` 先解析 IP 字面量（IPv6 最长 45 字符含内嵌 IPv4 形式），仅非 IP 才套“≤40 字符、多段 `[A-Za-z0-9-]` 主机名”限制，非法回退 `0.0.0.0`；设备 ID 兼容 REG_QWORD/DWORD/BIG_ENDIAN/BINARY(8)/SZ/EXPAND_SZ 与文件 `%LOCALAPPDATA%\UDP2CAL\device_id`，通用字符串仅 `0x` 前缀或含 `a-f`/`A-F` 按 hex、16 位纯数字仍按十进制，回退文件严格 16 位 hex |
+| 防火墙超时/过期收敛/提示合并 | `netsh`/COM 挂起时永久占住 `FIREWALL_LOCK`，后续启动任务无限阻塞；旧任务晚到会把规则写在过期端口；新错误静默覆盖未解决 Error；保存成功把无关错误一并清掉；三语存在未使用的旧托盘合并提示键 | 子进程/锁等待无界；持锁调用后不复核代次/端口；单槽提示直接覆盖 | `netsh` 有界执行 `NETSH_TIMEOUT=6 s`（25 ms `try_wait`，超时 kill+wait，返回 `error.firewall_timeout`）；后台等锁改 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending），超时返回 `FirewallOutcome::Busy`（Start 清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 可重试；启动路径返回 `error.firewall_timeout` 写入持续告警）；持锁 `add_firewall_rule` 返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期最多一次收敛到当前有效端口/回退旧端口；新增 `NoticeContent::Combined`（按当前语言渲染，同类模板 key 或相同 Raw 文本去重；旧 Error 遇新 Error 合并保留，Info 可被 Error 替换但不覆盖未解决 Error），`persist_config` 成功定向清 `notice.config_save_failed`，`finish_start`/`PortChangeFailed`/`start_interrupted`/`start_timeout` 均走合并写入；三语移除未使用的旧托盘合并提示键、新增 `error.firewall_timeout`，保留 `notice.firewall_and_tray_failed` 等 |
+| stderr/托盘/UI 布局 | release GUI `eprintln` 不可见；托盘降级告警被启动成功误清；长提示挤出版面或被滚动条遮字；三语顶行/底栏超宽截断 | 输出/告警合并/宽度估算未分别处理 | 日志/错误写入安全路径与拆分 `PersistentNotices`（托盘 vs 启动防火墙）；窗口 320×290、内容区 292×262、提示区固定 2 行 26px 可滚动（4+4 px 滚动条，文字 284px）、各字号与 `estimate_text_width` 表测试；`footer.broadcasting`→`footer.discoverable`，新增 `notice.applying_firewall/start_timeout/start_interrupted/firewall_and_tray_failed/firewall_and_config_save_failed` 与 `error.firewall_timeout`；移除未使用的旧托盘合并提示键；多条未解决 Error 由 `NoticeContent::Combined` 合并 |
+
+### Android / 构建 / 工具链
+
+| 模块 | 现象 / 复现 | 根因 | 修复 |
+|---|---|---|---|
+| Android 反向自愈/音频路由所有权 | 解码器/播放线程异常退出后永久静音；异常写入全局 `errorRes` 后恢复也清不掉；帧长不匹配返回 0 被当成功；旧播放协程延后 `stop()` 会恢复各自旧路由快照，破坏新会话 `VOICE_COMMUNICATION`/听筒/AEC，或让系统残留 `IN_COMMUNICATION` | 只靠 `activeSsrc` 变化重启；解码返回语义错误；每个 `AudioPlayer` 各自保存/恢复全局路由 | `CaptureStatus.reverseUnavailable` + 2 s 冷却自动重建/重启，不写 `errorRes`；`OpusDecodeNative/OpusDecoder` 帧长不符返回 -1，调用方按 PLC；`DeferredStopper` 停机排空，旧 player 延后 `stop()` 只释放自身 owner；新增进程级共享 `AudioRouteController`（活跃 owner 引用计数、仅首个语音 owner 捕获应用外原始 `AudioManager.mode`/speakerphone 基线、后续复用基线、仅最后 owner 释放且当前路由仍等于控制器最后设置值才恢复）；`AudioPlayer` 不再各自保存/恢复全局路由快照；`ReverseLink.jobs()` 纳入停机 join |
+| Android 采集/会话生命周期 | 停止/重启竞态丢会话、前台通知与采集并发、Wi-Fi 恢复热循环、DNS 解析卡死、关闭与 ACK 竞态；恢复重试与 `onWifiAvailable` 竞态留下无人消费的 pending/parked 死锁；迟到 `onStartCommand` 闪前台通知；旧 `stop(expectedGeneration)` 恢复执行误停新会话播放 | 锁/代次/线程归属缺失；重启决策与任务取消不在同临界区；停止动作与 `startSession` 非同锁 | `ForegroundGate`（token/`cancelSession`）、`ShutdownGate`（daemon 线程 join 后才 `closeNative`）、`createSupervisedScope`/`guardedLoop`、`stopExecutor`（反向停止绑定会话代次）、`WifiRecoveryState`（parked 释放、500 ms→5 s 指数退避、仅新 onAvailable 立即重试）、`SenderSessionGuard`（closed/generation/同锁提交）、`resolveHostBlocking` 3 s 超时可中断、`onStartCommand` 失败回滚；`requestLinkRestartLocked` 把重启决策、`pendingRestart`/`restartPending` 写入、取消 `captureJob`、取消恢复退避定时器放入同一 `lifecycleLock` 临界区，锁内若 `captureJob == null && hasNewCapture && activeParams != null` 直接 `doStartCapture`，`cancelRecoveryRetryLocked` 仅在确实排队或直接启动后调用，`onWifiLost` 保留 `PARK_WAIT` 语义；`MainActivity` 用 `startService` 启动，`ForegroundGate.onStartCommand` 在会话已结束/被撤销时直接 `Ended` 且不调用 `startForeground`，由 `runServiceStartCommand` 执行 `stopSelf(startId)`（若未来改用 `startForegroundService` 需先满足 5 s 契约再停）；`ReverseLink` 新增 `sessionLock`（锁序 `sessionLock → linkLock`），`startSession` 代次递增与 `stop(expectedGeneration)` 的“代次校验+取消 playJob+清缓冲+状态”同临界区，`applyRemoteSsrc`/`resetSession` 捕获进入时代次并在代次变化后丢弃后续动作；`TxFrameState`/`connectOpusFlags`/`buildConnectPayloadFor`；`Prefs` 读写统一钳制/档位吸附；`AppLocale` 缓存；`SettingSwitchRow` 整行切换；语言滑块 `onValueChangeFinished` 单次提交；`AudioPlayer` 创建后立即 `play()`（不预写 2 帧），播放头回绕纯函数；`HomeNoticeState` 3 s 定时快照/显式重试清抑制/发现成功复位错误；`normalizeTargetPortInput` 失焦回写；`opus_jni.c` 逐 ctl 检查（DRED OFF 容忍 `OPUS_UNIMPLEMENTED`）、null 参数检查 |
+| Gradle/构建脚本 | 每次构建重跑 cargo；`build.bat` 子进程控制台代码页未恢复；相对 `--java-home/--sdk-dir` 失败；`local.properties` 相对 `sdk.dir`/重复键；`find_apk` 可能选错 androidTest；`--locked` 不按锁文件；外部 `CARGO_TARGET_DIR` 污染；`--proxy` 默认继承环境代理；图标失败未强制失败；空/纯空白 `sdk.dir` 未视为缺失；`doctor --fix` 未检查 `ensure_local_properties` 返回值 | 增量输入未声明；路径未归一；产物查找范围过宽；环境/代理继承；doctor 修复结果未计入 | `cargoBuild*` 声明 `inputs`/`outputs`；`build.bat` 恢复 `OLD_CP`、`--version` 1.5.4；`--java-home/--sdk-dir` 解析绝对路径，`local.properties` 改写绝对路径并合并重复键（备份/保留非 UTF-8）；`read_sdk_dir` 将空/纯空白 `sdk.dir` 归一为 `None`，`_check_projects` 用 `is_valid_sdk` 判定，`doctor --fix` 检查 `ensure_local_properties()` 返回值、失败计入未解决问题并返回非 0；`find_apk` 仅直接文件优先 `app-<type>.apk`；默认按 `Cargo.lock` 存在传 `--locked`（`--no-locked` 关闭）；清除外部 `CARGO_TARGET_DIR`；`--proxy` 默认 direct、校验 host/port，`doctor --fix` 支持 `--proxy/--mirror`；`windows/build.rs` 监视输入、图标/编译失败即失败；跨进程文件锁 + 唯一临时文件原子写 |
+| probe / wifitest | 非法参数/坏数据静默继续；`rtt` 失败计入 sent、非有限分位打印非法 JSON；`measure/analyze` 旧 CSV 未清、缺参数化；PowerShell 5.1 下 adb 写 stderr 但 exit 0 会中止脚本；wifitest 无鉴权/会话上限、错误响应 RST、Token 注入、端口/绑定/清理不严；WS 空闲/Close 释放慢（约 2×）、chunked/非法 Content-Length 未拒、超限每连接新建线程 | 参数校验与生命周期缺失；原生命令 stderr 被当终止错误；排空/拒绝无界；HTTP 头校验不严 | probe 严格校验（非法参数 exit 2、bind 失败 exit 1、各范围与计划时长上限；`rtt` 失败不计 sent、`err` 字段、非有限分位 `null`；`recv` 移除 `first_off_ms`；`ECHO_READY` 打印实际端口；缓冲 65535）；`measure.ps1` 校验退出码/清旧 CSV/参数化，新增 `Invoke-Native` 在 PS 5.1 下临时 `ErrorActionPreference=Continue` 捕获 stdout/stderr 并显式检查 `$LASTEXITCODE`（adb 写 stderr 提示但 exit 0 不再中止，非 0 仍失败），`-Adb`/`-Probe`/`-LocalDir` 相对路径统一 `Resolve-Path` 绝对化，`CSV=` 始终输出绝对路径；`analyze.ps1` 校验 CSV/单行 `N/A`/坏数据 exit 1；wifitest 新增 `--host/--ip/--stun-host`（TUN/回环/198.18/100.64 排除、无法确定报错）、token 必须来自 `/` 创建的有效会话（`[A-Za-z0-9_-]{6,128}`，未知 403、缺失 400）、模板 JS 字面量注入、WS 空闲超时或收到客户端 Close 后立即发送 FIN 并释放槽位（约 1× `WS_IDLE_TIMEOUT_S`，此前约 2×）、任意 `Transfer-Encoding`（含 chunked）返回 400 + `Connection: close`、重复/冲突 `Content-Length` 返回 400 且必须匹配 `^[0-9]+$`（拒绝 `+N`/`2_1`/负数）、排空预算 `DRAIN_MAX_BYTES = MAX_BODY_BYTES = 1 MiB`（单次 recv 64 KiB、时间上限 75 ms）、连接超限拒绝改为固定拒绝工作池 `REJECT_WORKERS = 4` + 有界队列 `REJECT_QUEUE_SIZE = 64`（队列满/关闭中由 accept 线程短超时直接发 503 并关闭，不再每连接新建线程）、单会话 WS 上限 32/会话 LRU 64/连接上限 64/请求体 ≤1 MiB/socket 30 s、Windows 独占绑定、默认 `0.0.0.0` 启动 stderr 提示无鉴权、`start.bat` 要求 Python≥3.8 并透传退出码 |
+| opus_bench / Android UdpSender 关闭竞态 / opus 缓存 | 基准/关闭并发路径丢数据或崩溃；缓存目录不可创建（只读检出/父路径是文件/权限）时 `opus.py` 抛 OSError 堆栈 | 关闭与 ACK 提交竞态、无界等待；下载前 mkdir 未纳入错误处理 | `opus_bench` 调整；`UdpSender` 关闭/ACK 提交同锁 + generation/`closed`；Wi-Fi 绑定下反向 socket 绑定时失败策略收敛；`opus.py` 缓存目录创建失败（`OSError`/`FileExistsError`）记录错误并返回失败，不再抛异常堆栈，失败时不残留 `.part` |
+
+> 同轮文档同步了 `PROTOCOL_V3_RTP.md`、`ARCHITECTURE.md`、`FEATURES.md`、`BUILD.md`、`LATENCY_CALIBRATION.md`、`CHANGELOG.md` 与本文件；验证命令与数量见各文档与 `CHANGELOG.md`。
+
+---
+
 ## 2026-12-01 — armeabi-v7a 链接失败（`DNN_COMPUTE_LINEAR_IMPL` 未定义）
 
 | | |
@@ -168,6 +227,8 @@
 |---|------|------|------|------|
 | 1 | 三端 | ACK 中断 0.2–3 s 后正向音频永久静音 | `ForwardLink.sendFrames` 在 `!isAckFresh` 时同时跳过 `seq`，但 `timestamp` 无条件推进；接收端断流期间用 PLC/静音推进 `next_seq`，恢复包 `ext_seq` 永久落后 → 被"迟到"判定丢弃，且该判定位于 M=1 重同步之前，重同步分支不可达 | 序列号与时间戳同频推进（每帧无条件 +1）；接收端把"序号落后但时间戳合法"改判为断点并重新对齐 |
 | 2 | 三端 | DTX 结束 / 长断流后双向静音 | 规范 4.4 要求"DTX 不递增序列号"，与接收端的迟到判据不自洽：恢复包 `gap=0` 不满足重同步条件，随后被序号判定丢弃。Windows 反向链路严格按规范实现，开 DTX 即中招；Android 正向"错误地"递增序列号恰好掩盖了该缺陷 | 同 #1；同步修订规范 4.4（序列号每帧递增）与 7.4（判定顺序） |
+
+> **后续修订注记（2026-12）**：上表 P0 #1/#2 中“序列号与时间戳同频推进（每帧无条件 +1）”已被协议 §4.4 的 2026-10 修订推翻，**不得视为现行要求**。现行规则：时间戳每 10 ms 帧无条件推进 `+480`；**序列号只在实际发出 RTP 包后 +1**——编码失败、发送失败、DTX 未发包（编码器返回 0 或策略决定不发送）、ACK 超时暂停期间都不占号；若 DTX 实际发出 1–2 字节精简静音帧则正常占号。接收端按时间戳接纳序号落后的恢复包，仅真实断点计 `seq_realign`（详见 `PROTOCOL_V3_RTP.md` §4.4、§7.4 与 2026-12-25 条目）。
 
 ### P1（严重）
 

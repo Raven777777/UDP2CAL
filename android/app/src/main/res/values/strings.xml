@@ -72,7 +72,7 @@
     <string name="settings_mic_source">Microphone source</string>
     <string name="settings_bandwidth">Audio bandwidth</string>
     <string name="settings_bitrate">Bitrate</string>
-    <string name="settings_dtx">DTX (no transmission when silent)</string>
+    <string name="settings_dtx">DTX (send compact silence frames when silent)</string>
     <string name="settings_vbr">VBR (dynamic bitrate)</string>
     <string name="settings_vbr_constraint">VBR bitrate constraint</string>
     <string name="settings_fec_section">Forward error correction and loss tolerance</string>

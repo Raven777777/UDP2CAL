@@ -22,6 +22,14 @@ pub const RATE_MIN_BUCKETS: usize = 6;
 /// 重启、断流后补齐），旧窗口的 `t_local` 与 `media` 已不可比，必须作废重算。
 /// 正常相邻两包只差 480 样本，这里给 2 s 的宽松门限。
 pub const RATE_JUMP_MAX_SAMPLES: u64 = OPUS_SAMPLE_RATE as u64 * 2;
+/// 相邻两次“设备帧有进展”的观测之间允许的最大墙钟间隔（秒）。
+///
+/// 桶宽 `RATE_WINDOW_S / RATE_BUCKETS` = 1 s，正常音频回调约 10 ms 喂一次。
+/// 若超过 3 个桶宽（3 s）都没有任何设备帧进展，说明发生了音频暂停、系统
+/// 休眠/挂起或时间轴停顿：暂停期间设备帧可能只增不到一帧、墙钟却跳了几十秒，
+/// 把恢复后的观测点与旧窗口一起拟合会把斜率严重拉低并让前馈长期贴限幅。
+/// 旧点与恢复点已不在同一段连续设备时钟上，整窗作废并用当前观测重建基准。
+pub const RATE_OBS_GAP_RESET_S: f64 = 3.0;
 
 /// 把"设备帧进度 / QPC 时间"拟合成设备时钟相对标称采样率的频差。
 ///
@@ -48,6 +56,9 @@ pub struct DeviceRateEstimator {
     t0: Option<Instant>,
     dev0: u64,
     last_device: u64,
+    /// 上一次**设备帧有进展**的观测时刻（相同帧数的调用不刷新：暂停期间若
+    /// 仍被反复调用，保持旧时刻才能在恢复时识别出墙钟跳变）。
+    last_obs_at: Option<Instant>,
     last_epoch: u64,
     obs: [DeviceObservation; RATE_BUCKETS],
     pos: usize,
@@ -70,6 +81,7 @@ impl DeviceRateEstimator {
             t0: None,
             dev0: 0,
             last_device: 0,
+            last_obs_at: None,
             last_epoch: 0,
             obs: [EMPTY_DEVICE_OBS; RATE_BUCKETS],
             pos: 0,
@@ -104,6 +116,7 @@ impl DeviceRateEstimator {
             self.t0 = Some(now);
             self.dev0 = device_frames;
             self.last_device = device_frames;
+            self.last_obs_at = Some(now);
             return;
         };
         if device_frames == self.last_device {
@@ -118,7 +131,17 @@ impl DeviceRateEstimator {
             self.observe(device_frames, now);
             return;
         }
+        // 墙钟时间跳变（暂停/休眠后恢复）：设备帧只前进很少而时刻跳了数秒
+        // 以上，旧观测点跨过了不连续的时间轴，必须整窗作废重建基准。
+        if let Some(last) = self.last_obs_at
+            && now.saturating_duration_since(last).as_secs_f64() > RATE_OBS_GAP_RESET_S
+        {
+            self.reset();
+            self.observe(device_frames, now);
+            return;
+        }
         self.last_device = device_frames;
+        self.last_obs_at = Some(now);
 
         let t = now.saturating_duration_since(t0).as_secs_f64();
         let bucket_secs = (RATE_WINDOW_S / RATE_BUCKETS as f64).max(0.5);
@@ -228,6 +251,50 @@ mod tests {
         assert!(
             ff.abs() < 20e-6,
             "44.1k nominal must not look like drift: {ff}"
+        );
+    }
+
+    #[test]
+    fn device_rate_estimator_resets_after_wall_clock_gap() {
+        let mut est = DeviceRateEstimator::new();
+        let base = Instant::now();
+        let ppm = 200.0;
+        let rate = 48000.0 * (1.0 + ppm / 1e6);
+        // 正常段：8 秒观测，斜率应接近 +200 ppm（设备偏快 → 前馈为负）
+        for sec in 0..=8u64 {
+            est.observe((rate * sec as f64) as u64, base + Duration::from_secs(sec));
+        }
+        let before = est.feedforward().expect("enough buckets");
+        assert!(
+            (before + ppm / 1e6).abs() < 20e-6,
+            "正常段前馈应接近 -200 ppm: {before}"
+        );
+        let last_dev = (rate * 8.0) as u64;
+
+        // 暂停/休眠 60 s：期间即使仍以相同帧数被调用，也不得刷新观测时刻
+        for i in 1..=60u64 {
+            est.observe(last_dev, base + Duration::from_secs(8 + i));
+            assert_eq!(est.buckets(), 8, "相同设备帧不得刷新观测");
+        }
+        // 恢复后设备帧只增 480、墙钟已跳 60 s：必须整窗 reset 并重建基准
+        let paused_dev = last_dev + 480;
+        let resume_at = base + Duration::from_secs(68);
+        est.observe(paused_dev, resume_at);
+        assert_eq!(est.buckets(), 0, "墙钟跳变必须作废旧窗");
+        assert!(
+            est.feedforward().is_none(),
+            "重建基准后样本不足不得沿用旧斜率"
+        );
+
+        // 恢复后继续 8 秒正常速率观测：斜率必须回到 +200 ppm，而不是被停顿点拉低
+        for sec in 1..=8u64 {
+            let frames = paused_dev + (rate * sec as f64) as u64;
+            est.observe(frames, resume_at + Duration::from_secs(sec));
+        }
+        let after = est.feedforward().expect("enough buckets after resume");
+        assert!(
+            (after + ppm / 1e6).abs() < 20e-6,
+            "恢复后前馈应回到 -200 ppm: {after}"
         );
     }
 

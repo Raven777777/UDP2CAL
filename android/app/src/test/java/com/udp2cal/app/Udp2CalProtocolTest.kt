@@ -1,5 +1,6 @@
 package com.udp2cal.app
 
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import com.udp2cal.app.native.ProtocolNative
@@ -22,6 +23,33 @@ import org.junit.Test
 class Udp2CalProtocolTest {
 
     private val deviceId = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+
+    /** 测试中创建的 native 句柄统一在 @After 关闭，避免测试进程泄漏 Rust 堆对象。 */
+    private val nativeHandles = mutableListOf<AutoCloseable>()
+
+    private fun newJitter(): Udp2CalProtocol.JitterBuffer =
+        Udp2CalProtocol.JitterBuffer().also { nativeHandles += it }
+
+    private fun newStepAbsorber(): Udp2CalProtocol.StepAbsorber =
+        Udp2CalProtocol.StepAbsorber().also { nativeHandles += it }
+
+    private fun newDrift(
+        deviceRate: Int = Udp2CalProtocol.OPUS_SAMPLE_RATE,
+        targetMs: Int = Udp2CalProtocol.WATER_TARGET_MS,
+    ): Udp2CalProtocol.DriftController =
+        Udp2CalProtocol.DriftController(deviceRate, targetMs).also { nativeHandles += it }
+
+    private fun newResampler(channels: Int = 2): StreamResampler =
+        StreamResampler(channels).also { nativeHandles += it }
+
+    private fun newDeviceRate(): Udp2CalProtocol.DeviceRateEstimator =
+        Udp2CalProtocol.DeviceRateEstimator().also { nativeHandles += it }
+
+    @After
+    fun closeNativeHandles() {
+        nativeHandles.asReversed().forEach { runCatching { it.close() } }
+        nativeHandles.clear()
+    }
 
     private fun bytes(vararg v: Int): ByteArray = ByteArray(v.size) { v[it].toByte() }
 
@@ -82,10 +110,11 @@ class Udp2CalProtocolTest {
             0xC3, 0x50, 0x11, 0x22, 0x33, 0x44, 0x6F,
             0x0A, 0x03, 0x01, 0x04, 0x03, 0x00, 0x00, 0x05
         )
-        assertArrayEquals(expected, p.encode())
+        val encoded = p.encode()!!
+        assertArrayEquals(expected, encoded)
         assertTrue(p.isValid())
 
-        val decoded = Udp2CalProtocol.ConnectPayload.decode(p.encode(), 0, 15)!!
+        val decoded = Udp2CalProtocol.ConnectPayload.decode(encoded, 0, 15)!!
         assertEquals(50000, decoded.reversePort)
         assertEquals(0x11223344, decoded.forwardSsrc)
         assertEquals(3, decoded.complexity)
@@ -143,6 +172,92 @@ class Udp2CalProtocolTest {
         assertNull(Udp2CalProtocol.ConnectAckPayload.decode(ByteArray(5), 0, 5))
         assertNull(Udp2CalProtocol.ConnectAckPayload.decode(ByteArray(9), 0, 9))
         assertNull(Udp2CalProtocol.ConnectAckPayload.decode(ByteArray(11), 0, 11))
+    }
+
+    @Test
+    fun connectPayload_encodeRejectsSemanticallyInvalidParams() {
+        // 非法参数必须返回 null，不能伪造全零负载发给对端（对端必拒）
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 1, payloadType = 110).encode())
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 1, frameMs = 20).encode())
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 0).encode())
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 1, complexity = 11).encode())
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 1, signal = 3).encode())
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 1, bandwidth = 5).encode())
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 1, opusFlags = 0x10).encode())
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 1, packetLoss = 150).encode())
+        assertNull(Udp2CalProtocol.ConnectPayload(1, 1, packetLoss = 101).encode())
+
+        // 边界合法值必须仍能编码出 15 字节
+        val valid = Udp2CalProtocol.ConnectPayload(
+            reversePort = 44044,
+            forwardSsrc = 1,
+            complexity = Udp2CalProtocol.OPUS_COMPLEXITY_MAX,
+            signal = 2,
+            bandwidth = 4,
+            packetLoss = 100,
+        )
+        val encoded = valid.encode()!!
+        assertEquals(Udp2CalProtocol.CONNECT_PAYLOAD_SIZE, encoded.size)
+        val decoded = Udp2CalProtocol.ConnectPayload.decode(encoded, 0, encoded.size)!!
+        assertEquals(valid.reversePort, decoded.reversePort)
+        assertEquals(valid.forwardSsrc, decoded.forwardSsrc)
+        assertEquals(valid.payloadType, decoded.payloadType)
+        assertEquals(valid.frameMs, decoded.frameMs)
+        assertEquals(valid.complexity, decoded.complexity)
+        assertEquals(valid.signal, decoded.signal)
+        assertEquals(valid.bandwidth, decoded.bandwidth)
+        assertEquals(valid.opusFlags, decoded.opusFlags)
+        assertEquals(valid.bitrateKbps, decoded.bitrateKbps)
+        assertEquals(valid.packetLoss, decoded.packetLoss)
+    }
+
+    @Test
+    fun connectAckPayload_encodeRoundtripsAndRejectsInvalidParams() {
+        val ack = Udp2CalProtocol.ConnectAckPayload(
+            reverseSsrc = 0x11223344,
+            payloadType = Udp2CalProtocol.OPUS_PAYLOAD_TYPE,
+            frameMs = Udp2CalProtocol.OPUS_FRAME_MS,
+            forwardSsrc = 0x55667788,
+        )
+        assertTrue(ack.isValid())
+        val encoded = ack.encode()!!
+        assertArrayEquals(
+            bytes(0x11, 0x22, 0x33, 0x44, 0x6F, 0x0A, 0x55, 0x66, 0x77, 0x88),
+            encoded,
+        )
+        val decoded = Udp2CalProtocol.ConnectAckPayload.decode(encoded, 0, encoded.size)!!
+        assertEquals(ack.reverseSsrc, decoded.reverseSsrc)
+        assertEquals(ack.payloadType, decoded.payloadType)
+        assertEquals(ack.frameMs, decoded.frameMs)
+        assertEquals(ack.forwardSsrc, decoded.forwardSsrc)
+
+        assertFalse(
+            Udp2CalProtocol.ConnectAckPayload(0, 110, 10, 1).isValid()
+        )
+        assertNull(Udp2CalProtocol.ConnectAckPayload(0, 110, 10, 1).encode())
+        assertNull(Udp2CalProtocol.ConnectAckPayload(0, 111, 20, 1).encode())
+    }
+
+    @Test
+    fun buildControl_requiresExactDeviceIdLength() {
+        val payload = ByteArray(0)
+        // 8 字节合法 ID：正常产出 15 字节控制头
+        assertTrue(
+            Udp2CalProtocol.buildControl(
+                Udp2CalProtocol.TYPE_DATA, deviceId, payload
+            ).isNotEmpty()
+        )
+        // 7 字节（短）与 9 字节（长）都必须被 JNI 拒绝，不能静默截断
+        assertTrue(
+            Udp2CalProtocol.buildControl(
+                Udp2CalProtocol.TYPE_DATA, ByteArray(7) { 1 }, payload
+            ).isEmpty()
+        )
+        assertTrue(
+            Udp2CalProtocol.buildControl(
+                Udp2CalProtocol.TYPE_DATA, ByteArray(9) { 1 }, payload
+            ).isEmpty()
+        )
     }
 
     @Test
@@ -325,7 +440,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_prebuffersThreeFrames() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         insert(jb, 100, 4800L, true, 1)
         assertEquals(Udp2CalProtocol.Pull.WAIT, jb.pull(0, 50, ByteArray(1275)))
         insert(jb, 101, 5280L, false, 2)
@@ -339,7 +454,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_reassemblesOutOfOrder() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         insert(jb, 0, 0L, true, 10)
         insert(jb, 2, 960L, false, 12)
         insert(jb, 3, 1440L, false, 13)
@@ -349,7 +464,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_dropsDuplicateAndLate() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         for (i in 0 until 4) insert(jb, i, 480L * i, i == 0, 20 + i)
         assertEquals(listOf(20, 21), pullTags(jb, 0, 2)) // nextTs = 960
 
@@ -360,7 +475,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_plcOnlyWhenPlayheadReachesGap() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         insert(jb, 0, 0L, true, 1)
         insert(jb, 1, 480L, false, 2)
         insert(jb, 2, 960L, false, 3)
@@ -379,7 +494,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_tailHoleHoldsThenSilences() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         for (i in 0 until 4) insert(jb, i, 480L * i, i == 0, i)
         pullTags(jb, 0, 4)
 
@@ -409,7 +524,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_markerWithBigJumpResyncs() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         for (i in 0 until 4) insert(jb, i, 480L * i, i == 0, i)
         val epoch = jb.epoch
         assertTrue(insert(jb, 50, 480L * 50, true, 99))
@@ -421,7 +536,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_markerWithSmallJumpKeepsBuffer() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         for (i in 0 until 6) insert(jb, i, 480L * i, i == 0, i)
         pullTags(jb, 0, 4)
         val epoch = jb.epoch
@@ -433,7 +548,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_fullWindow_dropsNewestWithoutResync() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         for (i in 0 until 4) insert(jb, i, 480L * i, i == 0, i)
         pullTags(jb, 0, 2) // nextSeq = 2，窗口 2..=65
         for (i in 4..(Udp2CalProtocol.MAX_REORDER_PACKETS + 1)) {
@@ -455,7 +570,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_handlesSeqAndTsWrap() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         val baseTs = 0xFFFFFF00L
         val baseSeq = 0xFFFE
         for (i in 0 until 8) {
@@ -474,7 +589,7 @@ class Udp2CalProtocolTest {
         // 接收端同时用 PLC/静音把 nextSeq 推进了同样的量。恢复包时间戳连续、
         // 序号却落后——必须按时间戳重新对齐，否则整条后续流会被永久丢弃
         // （M=1 重同步分支在旧实现里永远不可达）。
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         for (i in 0 until 8) insert(jb, i, 480L * i, i == 0, i + 1)
         pullTags(jb, 0, 8)
         for (k in 0 until 50L) jb.pull(0, 0, ByteArray(1275))
@@ -505,7 +620,7 @@ class Udp2CalProtocolTest {
      */
     @Test
     fun jitter_pullSurvivesVariablePayloadLengths() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         val out = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)
         val short = ByteArray(1) { 0x11 }
         val long = ByteArray(100) { 0x22 }
@@ -529,7 +644,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_pullTrimAdvancesTheTimeline() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         val out = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)
         for (i in 0 until 12) insert(jb, 100 + i, 4800L + 480L * i, i == 0, i + 1)
         assertEquals(120, jb.waterMs())
@@ -547,7 +662,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_pullTrimNeverRunsPastArrivedMedia() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         for (i in 0 until 4) insert(jb, i, 480L * i, i == 0, i + 1)
         // 先进 PLAYING（ringMs >= DECODE_LIMIT_MS 让 pull 返回 WAIT、不推进播放头）
         val out = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)
@@ -566,7 +681,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun jitter_pullTrimNeedsAPlayingBuffer() {
-        val jb = Udp2CalProtocol.JitterBuffer()
+        val jb = newJitter()
         val out = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)
         insert(jb, 0, 0L, true, 1)
         insert(jb, 1, 480L, false, 2)
@@ -578,7 +693,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun stepAbsorberIgnoresNormalWaterNoise() {
-        val a = Udp2CalProtocol.StepAbsorber()
+        val a = newStepAbsorber()
         // 稳态：水位在目标 ±2 帧内跳，总量远低于 target+EXCESS
         for (w in intArrayOf(150, 160, 140, 155, 145, 150)) {
             val d = a.decide(w, 44, true, 150)
@@ -590,7 +705,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun stepAbsorberRequiresSustainedExcess() {
-        val a = Udp2CalProtocol.StepAbsorber()
+        val a = newStepAbsorber()
         val t0 = System.nanoTime()
         fun at(ms: Long) = a.decideAt(270, 44, true, 150, t0 + ms * 1_000_000L)
         // 第一次只建立基准（内部 primed），不计时
@@ -607,7 +722,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun stepAbsorberTrimsWhenWaterExceedsTargetWindow() {
-        val a = Udp2CalProtocol.StepAbsorber()
+        val a = newStepAbsorber()
         val t0 = System.nanoTime()
         // 总量 270 > target + STEP_TRIM_EXCESS_MS，但必须持续 HOLD 才动手
         assertEquals(0, a.decideAt(210, 60, true, 150, t0).frames)
@@ -620,7 +735,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun stepAbsorberRespectsThePerMinuteLimit() {
-        val a = Udp2CalProtocol.StepAbsorber()
+        val a = newStepAbsorber()
         var now = System.nanoTime()
         var trimmed = 0
         var limited = 0
@@ -641,7 +756,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun stepAbsorberOnlyActsOncePlaying() {
-        val a = Udp2CalProtocol.StepAbsorber()
+        val a = newStepAbsorber()
         // 预缓冲期水位从 0 爬升：不得当成阶跃
         val t0 = System.nanoTime()
         assertEquals(0, a.decideAt(210, 44, false, 150, t0).frames)
@@ -671,7 +786,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun drift_setTargetAppliesAndClamps() {
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         d.setTargetMs(120)
         assertEquals(120, d.targetMs())
         d.setTargetMs(1)
@@ -684,7 +799,7 @@ class Udp2CalProtocolTest {
     @Test
     fun drift_onTargetDoesNothing() {
         // 水位稳定在目标上：比率一动不动
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         val dev = longArrayOf(0)
         d.update(Udp2CalProtocol.WATER_TARGET_MS, dev[0])
         val a = runPi(d, Udp2CalProtocol.WATER_TARGET_MS, 1000, dev)
@@ -696,7 +811,7 @@ class Udp2CalProtocolTest {
     fun drift_ratioHasExpectedSignAndStaysBounded() {
         // 水位高出目标 40 ms：比率向上顶，但绝不越过 ±0.5%
         val high = Udp2CalProtocol.WATER_TARGET_MS + 40
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         val dev = longArrayOf(0)
         d.update(high, dev[0])
         // KP 只有 20 ppm/ms：40 ms 偏差 → 800 ppm；积分项权限只有 1500 ppm
@@ -717,7 +832,7 @@ class Udp2CalProtocolTest {
         )
         // 反方向对称
         val low = Udp2CalProtocol.WATER_TARGET_MS - 60
-        val d2 = Udp2CalProtocol.DriftController()
+        val d2 = newDrift()
         val dev2 = longArrayOf(0)
         d2.update(low, dev2[0])
         val a = runPi(d2, low, 20_000, dev2)
@@ -731,7 +846,7 @@ class Udp2CalProtocolTest {
     @Test
     fun drift_ratioSlewIsGradual() {
         // 单次比率更新步进受限：不允许一帧之内跳到满幅（那是可闻的变调台阶）
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         val dev = longArrayOf(0)
         d.update(300, dev[0])
         var prev = 0.0
@@ -755,7 +870,7 @@ class Udp2CalProtocolTest {
     fun drift_closedLoopSettlesOnTargetWithoutOffset() {
         // PI 与纯比例的根本区别：纯比例必然留静差（水位永远差一点），
         // 这里要求稳态偏差 → 0，且稳态比率 → 0（不再有任何变调）。
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         val dev = longArrayOf(0)
         // 生产在预缓冲阶段门控 PI（见 prebuffer 测试），这里从目标下方 20 ms
         // 起步，避免把预缓冲亏空误当成稳态偏差。
@@ -780,7 +895,7 @@ class Udp2CalProtocolTest {
     fun drift_closedLoopTracksClockSkew() {
         // 闭环里出现 300 ppm 的持续速率差（前馈没跟上的部分）：PI 必须靠积分项
         // 把比率推到 +300 ppm 附近，让水位稳定在目标上（无静差）。
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         val dev = longArrayOf(0)
         var water = Udp2CalProtocol.WATER_TARGET_MS.toDouble()
         d.update(water.toInt(), dev[0])
@@ -807,7 +922,7 @@ class Udp2CalProtocolTest {
     @Test
     fun drift_integralIsAntiWindup() {
         // 长期饱和不得让积分项越界蓄能，否则退饱和时会长时间反向过冲
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         val dev = longArrayOf(0)
         d.update(300, dev[0])
         runPi(d, 300, 30_000, dev) // 300 s 极端高水位
@@ -822,7 +937,7 @@ class Udp2CalProtocolTest {
     fun drift_jitterInBandBarelyModulatesRatio() {
         // 规范 §六 风险 2：比例项不得把网络抖动变成变调。
         // ±4 ms、周期 1 s 的水位抖动 → 比率调制必须远小于 500 ppm。
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         val dev = longArrayOf(0)
         d.update(Udp2CalProtocol.WATER_TARGET_MS, dev[0])
         var worst = 0.0
@@ -841,7 +956,7 @@ class Udp2CalProtocolTest {
     @Test
     fun drift_ignoresRepeatedUpdatesWithoutTimePassing() {
         // 计时用声卡帧数：没有新的设备帧就不评估，避免忙等循环虚增积分
-        val d = Udp2CalProtocol.DriftController()
+        val d = newDrift()
         val dev = longArrayOf(0)
         d.update(Udp2CalProtocol.WATER_TARGET_MS, dev[0])
         runPi(d, 120, 100, dev)
@@ -856,7 +971,7 @@ class Udp2CalProtocolTest {
     fun drift_worksAt44k1DeviceRate() {
         // 计时按设备率折算：44.1 kHz 上 441 帧 = 10 ms
         val high = Udp2CalProtocol.WATER_TARGET_MS + 60
-        val d = Udp2CalProtocol.DriftController(44100)
+        val d = newDrift(44100)
         val dev = longArrayOf(0)
         d.update(high, dev[0])
         repeat(2000) {
@@ -873,7 +988,7 @@ class Udp2CalProtocolTest {
     fun resampler_outputsExpectedFrameRate() {
         // 48k → 48k、比率 1：100 块 480 帧应收敛到 48000 附近
         // （首块少半个窗长，群延迟固定 ≈24.5 样本，不是丢样）
-        val r = StreamResampler(2)
+        val r = newResampler(2)
         r.setSourceRate(48000, 48000)
         val pcm = ShortArray(960) { 1000 }
         var total = 0L
@@ -887,7 +1002,7 @@ class Udp2CalProtocolTest {
         var fast = 0L
         var slow = 0L
         for ((adjust, target) in listOf(0.005 to 47737L, -0.005 to 48217L)) {
-            val r = StreamResampler(2)
+            val r = newResampler(2)
             r.setSourceRate(48000, 48000)
             r.setAdjust(adjust)
             val pcm = ShortArray(960) { 1000 }
@@ -905,7 +1020,7 @@ class Udp2CalProtocolTest {
     @Test
     fun resampler_keepsPhaseAcrossBlocks() {
         // 44.1 kHz 设备：10 块 480 帧 → 约 4386 帧（相位跨块连续，不丢不重）
-        val r = StreamResampler(2)
+        val r = newResampler(2)
         r.setSourceRate(48000, 44100)
         val pcm = ShortArray(960) { 1000 }
         var total = 0L
@@ -916,7 +1031,7 @@ class Udp2CalProtocolTest {
     @Test
     fun resampler_passesDcWithoutRipple() {
         // 每相按 DC 增益归一：恒定直流必须原样通过（±1 量化级）
-        val r = StreamResampler(2)
+        val r = newResampler(2)
         r.setSourceRate(48000, 48000)
         r.setAdjust(0.001)
         val pcm = ShortArray(960) { 500 }
@@ -933,7 +1048,7 @@ class Udp2CalProtocolTest {
     @Test
     fun resampler_hasNoClickAtBlockBoundaries() {
         // 1 kHz 正弦（48 样本一个周期）：块边界不得出现台阶
-        val r = StreamResampler(2)
+        val r = newResampler(2)
         r.setSourceRate(48000, 48000)
         r.setAdjust(0.0005)
         val pcm = ShortArray(960)
@@ -962,7 +1077,7 @@ class Udp2CalProtocolTest {
 
     @Test
     fun resampler_clampsAdjust() {
-        val r = StreamResampler(2)
+        val r = newResampler(2)
         r.setSourceRate(48000, 48000)
         r.setAdjust(9.0)
         assertEquals(1.0 + Udp2CalProtocol.RESAMPLE_MAX_ADJUST, r.ratio, 1e-12)
@@ -1144,6 +1259,103 @@ class Udp2CalProtocolTest {
         assertEquals("浮点常量个数", expected.size, actual.size)
         for (i in expected.indices) {
             assertEquals("第 $i 项浮点常量与 Rust 不一致", expected[i], actual[i], 0.0)
+        }
+    }
+
+    // ═══════ JNI 句柄/输出容量健壮性 ═══════
+
+    @Test
+    fun jitter_pullWithSmallOutputDoesNotConsumeOrLoseFrame() {
+        val jb = newJitter()
+        val full = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)
+        val tiny = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD - 1)
+        for (i in 0 until 4) {
+            assertTrue(jb.insert(100 + i, 4800L + 480L * i, i == 0, bytes(i + 1), 0, 1))
+        }
+
+        // 容量不足：返回 WAIT 且不改任何状态
+        val seqBefore = jb.nextSeq
+        val tsBefore = jb.nextTs
+        val pulledBefore = jb.pulledLength
+        assertEquals(Udp2CalProtocol.Pull.WAIT, jb.pull(0, 40, tiny))
+        assertEquals(Udp2CalProtocol.Pull.WAIT, jb.pull(0, 40, ByteArray(0)))
+        assertEquals(seqBefore, jb.nextSeq)
+        assertEquals(tsBefore, jb.nextTs)
+        assertEquals(pulledBefore, jb.pulledLength)
+
+        // 换足够大缓冲：第一帧真实载荷仍在
+        assertEquals(Udp2CalProtocol.Pull.PACKET, jb.pull(0, 40, full))
+        assertEquals(1, jb.pulledLength)
+        assertEquals(1, full[0].toInt())
+
+        // pullTrim 同理：小缓冲不消费，大缓冲取到下一帧
+        val seq2 = jb.nextSeq
+        assertEquals(Udp2CalProtocol.Pull.WAIT, jb.pullTrim(tiny))
+        assertEquals(seq2, jb.nextSeq)
+        assertEquals(Udp2CalProtocol.Pull.PACKET, jb.pullTrim(full))
+        assertEquals(1, jb.pulledLength)
+        assertEquals(2, full[0].toInt())
+
+        // peek 同理：小缓冲返回 0（不消费），大缓冲返回负载长度
+        val seq3 = jb.nextSeq
+        assertEquals(0, jb.peek(tiny))
+        assertEquals(0, jb.peek(ByteArray(0)))
+        assertEquals(seq3, jb.nextSeq)
+        assertEquals(1, jb.peek(full))
+        assertEquals(3, full[0].toInt())
+        // peek 后 pull 仍能取到同一帧
+        assertEquals(Udp2CalProtocol.Pull.PACKET, jb.pull(0, 40, full))
+        assertEquals(3, full[0].toInt())
+    }
+
+    @Test
+    fun nativeHandles_closeIsIdempotentAndThreadSafe() {
+        // 多线程并发 close：只剩一个线程实际 destroy，其余安全返回
+        val jb = Udp2CalProtocol.JitterBuffer()
+        val threads = List(4) { Thread { jb.close() } }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        jb.close() // 再次 close 仍幂等
+        assertEquals(0L, jb.nextSeq)
+        assertEquals(0, jb.waterMs())
+        assertEquals(
+            0,
+            jb.pull(0, 0, ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)),
+        )
+
+        val sa = Udp2CalProtocol.StepAbsorber()
+        sa.close()
+        sa.close()
+        assertEquals(0L, sa.hits)
+
+        val dc = Udp2CalProtocol.DriftController()
+        dc.close()
+        dc.close()
+        assertEquals(0, dc.targetMs())
+
+        val de = newDeviceRate()
+        de.close()
+        de.close()
+        assertNull(de.feedforward())
+    }
+
+    @Test
+    fun rsProcess_acceptsPerCallOutputBoundNotGlobalWorstCase() {
+        val h = ProtocolNative.rsCreate(2)
+        assertTrue(h != 0L)
+        try {
+            ProtocolNative.rsSetSourceRate(h, 48000, 48000)
+            val src = ShortArray(960)
+            // 480 帧只需约 481×2 shorts（远小于 rsMaxOutputShorts 的全局最坏上界）
+            val perCall = ShortArray(1000)
+            val n = ProtocolNative.rsProcess(h, src, 0, 480, perCall)
+            assertTrue("按次上界缓冲应被接受，返回 $n", n >= 0)
+            assertTrue(n <= perCall.size)
+            // 明显过小的输出缓冲仍被拒绝（-1），且不改变结果代码语义
+            val tooSmall = ShortArray(10)
+            assertEquals(-1, ProtocolNative.rsProcess(h, src, 0, 480, tooSmall))
+        } finally {
+            ProtocolNative.rsDestroy(h)
         }
     }
 }

@@ -5,7 +5,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
+import threading
+import time
+import uuid
 from pathlib import Path
 
 # ---------------------------------------------------------------- 路径
@@ -132,3 +137,109 @@ NETWORK_FAILURE_MARKERS = (
 def expand(path_pattern: str) -> str:
     """展开路径中的 Windows 环境变量（含 %VAR% 语法）。"""
     return os.path.expandvars(path_pattern)
+
+
+# ---------------------------------------------------------------- 并发安全辅助
+#
+# 多个 build.bat 并发执行时，缓存下载、local.properties、Gradle init 脚本与
+# 日志文件都可能是同一路径。这里集中提供唯一临时名、原子替换与跨进程文件锁，
+# 避免固定 .part 文件互相覆盖、半写文件被对方读到，以及同秒日志被截断。
+
+
+def unique_token() -> str:
+    """返回在进程内/跨进程都足够唯一的短标识。"""
+    return "{}-{}-{}".format(os.getpid(), time.time_ns(), uuid.uuid4().hex[:8])
+
+
+def unique_temp_path(path) -> Path:
+    """在目标文件同目录生成唯一临时文件路径（保证 os.replace 同盘原子）。"""
+    target = Path(path)
+    return target.with_name(".{}.{}.tmp".format(target.name, unique_token()))
+
+
+def atomic_write_text(path, text: str, encoding: str = "utf-8", errors: str = "strict") -> None:
+    """先写唯一临时文件再 os.replace，读到的一定是完整内容。"""
+    target = Path(path)
+    temp = unique_temp_path(target)
+    try:
+        temp.write_text(text, encoding=encoding, errors=errors)
+        os.replace(str(temp), str(target))
+    except BaseException:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+_LOCK_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def file_lock(target):
+    """基于目标路径的跨进程互斥锁（Windows msvcrt / POSIX fcntl）。
+
+    锁文件放在 CACHE_DIR/locks 下，不污染项目目录；进程异常退出时由 OS
+    释放。同一线程对同一目标的重入不会自锁。若锁目录不可写则降级为不加锁，
+    避免只读环境完全无法构建。
+    """
+    lock_dir = CACHE_DIR / "locks"
+    key = hashlib.sha1(str(Path(target).resolve()).lower().encode("utf-8")).hexdigest()
+    held = getattr(_LOCK_STATE, "held", None)
+    if held is None:
+        held = set()
+        _LOCK_STATE.held = held
+    if key in held:
+        yield
+        return
+    lock_path = lock_dir / (key + ".lock")
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        handle = open(str(lock_path), "a+b")
+    except OSError:
+        yield
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+            except OSError:
+                pass
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+            if os.name == "nt":
+                try:
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                try:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        handle.close()

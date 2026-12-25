@@ -16,6 +16,13 @@ def _java(major: int) -> envmod.JavaInfo:
     return envmod.JavaInfo(Path("jdk{}".format(major)), version=str(major), major=major)
 
 
+def _make_java(root: Path, version: str) -> Path:
+    (root / "bin").mkdir(parents=True, exist_ok=True)
+    (root / "bin" / "java.exe").write_text("", encoding="ascii")
+    (root / "release").write_text('JAVA_VERSION="{}"\n'.format(version), encoding="ascii")
+    return root
+
+
 class SelectJavaTest(unittest.TestCase):
     def test_jdk_above_max_is_rejected(self):
         for major in (23, 25):
@@ -30,6 +37,30 @@ class SelectJavaTest(unittest.TestCase):
 
     def test_supported_jdk_is_selected(self):
         self.assertEqual(envmod.select_java(FakeLogger(), candidates=[_java(21)]).major, 21)
+
+    def test_relative_java_home_selects_matching_supported_jdk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            jdk17 = _make_java(root / "jdk17", "17.0.9")
+            jdk21 = _make_java(root / "jdk21", "21.0.1")
+            candidates = [
+                envmod.JavaInfo(jdk21, "21.0.1", 21),
+                envmod.JavaInfo(jdk17, "17.0.9", 17),
+            ]
+            old_cwd = os.getcwd()
+            os.chdir(str(root))
+            try:
+                with patch.dict(os.environ, {"JAVA_HOME": "jdk17"}):
+                    chosen = envmod.select_java(FakeLogger(), candidates=candidates)
+                self.assertEqual(chosen.major, 17)
+                with patch.dict(os.environ, {"JAVA_HOME": str(jdk17)}):
+                    chosen = envmod.select_java(FakeLogger(), candidates=candidates)
+                self.assertEqual(chosen.major, 17)
+                with patch.dict(os.environ, {"JAVA_HOME": str(jdk21) + os.sep}):
+                    chosen = envmod.select_java(FakeLogger(), candidates=candidates)
+                self.assertEqual(chosen.major, 21)
+            finally:
+                os.chdir(old_cwd)
 
     def test_explicit_preferred_wins_over_java_home(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -219,8 +219,10 @@ impl DriftController {
         }
 
         // ── 斜率限制（1%/s，按真实 dt 缩放）：不让比例项跳变成可闻的变调 ──
+        // `steps = dt_ms / 10 ms` 已带极小下界 1e-3；不得再 `.max(1.0)`，
+        // 否则 5–9 ms 的实际更新仍按 10 ms 步长限速，等于 2%/s。
         let target = want.clamp(-RESAMPLE_MAX_ADJUST, RESAMPLE_MAX_ADJUST);
-        let slew = RATIO_SLEW_STEP * steps.max(1.0);
+        let slew = RATIO_SLEW_STEP * steps;
         let step = (target - self.adjust).clamp(-slew, slew);
         self.adjust = (self.adjust + step).clamp(-RESAMPLE_MAX_ADJUST, RESAMPLE_MAX_ADJUST);
         self.ratio_updates += 1;
@@ -521,6 +523,38 @@ mod tests {
             worst * 1e6,
             worst * 1e6 / 578.0
         );
+    }
+
+    #[test]
+    fn drift_ratio_slew_scales_with_five_ms_updates() {
+        // 5 ms 间隔评估（dt_ms >= PI_MIN_UPDATE_MS）：单次步进必须按真实
+        // dt 缩放到 0.5×RATIO_SLEW_STEP，不能沿用旧的 `.max(1.0)` 放大 2 倍。
+        let mut d = DriftController::with_target(48_000, WATER_TARGET_MS);
+        let high = WATER_TARGET_MS + 180;
+        let mut dev = 0u64;
+        // 首个 5 ms 间隔只建立低通基准
+        dev += 240;
+        assert_eq!(d.update(high, dev), 0.0);
+
+        let max_step = RATIO_SLEW_STEP * 0.5;
+        let mut prev = d.adjust();
+        for i in 0..40 {
+            dev += 240;
+            let u = d.update(high, dev);
+            let delta = (u - prev).abs();
+            assert!(
+                delta <= max_step + 1e-12,
+                "第 {i} 次 5 ms 步进超过 0.5×RATIO_SLEW_STEP: {delta} > {max_step}"
+            );
+            assert!(u > prev, "持续高水位应正向爬升: {prev} → {u}");
+            prev = u;
+        }
+        let max_cumulative = 20.0 * RATIO_SLEW_STEP;
+        assert!(
+            (prev - max_cumulative).abs() < 1e-9,
+            "200 ms 最多走 20 个 10 ms 步进: {prev} vs {max_cumulative}"
+        );
+        assert!(d.ratio_updates >= 40);
     }
 
     #[test]

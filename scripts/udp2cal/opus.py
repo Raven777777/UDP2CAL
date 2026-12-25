@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
+import os
+import re
 import shutil
 import tarfile
 import tempfile
@@ -105,27 +108,99 @@ def _apply_patch(tree: Path, logger) -> bool:
 
 
 def _download(dest: Path, logger, proxy) -> bool:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    temp = dest.with_name(dest.name + ".part")
-    opener = urllib.request.build_opener()
-    if proxy is not None:
+    temp = dest.with_name("{}.{}.part".format(dest.name, config.unique_token()))
+    if proxy is None:
+        # 默认 build_opener() 会带上读取环境变量/注册表的 ProxyHandler，
+        # 失效的系统代理会让直连下载失败；显式传空 ProxyHandler 禁用代理。
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    else:
         logger.info("代理: {}".format(proxy.describe()))
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy.url, "https": proxy.url})
         )
     logger.info("下载 {}".format(TARBALL_URL))
     try:
+        # 缓存目录不可创建（只读检出/父路径是文件/权限）时应记录错误并返回 False，
+        # 与下载失败保持同一错误处理路径，而不是把 OSError 抛给调用方。
+        dest.parent.mkdir(parents=True, exist_ok=True)
         with opener.open(TARBALL_URL, timeout=60) as response, open(str(temp), "wb") as handle:
             shutil.copyfileobj(response, handle, _CHUNK)
-        temp.replace(dest)
-    except (OSError, urllib.error.URLError) as exc:
+        os.replace(str(temp), str(dest))
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
         logger.error("下载失败: {}".format(exc))
+        return False
+    finally:
+        # 任何失败（含 IncompleteRead 等 HTTPException、KeyboardInterrupt）都不留 .part；
+        # 成功时 os.replace 已移走临时文件，此处不存在也无害。
         try:
-            temp.unlink()
+            if temp.exists():
+                temp.unlink()
         except OSError:
             pass
-        return False
     logger.ok("已下载 {}（{:.1f} MB）".format(TARBALL_NAME, dest.stat().st_size / 1048576.0))
+    return True
+
+
+def _safe_extract(tar: tarfile.TarFile, dest: Path, logger) -> bool:
+    """手动逐条安全解包，兼容老版本 Python 且不受 tarfile filter 可用性影响。
+
+    只接受 `opus-<version>/` 下的普通文件与目录；拒绝绝对路径、`..`、
+    符号链接/硬链接、设备文件等，避免 tar slip。
+    """
+    dest = dest.resolve()
+    expected_root = "opus-{}".format(OPUS_VERSION)
+    dest_text = str(dest)
+    for member in tar.getmembers():
+        name = member.name.replace("\\", "/")
+        while name.startswith("./"):
+            name = name[2:]
+        if not name or name == ".":
+            continue
+        if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+            logger.error("归档包含绝对路径，拒绝解包: {}".format(member.name))
+            return False
+        parts = [part for part in name.split("/") if part not in ("", ".")]
+        if not parts:
+            continue
+        if any(part == ".." for part in parts):
+            logger.error("归档路径越界，拒绝解包: {}".format(member.name))
+            return False
+        if parts[0] != expected_root:
+            logger.error("归档包含非预期路径，拒绝解包: {}".format(member.name))
+            return False
+        if member.issym() or member.islnk() or not (member.isdir() or member.isfile()):
+            logger.error("归档包含链接或特殊文件，拒绝解包: {}".format(member.name))
+            return False
+        target = dest.joinpath(*parts)
+        try:
+            resolved = target.resolve()
+            if os.path.commonpath([dest_text, str(resolved)]) != dest_text:
+                logger.error("归档路径越界，拒绝解包: {}".format(member.name))
+                return False
+        except (OSError, ValueError):
+            logger.error("归档路径非法，拒绝解包: {}".format(member.name))
+            return False
+        if member.isdir():
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.error("解包目录失败: {}".format(exc))
+                return False
+            continue
+        if target.exists() and target.is_dir():
+            logger.error("归档路径类型冲突: {}".format(member.name))
+            return False
+        source = tar.extractfile(member)
+        if source is None:
+            logger.error("归档文件无法读取: {}".format(member.name))
+            return False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source, open(str(target), "wb") as handle:
+                shutil.copyfileobj(source, handle, _CHUNK)
+        except OSError as exc:
+            logger.error("解包文件失败: {} ({})".format(member.name, exc))
+            return False
     return True
 
 
@@ -135,18 +210,40 @@ def _extract(archive: Path, logger) -> bool:
         logger.error("{} 已存在但不是可用的 Opus {} 源码树".format(tree, OPUS_VERSION))
         logger.hint("确认无需保留后删除该目录再重试")
         return False
-    config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    temp = Path(tempfile.mkdtemp(prefix="opus-", dir=str(config.CACHE_DIR)))
+    try:
+        config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.error("缓存目录不可创建: {}".format(exc))
+        return False
+    try:
+        temp = Path(tempfile.mkdtemp(prefix="opus-", dir=str(config.CACHE_DIR)))
+    except OSError as exc:
+        logger.error("无法创建临时解包目录: {}".format(exc))
+        return False
     try:
         with tarfile.open(str(archive), "r:gz") as tar:
-            if hasattr(tarfile, "data_filter"):
-                tar.extractall(str(temp), filter="data")
-            else:
-                tar.extractall(str(temp))
+            if not _safe_extract(tar, temp, logger):
+                return False
         root = temp / "opus-{}".format(OPUS_VERSION)
+        if not root.is_dir():
+            logger.error("归档缺少 {} 目录".format(root.name))
+            return False
         if not _apply_patch(root, logger):
             return False
-        shutil.move(str(root), str(tree))
+        if tree.exists():
+            # 并发解包或用户目录在解包期间出现：不覆盖，复用/报错由 ensure 判断
+            if _version(tree) == OPUS_VERSION and _patched(tree):
+                logger.ok("检测到已存在的 Opus {} 源码树，复用 {}".format(OPUS_VERSION, tree))
+                return True
+            logger.error("{} 已存在但不是可用的 Opus {} 源码树".format(tree, OPUS_VERSION))
+            return False
+        try:
+            os.rename(str(root), str(tree))
+        except OSError:
+            if tree.exists() and _version(tree) == OPUS_VERSION and _patched(tree):
+                logger.ok("检测到并发解包结果，复用 {}".format(tree))
+                return True
+            raise
         logger.ok("已解包到 {}".format(tree))
         return True
     except (OSError, tarfile.TarError) as exc:
@@ -156,8 +253,7 @@ def _extract(archive: Path, logger) -> bool:
         shutil.rmtree(str(temp), ignore_errors=True)
 
 
-def ensure(logger, proxy=None) -> bool:
-    """确保 `opus-src/` 可用；必要时下载、校验、解包并打补丁。"""
+def _ensure_locked(logger, proxy) -> bool:
     state = check(logger)
     if state is True:
         return True
@@ -190,3 +286,9 @@ def ensure(logger, proxy=None) -> bool:
             return False
         logger.ok("SHA256 校验通过")
     return _extract(archive, logger)
+
+
+def ensure(logger, proxy=None) -> bool:
+    """确保 `opus-src/` 可用；必要时下载、校验、解包并打补丁。"""
+    with config.file_lock(config.OPUS_DIR):
+        return _ensure_locked(logger, proxy)

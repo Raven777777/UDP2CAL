@@ -4,15 +4,31 @@
 
 ## 运行
 
-双击 `start.bat` 即可（缺依赖时会自动安装，关闭窗口即停止服务）。手动运行：
+双击 `start.bat` 即可（要求 Python ≥3.8，缺依赖时会自动安装并透传 `app.py` 退出码，关闭窗口即停止服务）。手动运行：
 
 ```bash
 pip install -r requirements.txt
-python app.py            # 默认 8000 端口
+python app.py                                   # 默认 8000 端口、监听 0.0.0.0
 python app.py --port 9000
+python app.py --host 127.0.0.1 --ip 192.168.1.20
+python app.py --stun-host 192.168.1.20
 ```
 
+- `--host`：HTTP/STUN 绑定地址（默认 `0.0.0.0`）。
+- `--ip`：向手机通告的 PC 局域网 IP（默认自动探测可用局域网地址）。
+- `--stun-host`：通告给浏览器的 STUN 主机（默认与 `--ip` 相同）。
+- 自动探测会排除 TUN/VPN、回环、链路本地、未指定、组播、`198.18.0.0/15`、`100.64.0.0/10` 等地址；无法确定可用 LAN 地址时直接报错退出，不猜地址。
+- 默认绑定 `0.0.0.0` 且无鉴权，启动时会在 stderr 提示仅在可信局域网使用；Windows 上使用独占绑定（`SO_EXCLUSIVEADDRUSE`）。
+
 电脑浏览器打开终端打印的地址（用局域网 IP，不要用 `localhost`），手机扫页面上的二维码。两端要在同一 Wi-Fi / 局域网，手机测试页保持前台。Windows 防火墙需放行 Python 的 TCP 8000（或指定端口）和 UDP 3478 / 53478。
+
+## 安全与会话限制
+
+- 页面/会话 token 只能来自访问 `/` 创建的会话（格式 `[A-Za-z0-9_-]{6,128}`）；未知或非法会话在 API 返回 403、缺失返回 400。
+- 页面模板注入的 token 与 STUN URL 使用 JS 字面量转义（替换 `__TOKEN__`/`__STUN_URL__`），不直接拼接。
+- 会话上限 64（LRU 淘汰）；并发连接上限 64，超限由固定拒绝工作池 `REJECT_WORKERS = 4` + 有界队列 `REJECT_QUEUE_SIZE = 64` 返回 503（队列满/关闭中由 accept 线程短超时直接发 503 并关闭，不再每个连接新建线程）；每会话 WebSocket 上限 32（超限 503）；WS 空闲超时 30 s 或收到客户端 Close 后立即发送 FIN 并释放槽位（约 1× `WS_IDLE_TIMEOUT_S`，此前约 2×）；请求体上限 1 MiB（`MAX_BODY_BYTES`）；socket 超时 30 s。
+- 请求体校验：任意 `Transfer-Encoding`（含 `chunked`）返回 400 + `Connection: close`；重复/冲突 `Content-Length` 返回 400；`Content-Length` 必须匹配 `^[0-9]+$`（拒绝 `+N`、`2_1`、负数）。
+- 错误/过载响应（400/503）先做有界排空再关闭，让 Windows 收到 FIN 而不是 RST：单次 `recv` 最多 64 KiB，总量上限 `DRAIN_MAX_BYTES = MAX_BODY_BYTES = 1 MiB`，时间上限 75 ms；连接处理不因慢客户端无限阻塞。
 
 ## 能测什么
 

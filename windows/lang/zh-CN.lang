@@ -20,7 +20,7 @@ footer.latency = 延迟 {ms}ms · 丢样 {dropped} · 欠载 {underrun}
 footer.broadcast_addr = 广播地址: 255.255.255.255:{port}
 footer.reverse_on = ● 反向串流已启用
 footer.reverse_off = ○ 反向串流未启用
-footer.broadcasting = ● 广播中
+footer.discoverable = ● 可被发现
 footer.muted = ● 已静音
 
 ui.listen_port = 监听端口
@@ -38,16 +38,20 @@ unit.db = dB
 unit.ms = ms
 
 
-notice.firewall_and_tray = {err}；托盘不可用，关闭窗口将直接退出
 notice.tray_unavailable = 托盘不可用，关闭窗口将直接退出
+notice.applying_firewall = 正在应用防火墙规则…
+notice.start_timeout = 应用防火墙规则超时，请重试
+notice.start_interrupted = 启动已中断，请重试
 notice.config_save_failed = 配置保存失败：{err}
 notice.port_invalid = 端口号无效，请输入 1-65535
 notice.port_zero = 端口号不能为 0
 notice.port_reserved = 端口 {port} 保留给局域网发现服务，请改用其它端口
 notice.ip_empty = 监听地址不能为空
 notice.ip_invalid = 监听地址「{ip}」不是合法的 IP
-notice.firewall_restore_failed = 无法为端口 {port} 添加防火墙规则，仍使用原端口 {old_port}；原端口规则恢复也失败（{re}）。请以管理员身份运行后重试
-notice.firewall_failed = 无法为端口 {port} 添加防火墙规则，仍使用原端口 {old_port}：{err}。请以管理员身份运行后重试
+notice.firewall_restore_failed = 请以管理员身份运行后重试。无法为端口 {port} 添加防火墙规则，仍使用原端口 {old_port}；原端口规则恢复也失败（{re}）
+notice.firewall_failed = 请以管理员身份运行后重试。无法为端口 {port} 添加防火墙规则，仍使用原端口 {old_port}：{err}
+notice.firewall_and_tray_failed = 无法为端口 {port} 添加防火墙规则（{err}）；托盘不可用，关闭窗口将直接退出
+notice.firewall_and_config_save_failed = 防火墙规则未生效，且配置保存失败：{firewall}；{save_err}
 
 engine.audio_stream_failed = 音频输出流失效，重建失败：请检查 VB-Cable/音频服务后重新开始
 engine.listen_failed = 监听 {addr} 失败：{kind}（端口被占用或地址不可用）
@@ -60,6 +64,7 @@ error.exe_path = 获取程序路径失败: {err}
 error.auto_start_write = 写入自启注册表失败（可能被杀毒软件拦截）: {err}
 error.auto_start_delete = 删除自启注册表失败: {err}
 error.firewall_cmd = 防火墙命令执行失败: {err}
+error.firewall_timeout = 防火墙操作超时（{secs} 秒），已终止
 error.firewall_rule = 防火墙规则添加失败（需要管理员权限）
 error.firewall_rule_detail = 防火墙规则添加失败（需要管理员权限）: {detail}
 

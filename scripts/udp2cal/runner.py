@@ -58,6 +58,9 @@ def needs_shell(program: str) -> bool:
 
 # cmd 二次解析时仍有特殊含义的字符。双引号只能保住空格，保不住这些。
 _CMD_ESCAPE = "&|<>()^%!"
+# 可执行文件路径含 % 时会被 cmd 提前展开（如目录名 "%PATH%"）；通过环境变量
+# 间接传递，cmd 展开变量值后不会对值里的 % 再次展开。
+_BATCH_PATH_ENV = "UDP2CAL_BATCH_PATH"
 
 
 def _quote_cmd_arg(text: str) -> str:
@@ -80,15 +83,32 @@ def build_command(cmd: Sequence[str]) -> Union[str, List[str]]:
     转义命令元字符（`line & del` 不会被拆开），整串再包一层引号，`/s` 让 cmd
     剥掉这层引号后执行。可执行文件本身只加引号——引号已能保住其中的 `&`，
     而 `^` 在引号里不会被 cmd 剥掉，会让路径找不到。
+
+    路径含字面 `%`（如 `%PATH%` 目录名）时，双引号也拦不住 cmd 的变量展开；
+    此时改用 `%UDP2CAL_BATCH_PATH%` 间接引用，由 runner.run/capture 在子进程
+    环境变量里填入真实路径（cmd 不会递归展开变量值里的 `%`）。
     """
     parts = [str(c) for c in cmd]
     if parts and needs_shell(parts[0]):
         args = " ".join(_quote_cmd_arg(part) for part in parts[1:])
-        command = '"{}"'.format(parts[0])
+        if "%" in parts[0]:
+            command = '"%{}%"'.format(_BATCH_PATH_ENV)
+        else:
+            command = '"{}"'.format(parts[0])
         if args:
             command += " " + args
         return 'cmd /d /v:off /s /c "{}"'.format(command)
     return parts
+
+
+def _prepare_env(cmd: Sequence[str], env: dict | None) -> dict | None:
+    """为含 `%` 的批处理路径注入间接引用环境变量。"""
+    parts = [str(c) for c in cmd]
+    if parts and needs_shell(parts[0]) and "%" in parts[0]:
+        prepared = dict(os.environ if env is None else env)
+        prepared[_BATCH_PATH_ENV] = parts[0]
+        return prepared
+    return env
 
 
 def _terminate(proc: subprocess.Popen) -> None:
@@ -137,6 +157,7 @@ def run(
         quiet: 为 True 时不回显输出（仅用于探测类命令）。
     """
     argv = build_command(cmd)
+    env = _prepare_env(cmd, env)
     try:
         proc = subprocess.Popen(
             argv,
@@ -178,33 +199,61 @@ def run(
                 del collected[: len(collected) - tail_lines * 2]
             if logger and not quiet:
                 logger.raw(line)
-    except KeyboardInterrupt:
+        code = proc.wait()
+    except BaseException:
+        # 任何异常（含 KeyboardInterrupt、日志写入失败）都必须结束子进程，
+        # 否则 gradle/cargo 会残留在后台并继续持有锁。
         _terminate(proc)
         raise
     finally:
-        proc.stdout.close()
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
 
-    code = proc.wait()
     return RunResult(code=code, lines=collected[-tail_lines:])
 
 
 def capture(cmd: Sequence[str], cwd: Path | str | None = None, env: dict | None = None, timeout: int = 30) -> RunResult:
-    """静默执行并捕获输出（用于版本探测）。"""
+    """静默执行并捕获输出（用于版本探测）。
+
+    使用 Popen 自行管理超时：超时后通过 _terminate 结束整棵进程树（Windows
+    上 taskkill /T），再读取剩余输出，避免 .bat/.cmd 包装器孙进程持有管道导致卡死。
+    """
     argv = build_command(cmd)
+    env = _prepare_env(cmd, env)
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=str(cwd) if cwd else None,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=timeout,
         )
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, OSError):
         return RunResult(code=127, lines=[])
 
-    text = _decode(proc.stdout or b"")
-    return RunResult(code=proc.returncode, lines=text.splitlines())
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        _terminate(proc)
+        try:
+            out, _ = proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            out = b""
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        text = _decode(out or b"")
+        return RunResult(code=127, lines=text.splitlines())
+    except BaseException:
+        _terminate(proc)
+        raise
+
+    text = _decode(out or b"")
+    return RunResult(code=code, lines=text.splitlines())
 
 
 def clean_env(extra: dict | None = None, unset: Iterable[str] = ()) -> dict:
