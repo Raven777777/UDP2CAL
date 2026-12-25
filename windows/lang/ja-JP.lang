@@ -33,13 +33,6 @@ ui.auto_start = 自動起動
 ui.reverse_stream = 逆方向
 ui.not_enabled = 無効
 
-pair.title = 新しいデバイスの接続要求
-pair.ip = IP  {ip}
-pair.device_id = ID  {id}
-pair.hint = 自分のスマートフォンであることを確認してから許可してください
-pair.allow = 許可
-pair.deny = 拒否
-
 unit.kbps = kbps
 unit.db = dB
 unit.ms = ms
@@ -55,8 +48,6 @@ notice.ip_empty = 待受アドレスを空にすることはできません
 notice.ip_invalid = 待受アドレス「{ip}」は有効な IP ではありません
 notice.firewall_restore_failed = ポート {port} のファイアウォール規則を追加できませんでした。ポート {old_port} を引き続き使用しますが、元の規則の復元にも失敗しました（{re}）。管理者として実行して再試行してください
 notice.firewall_failed = ポート {port} のファイアウォール規則を追加できませんでした。ポート {old_port} を引き続き使用します: {err}。管理者として実行して再試行してください
-notice.pair_allowed = {ip}（{id}）の接続を許可しました。スマートフォンの再接続を待っています
-notice.pair_denied = {ip}（{id}）からの接続要求を拒否しました
 
 engine.audio_stream_failed = 音声出力ストリームでエラーが発生し、再構築できませんでした。VB-Cable/オーディオサービスを確認してから再度開始してください
 engine.listen_failed = {addr} で待ち受けできませんでした: {kind}（ポート使用中またはアドレス使用不可）

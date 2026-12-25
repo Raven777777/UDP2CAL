@@ -305,6 +305,11 @@ impl ReverseShared {
         *self.config.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
+    pub(crate) fn config_for_test(&self) -> OpusReverseConfig {
+        self.config()
+    }
+
     pub fn take_stats(&self) -> ReverseSnapshot {
         self.stats.take()
     }

@@ -1,4 +1,4 @@
-//! 会话控制面：P2P 独占绑定、配对、反向发送器生命周期与 CONNECT 处理。
+//! 会话控制面：P2P 独占绑定、反向发送器生命周期与 CONNECT 处理。
 //!
 //! ## 状态与锁顺序
 //!
@@ -18,8 +18,7 @@
 //! 4. `p2p` —— 绑定关系；
 //! 5. `jitter` —— 正向抖动缓冲；
 //! 6. `reverse_shared.config` —— 反向 Opus 配置；
-//! 7. `pairing_denied` —— 本次运行内被拒设备表；
-//! 8. `decode_thread` / `retry_at` / `reject_log` / `event_log` —— 叶子锁，
+//! 7. `decode_thread` / `retry_at` / `reject_log` / `event_log` —— 叶子锁，
 //!    不与任何其它锁嵌套。
 //!
 //! 实践上绝大多数路径只取一把锁：需要多步时先拿快照、放锁、再操作。
@@ -29,14 +28,13 @@
 //! 任何路径都不允许在持有 `reverse.sender` 时 join：发送线程启动可能要几百
 //! 毫秒，而 keepalive 的 `reverse_sender_alive()` 与 UI 线程都要读这个槽位。
 
-use crate::app::{Message, PairingRequest};
 use crate::audio::AudioStats;
 use crate::capture;
 use crate::config;
 use crate::logf;
 use crate::protocol;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -164,17 +162,6 @@ pub(crate) struct Session {
     /// 反向 Opus 配置 + 发送统计；发送线程持有同一份 `Arc`。
     reverse_shared: Arc<capture::ReverseShared>,
 
-    // ── 配对 ──
-    /// 已批准的手机设备 ID。0 = 未配对：所有 CONNECT 都必须先经过本机确认。
-    paired_device: AtomicU64,
-    /// 已批准设备的来源 IP。只看 IP，不看 Android 每次重连变化的源端口。
-    /// 旧配置无 IP 时同 ID 连接必须重新确认。
-    paired_device_ip: Mutex<Option<IpAddr>>,
-    /// 当前已提示、等待用户处理的设备 ID（0 = 无）。同一时间只弹一个请求。
-    pairing_prompted: AtomicU64,
-    /// 本次运行内被拒绝的设备 ID（不落盘；重启后重新征求确认）。
-    pairing_denied: Mutex<Vec<u64>>,
-
     // ── 运行开关 ──
     /// UI 是否已启动（停止时禁止广播、禁止接收 RTP）
     running: AtomicBool,
@@ -228,8 +215,6 @@ impl Session {
             cfg.get_device_id_bytes(),
             device_name,
             cfg.listen_port,
-            cfg.paired_device,
-            cfg.paired_device_ip,
             cfg.reverse_enabled != 0,
             cfg.resolved_water_target_ms(),
         ))
@@ -239,8 +224,6 @@ impl Session {
         device_id: [u8; protocol::DEVICE_ID_SIZE],
         device_name: String,
         listen_port: u32,
-        paired_device: u64,
-        paired_device_ip: Option<IpAddr>,
         reverse_enabled: bool,
         water_target_ms: u32,
     ) -> Self {
@@ -260,10 +243,6 @@ impl Session {
                 retry_at: Mutex::new(None),
             },
             reverse_shared: Arc::new(capture::ReverseShared::new()),
-            paired_device: AtomicU64::new(paired_device),
-            paired_device_ip: Mutex::new(paired_device_ip),
-            pairing_prompted: AtomicU64::new(0),
-            pairing_denied: Mutex::new(Vec::new()),
             running: AtomicBool::new(false),
             reverse_enabled: AtomicBool::new(reverse_enabled),
             listen_port: AtomicU32::new(listen_port),
@@ -280,8 +259,6 @@ impl Session {
             [1u8; protocol::DEVICE_ID_SIZE],
             "test".into(),
             protocol::DEFAULT_LISTEN_PORT as u32,
-            0,
-            None,
             false,
             protocol::rtp::WATER_TARGET_MS,
         ))
@@ -405,68 +382,6 @@ impl Session {
             self.reset_to_ready();
         }
         expired
-    }
-
-    // ── 配对 ──
-
-    pub(crate) fn paired_device(&self) -> u64 {
-        self.paired_device.load(Ordering::Acquire)
-    }
-
-    /// 用户批准时同时记录来源 IP；新端口不影响同一设备重连。
-    pub(crate) fn set_paired_device(&self, id: u64, ip: IpAddr) {
-        self.paired_device.store(id, Ordering::Release);
-        *self
-            .paired_device_ip
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(ip);
-    }
-
-    pub(crate) fn clear_pairing_prompt(&self) {
-        self.pairing_prompted.store(0, Ordering::Release);
-    }
-
-    /// 单槽 CAS：同时只允许一个待确认设备，重复 CONNECT 不重复弹窗。
-    fn claim_pairing_prompt(&self, id: u64) -> bool {
-        self.pairing_prompted
-            .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    pub(crate) fn is_denied(&self, id: u64) -> bool {
-        self.pairing_denied
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&id)
-    }
-
-    pub(crate) fn deny_pairing(&self, id: u64) {
-        let mut denied = self
-            .pairing_denied
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // 表满时淘汰最早的一条：静默丢弃会让 UI 已提示“已拒绝”的设备
-        // 下次 CONNECT 再次弹窗，拒绝等于没生效。淘汰后仍有界。
-        if denied.len() >= 16 {
-            denied.remove(0);
-        }
-        denied.push(id);
-    }
-
-    fn pairing_action_for(&self, id: u64, src_ip: IpAddr, bound: bool) -> PairingAction {
-        let paired_ip = *self
-            .paired_device_ip
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        pairing_action(
-            self.paired_device(),
-            paired_ip,
-            id,
-            src_ip,
-            self.is_denied(id),
-            self.pairing_prompted.load(Ordering::Acquire),
-            bound,
-        )
     }
 
     // ── 反向配置 / 统计 ──
@@ -723,7 +638,6 @@ impl Session {
         payload: &[u8],
         src_addr: &SocketAddr,
         socket: &tokio::net::UdpSocket,
-        output: &mut iced::futures::channel::mpsc::Sender<Message>,
     ) {
         // 0（已废弃）与 5..=255（保留）都不是本端要处理的消息
         if !self.running()
@@ -766,31 +680,6 @@ impl Session {
             return;
         }
 
-        // ── 配对闸门：绑定前必须由本机用户显式批准 ──
-        // device_id 只是公开标识，不是凭据；未配对的 CONNECT 一律不 ACK、不建立
-        // 绑定、不回调反向编码器，只弹一次确认。用户允许后手机的下一次 1 Hz
-        // CONNECT 才真正建立会话。
-        let device_id = u64::from_be_bytes(header.device_id);
-        match self.pairing_action_for(device_id, src_addr.ip(), same_device) {
-            PairingAction::Allow => {}
-            PairingAction::Ignore => return,
-            PairingAction::Prompt => {
-                if !self.claim_pairing_prompt(device_id) {
-                    return;
-                }
-                if output
-                    .try_send(Message::PairingRequest(PairingRequest {
-                        device_id,
-                        addr: *src_addr,
-                    }))
-                    .is_err()
-                {
-                    self.clear_pairing_prompt();
-                }
-                return;
-            }
-        }
-
         // 反向编码器配置只描述 Windows → Android；内容相同则不下发（避免每秒重置编码器）
         self.reverse_shared.update_config(capture::OpusReverseConfig::from(&cfg));
 
@@ -808,9 +697,6 @@ impl Session {
             });
             // 新会话：抖动缓冲与解码器状态全部重建
             self.reset_media_timeline();
-            // 绑定成功说明该设备已获准：释放可能属于旧弹窗的提示槽，
-            // 否则后续设备的 CONNECT 会因 prompted != 0 永远被 Ignore。
-            self.clear_pairing_prompt();
             // restart 里的 stop 是同步 join，旧线程卡在启动段时可达几百 ms；
             // 移出接收任务（spawn_blocking），避免顶住 RTP/CONNECT 入栈。
             // ACK 不等线程起来：反向包晚 ~百 ms 到达只多喂几帧 PLC。
@@ -921,13 +807,6 @@ fn should_log(gate: &Mutex<Option<Instant>>) -> bool {
     false
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PairingAction {
-    Allow,
-    Prompt,
-    Ignore,
-}
-
 /// 反向目标地址：IPv6 link-local 必须保留 scope_id，否则 `send_to` 直接失败
 /// （表现为正向有声、反向无声）。`SocketAddr::new` 会丢掉 scope_id。
 fn reverse_target(src: &SocketAddr, port: u16) -> SocketAddr {
@@ -939,26 +818,6 @@ fn reverse_target(src: &SocketAddr, port: u16) -> SocketAddr {
             v6.flowinfo(),
             v6.scope_id(),
         )),
-    }
-}
-
-/// 纯决策：已精确验证 endpoint（`bound`）或已配对 ID 且来源 IP 相同才自动放行；
-/// 已拒绝/已有弹窗 → 忽略；否则请求本机确认。旧配置未记录 IP 时也要求重新确认。
-fn pairing_action(
-    paired: u64,
-    paired_ip: Option<IpAddr>,
-    id: u64,
-    src_ip: IpAddr,
-    denied: bool,
-    prompted: u64,
-    bound: bool,
-) -> PairingAction {
-    if bound || (paired == id && paired_ip == Some(src_ip)) {
-        PairingAction::Allow
-    } else if denied || prompted != 0 {
-        PairingAction::Ignore
-    } else {
-        PairingAction::Prompt
     }
 }
 
