@@ -5,6 +5,19 @@
 
 ---
 
+## 未发布 — 2026-12-25 · Android 设置界面精简与默认编码参数调整
+
+- Android 首页采集设置下移除“麦克风音源”“预期延迟”的说明文字；高级设置移除各选项下方的说明文字
+  （测试音、带宽、码率、VBR/DTX、VBR 约束、FEC、预期丢包率），并清理三语言对应字符串资源与
+  `supportingText` / `subtitle` 等未再使用的组件参数。
+- Android 首页目标设备卡片内与分区标题重复的“目标设备”标签移除，仅保留分区标题。
+- Android 首页目标设备卡片与采集设置之间提示条的文案（设备发现/已选择/服务状态与错误）出现后
+  **3 秒自动消失**；持续存在的服务状态错误在自动消失后不因后续状态刷新重复弹出，错误清除或变化后恢复。
+- Android 默认编码参数调整为编码复杂度 **3**、码率 **128 kbps**（`Prefs.DEFAULT_OPUS_COMPLEXITY` /
+  `Prefs.DEFAULT_BITRATE_KBPS`）；带宽、FEC、预期丢包率与目标水位默认值不变。
+- 验证：`android/` `./gradlew.bat :app:testDebugUnitTest --offline` 通过，81 项单元测试全通过
+  （新增 `opusDefaults_matchAndroidDefaults` 锁定默认值）。
+
 ## 未发布 — 2026-12-25 · 构建依赖剪枝
 
 - Windows `windows/Cargo.toml`：

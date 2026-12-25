@@ -212,7 +212,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 反向编码（PC 环回） | 48 kHz / 立体声 / 10 ms | CONNECT 携带 Opus 参数，PC **仅在变化时**应用 |
 | 采样率 | 48 kHz 固定 | 不协商；PC 输出设备非 48 kHz 由 `AudioWriter` 按固定比率重采样 |
 | 帧长 | 10 ms 固定（480 采样） | `frame_ms != 10` 直接拒绝连接 |
-| 码率 | 五档 64/128/256/384/512 kbps（默认 384，上限 512）；`0` 仅作协议兼容 | `clamp_bitrate_kbps()` / `snap_bitrate_kbps()` 两端一致 |
+| 码率 | 五档 64/128/256/384/512 kbps（Android 默认 128，上限 512）；`0` 仅作协议兼容 | `clamp_bitrate_kbps()` / `snap_bitrate_kbps()` 两端一致 |
 | 传输 | 服务端口 UDP，控制包 + 正向 RTP 同 socket | 首字节解复用 |
 | 接收端 | 单方向一个 `JitterBuffer` + 一个解码实例 | 不需要"5 个采样率解码器" |
 | 发现 | Windows 监听 44043，DISCOVER_REPLY 带 `listen_port` | Android 用该端口连接，不再假定 44044；IPv4 广播仅覆盖本地广播域 |

@@ -42,8 +42,6 @@
     <string name="battery_desc">Add to the battery optimization allowlist; some ROMs also require autostart and background data.</string>
 
     <string name="test_tone_title">1 kHz test tone</string>
-    <string name="test_tone_on">Test the audio link without a microphone</string>
-    <string name="test_tone_off">Uses the microphone when off</string>
 
     <string name="opus_status_title">Opus encoding status</string>
     <string name="opus_exclusive">● Exclusive connection</string>
@@ -72,26 +70,14 @@
     <string name="settings_encoding">Encoding parameters</string>
     <string name="settings_complexity">Encoding complexity: %1$d</string>
     <string name="settings_mic_source">Microphone source</string>
-    <string name="settings_mic_source_hint">Raw/recognition bypass system noise processing; changing the source rebuilds capture, and unsupported sources fall back to MIC direct.</string>
     <string name="settings_bandwidth">Audio bandwidth</string>
-    <string name="settings_bandwidth_hint">Limits the encoded frequency range; lower saves bitrate. WB/SWB for voice, FB for music.</string>
     <string name="settings_bitrate">Bitrate</string>
-    <string name="settings_bitrate_hint">%1$d kbps ≈ %2$d bytes/frame (10 ms), Opus limit 1275 bytes</string>
     <string name="settings_dtx">DTX (no transmission when silent)</string>
     <string name="settings_vbr">VBR (dynamic bitrate)</string>
-    <string name="settings_vbr_forced">VBR is forced while DTX is on</string>
     <string name="settings_vbr_constraint">VBR bitrate constraint</string>
-    <string name="settings_vbr_strict">Strictly stay under the target bitrate</string>
-    <string name="settings_vbr_loose">May temporarily exceed the target bitrate</string>
     <string name="settings_fec_section">Forward error correction and loss tolerance</string>
     <string name="settings_fec">FEC (forward error correction)</string>
-    <string name="settings_fec_hint">Redundant data can recover lost packets</string>
     <string name="settings_packet_loss">Expected packet loss: %1$d%%</string>
-    <string name="settings_loss_none">No loss expected; loss resilience disabled</string>
-    <string name="settings_loss_low">Low loss: light redundancy</string>
-    <string name="settings_loss_medium">Medium loss: more redundancy and robustness</string>
-    <string name="settings_loss_high">High loss: maximum redundancy, lower bitrate efficiency</string>
-    <string name="settings_water_target_hint">Target buffer for the PC→phone reverse stream; lower means less latency but more dropouts on jittery networks.</string>
 
     <!-- 主页"采集设置"分区（麦克风音源 / 预期延迟由高级设置上移） -->
     <string name="home_section_capture">Capture settings</string>

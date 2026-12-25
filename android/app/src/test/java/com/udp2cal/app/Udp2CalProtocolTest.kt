@@ -26,6 +26,12 @@ class Udp2CalProtocolTest {
     private fun bytes(vararg v: Int): ByteArray = ByteArray(v.size) { v[it].toByte() }
 
     @Test
+    fun opusDefaults_matchAndroidDefaults() {
+        assertEquals(3, Prefs.DEFAULT_OPUS_COMPLEXITY)
+        assertEquals(128, Prefs.DEFAULT_BITRATE_KBPS)
+    }
+
+    @Test
     fun opusComplexity_isSanitizedOnReadAndWrite() {
         assertEquals(1, Prefs.sanitizeOpusComplexity(Int.MIN_VALUE))
         assertEquals(1, Prefs.sanitizeOpusComplexity(0))

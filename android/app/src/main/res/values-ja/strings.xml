@@ -41,8 +41,6 @@
     <string name="battery_desc">バッテリー最適化の許可リストに追加してください。一部の ROM では自動起動とバックグラウンド通信の許可も必要です。</string>
 
     <string name="test_tone_title">1 kHz テストトーン</string>
-    <string name="test_tone_on">マイクなしで音声経路をテストできます</string>
-    <string name="test_tone_off">オフ時はマイクを使用します</string>
 
     <string name="opus_status_title">Opus エンコード状態</string>
     <string name="opus_exclusive">● 専用接続</string>
@@ -71,26 +69,14 @@
     <string name="settings_encoding">エンコード設定</string>
     <string name="settings_complexity">エンコード複雑度 (Complexity): %1$d</string>
     <string name="settings_mic_source">マイク音源 (Mic Source)</string>
-    <string name="settings_mic_source_hint">Raw/認識はシステムのノイズ処理を通りません。音源を変更するとキャプチャ経路が再構築され、非対応の音源は MIC 直通にフォールバックします。</string>
     <string name="settings_bandwidth">音声帯域幅 (Bandwidth)</string>
-    <string name="settings_bandwidth_hint">エンコードする周波数範囲を制限します。低いほどビットレートを節約できます。音声は WB/SWB、音楽は FB を推奨します。</string>
     <string name="settings_bitrate">ビットレート (Bitrate)</string>
-    <string name="settings_bitrate_hint">%1$d kbps ≈ %2$d バイト/フレーム（10 ms）、Opus の上限は 1275 バイト</string>
     <string name="settings_dtx">DTX (無音時に送信しない)</string>
     <string name="settings_vbr">VBR (可変ビットレート)</string>
-    <string name="settings_vbr_forced">DTX 有効時は VBR が強制されます</string>
     <string name="settings_vbr_constraint">VBR ビットレート制約</string>
-    <string name="settings_vbr_strict">目標ビットレートを厳密に超えない</string>
-    <string name="settings_vbr_loose">一時的に目標ビットレートを超えることを許可</string>
     <string name="settings_fec_section">前方誤り訂正とパケットロス耐性</string>
     <string name="settings_fec">FEC (前方誤り訂正)</string>
-    <string name="settings_fec_hint">パケット損失時に冗長データから復元できます</string>
     <string name="settings_packet_loss">想定パケット損失率: %1$d%%</string>
-    <string name="settings_loss_none">損失想定なし。パケットロス対策は無効</string>
-    <string name="settings_loss_low">低損失：軽量な冗長保護</string>
-    <string name="settings_loss_medium">中損失：冗長性と堅牢性を強化</string>
-    <string name="settings_loss_high">高損失：最大限の冗長保護。ビットレート効率は低下</string>
-    <string name="settings_water_target_hint">PC→スマートフォンの逆方向ストリームの目標バッファです。低いほど遅延は減りますが、ネットワークのジッタが大きいと音切れしやすくなります。</string>
 
     <!-- ホームの「キャプチャ設定」（マイク音源 / 目標遅延を詳細設定から移動） -->
     <string name="home_section_capture">キャプチャ設定</string>

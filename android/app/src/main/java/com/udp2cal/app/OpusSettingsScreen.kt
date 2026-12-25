@@ -116,9 +116,6 @@ fun OpusSettingsScreen(
                 SettingsCard {
                     SettingSwitchRow(
                         title = stringResource(R.string.test_tone_title),
-                        subtitle = stringResource(
-                            if (testToneMode) R.string.test_tone_on else R.string.test_tone_off
-                        ),
                         checked = testToneMode,
                         onCheckedChange = {
                             testToneMode = it
@@ -238,8 +235,7 @@ fun OpusSettingsScreen(
                                 bandwidth = v
                                 Prefs.opusBandwidth = v
                             }
-                        },
-                        supportingText = stringResource(R.string.settings_bandwidth_hint)
+                        }
                     )
 
                     SettingDivider()
@@ -247,7 +243,6 @@ fun OpusSettingsScreen(
                     // 码率：五档滑块。协议上限 512 kbps（10 ms 帧下 640 字节/帧，远低于 1275）
                     run {
                         val steps = Udp2CalProtocol.BITRATE_STEPS_KBPS
-                        val idx = steps.indexOf(bitrate).takeIf { it >= 0 } ?: steps.lastIndex
                         StepSlider(
                             label = stringResource(R.string.settings_bitrate),
                             value = bitrate,
@@ -258,12 +253,7 @@ fun OpusSettingsScreen(
                                     bitrate = v
                                     Prefs.opusBitrateKbps = v
                                 }
-                            },
-                            supportingText = stringResource(
-                                R.string.settings_bitrate_hint,
-                                steps[idx],
-                                steps[idx] * 1000 / 8 * 10 / 1000,
-                            )
+                            }
                         )
                     }
 
@@ -284,8 +274,6 @@ fun OpusSettingsScreen(
 
                     SettingSwitchRow(
                         title = stringResource(R.string.settings_vbr),
-                        subtitle = if (dtx) stringResource(R.string.settings_vbr_forced) else null,
-                        subtitleColor = MaterialTheme.colorScheme.tertiary,
                         checked = vbr || dtx,
                         onCheckedChange = { vbr = it; Prefs.opusVbr = if (it) 1 else 0 },
                         enabled = !dtx
@@ -294,10 +282,6 @@ fun OpusSettingsScreen(
                     if (vbr || dtx) {
                         SettingSwitchRow(
                             title = stringResource(R.string.settings_vbr_constraint),
-                            subtitle = stringResource(
-                                if (vbrConstraint) R.string.settings_vbr_strict
-                                else R.string.settings_vbr_loose
-                            ),
                             checked = vbrConstraint,
                             onCheckedChange = {
                                 vbrConstraint = it
@@ -314,7 +298,6 @@ fun OpusSettingsScreen(
                 SettingsCard(spacing = 18.dp) {
                     SettingSwitchRow(
                         title = stringResource(R.string.settings_fec),
-                        subtitle = stringResource(R.string.settings_fec_hint),
                         checked = fec,
                         onCheckedChange = {
                             fec = it
@@ -332,15 +315,7 @@ fun OpusSettingsScreen(
                             Prefs.opusPacketLoss = it.toInt()
                         },
                         valueRange = 0f..30f,
-                        steps = 29,
-                        supportingText = stringResource(
-                            when {
-                                packetLoss == 0f -> R.string.settings_loss_none
-                                packetLoss <= 5f -> R.string.settings_loss_low
-                                packetLoss <= 15f -> R.string.settings_loss_medium
-                                else -> R.string.settings_loss_high
-                            }
-                        )
+                        steps = 29
                     )
                 }
             }
