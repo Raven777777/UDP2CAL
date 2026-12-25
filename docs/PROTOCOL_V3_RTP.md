@@ -1582,7 +1582,7 @@ v1.5.0 起协议只有一份实现（Rust，见 [ARCHITECTURE.md](ARCHITECTURE.m
 - 附录 B 的十六进制向量仍是跨版本（v3 各实现）的互通基准：换实现、换语言时以它为准。
 
 测试数量（当前代码树，离线运行）：`protocol/` `cargo test` 默认 126 项、`--features jni` 139 项；
-Windows `cargo test` 170 单测 + 2 集成；Android `:app:testDebugUnitTest` 193 项；Python `scripts/tests` 175 项；
+Windows `cargo test` 174 单测 + 2 集成；Android `:app:testDebugUnitTest` 193 项；Python `scripts/tests` 175 项；
 `scripts/wifitest/test_app.py` 28 项；`tools/probe` `cargo test` 13 项。
 
 ### 11.3 集成测试
