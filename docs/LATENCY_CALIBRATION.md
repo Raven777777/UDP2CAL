@@ -335,6 +335,7 @@ DTX 关 + 100 pps 常发，手机接收侧到达空档 p99 33 ms / max 41–49 m
 **同轮一并定下的音频参数**（原 128 kbps / cplx 3 / FEC 关）：
 384 kbps CBR + `complexity=10` + inband FEC（`pl=5`）。实测 `encode=37–40 µs/帧`（30 s 内 3001 帧、
 `pace_late=0`），手机 CPU 占用可忽略；384 kbps 单声道 48 kHz 已是透明档。
+（2026-12-25 起 Android 默认改回 128 kbps / `complexity=3`，FEC 与水位默认值不变；上述数据为当时的实测记录。）
 AudioRecord 侧 `getMinBufferSize` 在本机返回 1920 帧（40 ms），请求更小会被框架钳回，属硬件下限。
 
 复现：`tools/probe` 编 aarch64 → `adb push` + `chmod 755` → 手机起 `echo`/`recv`，PC 跑

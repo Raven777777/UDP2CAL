@@ -106,7 +106,7 @@ internal fun SettingDivider(modifier: Modifier = Modifier) {
 }
 
 /**
- * 开关行：标题 + 可选说明 + 尾部 Switch。
+ * 开关行：标题 + 尾部 Switch。
  * M3 规范里列表型设置项左文右开关，点击热区覆盖整行。
  */
 @Composable
@@ -115,10 +115,8 @@ internal fun SettingSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    subtitle: String? = null,
     enabled: Boolean = true,
-    titleColor: Color = MaterialTheme.colorScheme.onSurface,
-    subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant
+    titleColor: Color = MaterialTheme.colorScheme.onSurface
 ) {
     val haptic = LocalHapticFeedback.current
     Row(
@@ -126,23 +124,12 @@ internal fun SettingSwitchRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(
-            modifier = Modifier.weight(1f).padding(end = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (enabled) titleColor else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-            )
-            subtitle?.let {
-                Text(
-                    text = it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = subtitleColor
-                )
-            }
-        }
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyLarge,
+            color = if (enabled) titleColor else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+            modifier = Modifier.weight(1f).padding(end = 12.dp)
+        )
         Switch(
             checked = checked,
             onCheckedChange = {
@@ -156,7 +143,7 @@ internal fun SettingSwitchRow(
 }
 
 /**
- * 连续档位滑块：标题行（左侧名称、右侧当前值）+ M3 Slider + 可选说明。
+ * 连续档位滑块：标题行（左侧名称、右侧当前值）+ M3 Slider。
  * 所有取值都由调用方写回 Prefs，这里只负责交互与排版。
  */
 @Composable
@@ -167,8 +154,7 @@ internal fun ValueSlider(
     valueRange: ClosedFloatingPointRange<Float>,
     modifier: Modifier = Modifier,
     valueText: String? = null,
-    steps: Int = 0,
-    supportingText: String? = null
+    steps: Int = 0
 ) {
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         SliderLabelRow(label, valueText)
@@ -179,12 +165,11 @@ internal fun ValueSlider(
             steps = steps,
             modifier = Modifier.fillMaxWidth()
         )
-        supportingText?.let { SupportingText(it) }
     }
 }
 
 /**
- * 离散档位滑块：档位值数组 + 刻度文案 + 说明文案。
+ * 离散档位滑块：档位值数组 + 刻度文案。
  * 滑块位置按 [value] 在 [values] 中的下标计算，找不到时回退到 [fallbackIndex]。
  */
 @Composable
@@ -196,7 +181,6 @@ internal fun StepSlider(
     onValueChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
     valueText: String? = null,
-    supportingText: String? = null,
     fallbackIndex: Int = values.lastIndex
 ) {
     val lastIdx = values.lastIndex
@@ -227,7 +211,6 @@ internal fun StepSlider(
                 )
             }
         }
-        supportingText?.let { SupportingText(it) }
     }
 }
 
@@ -287,13 +270,4 @@ private fun SliderLabelRow(label: String, valueText: String?) {
             )
         }
     }
-}
-
-@Composable
-private fun SupportingText(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
 }

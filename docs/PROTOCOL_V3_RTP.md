@@ -1010,7 +1010,7 @@ NACK/WSOLA/双流同样受“数据必须在播放头前到”的约束，均不
 信道 10，空口干净）上每档 4 min 实测：目标 200 ms → 总延迟 227 ms（PLC 0）；**120 ms →
 128 ms（PLC 1.5 次/分）**；80 ms → 92 ms（PLC 5.0 次/分，缓冲已压在 `PLC_LEAD_MS` 上）。
 故两端默认改为 **120 ms**。同轮定下音频默认参数：384 kbps CBR + `complexity=10` + 带内 FEC
-（`packet_loss=5`）。完整数据、方法与 `tools/probe` 复现说明见
+（`packet_loss=5`）；2026-12-25 起 Android 默认码率/复杂度回调为 **128 kbps / `complexity=3`**，FEC 与水位不变。完整数据、方法与 `tools/probe` 复现说明见
 [LATENCY_CALIBRATION.md](LATENCY_CALIBRATION.md) §5.3。
 
 **运行时调整（两端都有 UI，互不影响）**：默认取 `WATER_TARGET_MS = 120`（每个方向独立）。

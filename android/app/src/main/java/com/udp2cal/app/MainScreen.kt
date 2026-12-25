@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.udp2cal.app.service.CaptureService
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -87,6 +88,9 @@ fun MainScreen(
     var connected by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var messageIsError by remember { mutableStateOf(false) }
+    // 服务状态错误可能持续存在并在后续状态刷新时重复发射；自动消失后按 key 抑制重弹
+    var statusErrorKey by remember { mutableStateOf("") }
+    var dismissedStatusErrorKey by remember { mutableStateOf("") }
     var isSearching by remember { mutableStateOf(false) }
     var showManualConfig by remember { mutableStateOf(false) }
     // 设备发现列表
@@ -104,12 +108,30 @@ fun MainScreen(
             isRunning = status.isRunning
             connected = status.connected
             if (status.errorRes != 0) {
-                message = ctx.getString(status.errorRes, *status.errorArgs.toTypedArray())
-                messageIsError = true
-            } else if (messageIsError) {
-                message = ""
-                messageIsError = false
+                val key = "${status.errorRes}|${status.errorArgs.joinToString(",")}"
+                statusErrorKey = key
+                if (key != dismissedStatusErrorKey) {
+                    message = ctx.getString(status.errorRes, *status.errorArgs.toTypedArray())
+                    messageIsError = true
+                }
+            } else {
+                statusErrorKey = ""
+                dismissedStatusErrorKey = ""
+                if (messageIsError) {
+                    message = ""
+                    messageIsError = false
+                }
             }
+        }
+    }
+
+    // 提示条出现后 3 秒自动消失；新提示（message 变化）会重新计时
+    LaunchedEffect(message) {
+        if (message.isNotEmpty()) {
+            delay(3_000)
+            if (messageIsError) dismissedStatusErrorKey = statusErrorKey
+            message = ""
+            messageIsError = false
         }
     }
 
@@ -208,19 +230,13 @@ fun MainScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.target_title),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = targetLabel,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = if (targetIp.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant
-                                else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
+                        Text(
+                            text = targetLabel,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (targetIp.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
                         TextButton(
                             onClick = hapticClick { showManualConfig = !showManualConfig },
                             enabled = !isRunning
@@ -333,7 +349,6 @@ fun MainScreen(
                                 Prefs.opusSignal = v
                             }
                         },
-                        supportingText = stringResource(R.string.settings_mic_source_hint),
                         fallbackIndex = 1
                     )
 
@@ -352,7 +367,6 @@ fun MainScreen(
                                 service?.setReverseWaterTargetMs(ms)
                             }
                         },
-                        supportingText = stringResource(R.string.settings_water_target_hint),
                         fallbackIndex = Udp2CalProtocol.WATER_TARGET_STEPS_MS
                             .indexOf(Udp2CalProtocol.WATER_TARGET_MS).coerceAtLeast(0)
                     )

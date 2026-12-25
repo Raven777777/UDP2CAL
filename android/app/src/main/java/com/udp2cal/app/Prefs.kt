@@ -8,8 +8,11 @@ object Prefs {
 
     internal fun sanitizeOpusComplexity(value: Int): Int = value.coerceIn(1, 10)
 
+    /** 编码复杂度默认档位 */
+    const val DEFAULT_OPUS_COMPLEXITY = 3
+
     /** 码率默认档位（自动档已移除，新装与旧版"自动"都落到这里） */
-    const val DEFAULT_BITRATE_KBPS = 384
+    const val DEFAULT_BITRATE_KBPS = 128
 
     /** 主线程 init、工作线程读取；volatile 保证安全发布 */
     @Volatile private lateinit var prefs: SharedPreferences
@@ -47,7 +50,7 @@ object Prefs {
     // ── Opus 编码器设置 ──
     var opusComplexity: Int
         get() = sanitizeOpusComplexity(
-            prefs.getInt("opus_complexity", 10)
+            prefs.getInt("opus_complexity", DEFAULT_OPUS_COMPLEXITY)
         )
         set(v) = prefs.edit()
             .putInt("opus_complexity", sanitizeOpusComplexity(v))
@@ -72,7 +75,7 @@ object Prefs {
     var opusBitrateKbps: Int
         // 只有具体档位（64/128/256/384/512），自动档已移除。
         // 读出时吸附：历史配置里的 768/960/1000 归一到 512，
-        // 旧的"自动(0)"归一到默认 384 —— 否则五档滑块会停在非法位置。
+        // 旧的"自动(0)"归一到默认 128 —— 否则五档滑块会停在非法位置。
         get() = Udp2CalProtocol.snapBitrateKbps(prefs.getInt("opus_bitrate_kbps", DEFAULT_BITRATE_KBPS))
             .takeIf { it > 0 } ?: DEFAULT_BITRATE_KBPS
         set(v) = prefs.edit().putInt("opus_bitrate_kbps", v.coerceIn(0, Udp2CalProtocol.BITRATE_MAX_KBPS)).apply()
