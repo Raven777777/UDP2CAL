@@ -8,35 +8,19 @@
 
 ```
 Android 手机 ↔ 双向音频 ↔ Windows PC
-  正向: 手机麦克风 → Opus 编码 → UDP → PC → WASAPI → VB-Cable → 任意应用
-  反向: PC 扬声器 → WASAPI Loopback → Opus 编码 → UDP → 手机听筒/扬声器
+正向: 手机麦克风 → Opus 编码 → UDP → PC → WASAPI → VB-Cable → 任意应用
+反向: PC 扬声器 → WASAPI Loopback → Opus 编码 → UDP → 手机听筒/扬声器
 ```
 
 ---
 
-> ### AOA 支持
->
-> AOA 支持目前位于 **[AOA 分支](https://github.com/Raven777777/UDP2CAL/tree/AOA)**。
-
----
-
-> ### 旧手机支持
->
-> 本仓库仅维护 Android 10+ 的 `android/` 客户端与配套的 `windows/`、`protocol/`。
->
-> **Android 6~8 旧手机**所需的 App 与 Windows 端软件，请前往 **[Release v1.1.1](https://github.com/Raven777777/UDP2CAL/releases/tag/v1.1.1)** 下载；两者需成对使用，旧版 App 无法连接当前版本的 PC 端。
-
----
-
-## 组件
-
-| 目录                 | 说明                                                                                | 系统要求                        |
-| ------------------ | --------------------------------------------------------------------------------- | --------------------------- |
-| `windows/`         | Windows 接收端（Rust + iced），WASAPI 播放 / Loopback 回传，系统托盘常驻                           | Windows 10+，需 VB-Cable 虚拟声卡 |
-| `android/`         | Android 客户端（Kotlin + Jetpack Compose），全参数 Opus 面板                                 | Android 10 (API 29)+        |
-| `opus-src/`        | libopus 1.6.1 源码树（不入库；`build.bat` 自动下载并校验 SHA256，Android JNI 与 Windows 共用的唯一副本） | 首次构建需联网 |
-| `vendor/`          | `audiopus` / `audiopus_sys` 本地副本（含本地扩展，经 `[patch.crates-io]` 引用，勿用上游覆盖）                | —                           |
-| `protocol/`        | 协议 v3 crate：控制面 + RTP 媒体面（协议唯一真源；Android 端经 JNI 复用同一份实现）                          | —                           |
+<div align="center">
+  <a href="https://www.bilibili.com/video/BV1HASnzvEFu/">
+    <img src="https://i1.hdslb.com/bfs/archive/24c27f63ac59f98af12f8e2982947eb9dd73f53d.jpg" width="560" alt="UDP2CAL 使用教程视频" />
+  </a>
+  <br>
+  <sub>▶ <a href="https://www.bilibili.com/video/BV1HASnzvEFu/">在 Bilibili 观看使用教程视频</a></sub>
+</div>
 
 ---
 
@@ -50,28 +34,8 @@ build.bat doctor --fix                               :: 环境体检与自动修
 
 不带参数运行 `build.bat` 可进入交互式菜单。
 
-Android Release 构建未配置发布密钥时只告警并回落到本机调试密钥，产物适合自测/内部试用（见 [docs/BUILD.md](docs/BUILD.md#发布签名)）。
 
 **开发**：Windows Rust 1.96+（要求/推荐，`Cargo.toml` 未强制声明版本）、VS Build Tools 2022、CMake 3.22+；Android JDK 17~22、Android SDK 35、NDK 27.0.12077973，外加 Rust `aarch64-linux-android` target（协议层交叉编译成 `libudp2cal_protocol.so`，见 [docs/BUILD.md](docs/BUILD.md)）
-
----
-
-## 文档
-
-全部技术文档位于 [`docs/`](docs/README.md)。
-
-| 文档                                           | 内容                              |
-| -------------------------------------------- | ------------------------------- |
-| [docs/BUILD.md](docs/BUILD.md)               | 环境要求、`build.bat` 常用构建命令与选项、编译产物、常见问题 |
-| [docs/FEATURES.md](docs/FEATURES.md)         | 两端功能特性、Opus 参数详解、界面截图           |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 项目结构、技术栈、运行时行为、代码落点、命名约定      |
-| [docs/PROTOCOL_V3_RTP.md](docs/PROTOCOL_V3_RTP.md) | **协议规范（现行）**：RTP 媒体面、控制面、时钟模型 |
-| [docs/LATENCY_CALIBRATION.md](docs/LATENCY_CALIBRATION.md) | 延迟口径（`water_ms`/`pipe_ms`/`audible_ts`）、DMA 缓冲、实测校准流程 |
-| [docs/PERF_PROFILE.md](docs/PERF_PROFILE.md) | 性能剖析工具链与 PLC/Opus 基准实测 |
-| [docs/CHANGELOG.md](docs/CHANGELOG.md)       | 版本历史                            |
-| [docs/BUGFIX.md](docs/BUGFIX.md)             | 现行代码的 Bug 根因档案                  |
-| [docs/LEGAL.md](docs/LEGAL.md)               | 版权声明、GPL-3.0 授权、第三方组件许可         |
-| [docs/archive/](docs/archive/)               | 历史存档：v2 协议、迁移计划、历次审查报告、旧修复记录   |
 
 ---
 
