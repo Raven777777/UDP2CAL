@@ -40,7 +40,7 @@
 
     <string name="test_tone_title">1 kHz test tone</string>
 
-    <string name="opus_status_title">Opus encoding status</string>
+    <string name="opus_status_title">Opus status</string>
     <string name="opus_exclusive">● Exclusive connection</string>
     <string name="opus_not_connected">● Not connected</string>
     <string name="opus_mode">Mode</string>

@@ -5,7 +5,13 @@
 
 ---
 
-## 未发布 — 2026-12-26 · Android 全部滑块改为松手提交
+## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
+
+### 2026-12-26 · Android 英文文案微调
+
+- 英文界面 `opus_status_title` 由 “Opus encoding status” 精简为 “Opus status”。
+
+### 2026-12-26 · Android 全部滑块改为松手提交
 
 - `ValueSlider` / `StepSlider` 调用约定统一为：拖动过程 `onValueChange` 只更新本地预览状态（滑块位置与数值文字），松手 `onValueChangeFinished` 才写 `Prefs` / 下发服务；提交前对比当前 Prefs 值，未变化不重复写入。
 - 覆盖主页麦克风音源、预期延迟，以及高级设置编码复杂度、带宽、码率、预期丢包率（语言滑块原本已如此）；拖动过程不再反复写配置或触发 `setReverseWaterTargetMs`。
@@ -13,7 +19,7 @@
 
 ---
 
-## 未发布 — 2026-12-26 · Android 主页目标卡片精简、高级设置覆盖层与语言热切换
+### 2026-12-26 · Android 主页目标卡片精简、高级设置覆盖层与语言热切换
 
 - 顶栏统一：主页服务状态、右上“高级设置”与高级设置页“← 返回”统一为 `titleMedium` 字号；高级设置顶栏不再显示“高级设置”标题，仅保留返回按钮。
 - 高级设置改为覆盖层：`MainActivity` 始终保留主页组合，`AnimatedVisibility` 自右侧滑入覆盖主页、返回时向右滑出；点击事件由覆盖层消费，不再穿透主页。返回后主页按钮状态、提示条与滚动位置不再重建刷新。
@@ -23,7 +29,7 @@
 
 ---
 
-## 未发布 — 2026-12-26 · Android 主页控制区改版与主题统一
+### 2026-12-26 · Android 主页控制区改版与主题统一
 
 - 主页移除顶部主操作卡片（原巨型圆形按钮/呼吸环及后续横向控制面板均不再保留），首屏直接进入目标设备分区。
 - 顶栏 `UDP2CAL` 文字替换为三态服务指示灯（`ServiceStatusIndicator`）：未运行为中性灰圆点 + “服务未运行”，连接中为青蓝进度环 + “正在连接…”，已连接为薄荷绿圆点 + “服务运行中”；颜色 220ms 过渡。
@@ -35,7 +41,7 @@
 
 ---
 
-## 未发布 — 2026-12-26 · 构建脚本优化：Gradle 缓存自愈
+### 2026-12-26 · 构建脚本优化：Gradle 缓存自愈
 
 - `scripts/udp2cal/deps.py` 新增 Gradle transform 缓存自愈：`gradle_transform_roots` / `corrupt_transform_entries` / `remove_gradle_transform_entries` / `heal_gradle_transforms` / `metadata_failure_entries`。构建前清理缺失或空 `metadata.bin` 的损坏条目（跳过 60 s 内刚写入的条目以免并发误删）；命中报错 `Could not read workspace metadata from ...metadata.bin` 时仅清理报错路径下位于本机 transform 缓存根目录内的条目，并停止 daemon 后重试一次。
 - `scripts/udp2cal/android.py`：构建前自愈损坏缓存并按需 `gradlew --stop` 重启 daemon；Gradle 调用抽成 `_run_gradle_build`（首次失败时解析缓存损坏路径并自动重试一次）；`_gradle_env` 只构造一次（依赖安装与正式构建共用，避免重复解析 JDK/SDK/代理）。
@@ -43,7 +49,7 @@
 
 ---
 
-## 未发布 — 2026-12-26 · Android 文案去重与语言卡片分区标题
+### 2026-12-26 · Android 文案去重与语言卡片分区标题
 
 - Android 高级设置与首页三语（zh/en/ja）移除中英重复表述：编码复杂度不再附 `(Complexity)`、麦克风音源不再附 `(Mic Source)`、音频带宽不再附 `(Bandwidth)`、码率不再附 `(Bitrate)`；日文 `settings_complexity/mic_source/bandwidth/bitrate` 同步去掉括号英文。
 - DTX/VBR/FEC 及其约束与运行时码率模式改为纯本地化表述：中文为“静音时不发送 / 动态码率 / 动态码率约束 / 前向纠错”（状态卡“码率模式：固定码率 / 动态·约束 / 动态码率”），英文为 “Do not send when silent / Dynamic bitrate / Dynamic bitrate constraint / Forward error correction” 与 “Bitrate mode / Constant bitrate / Dynamic (constrained) / Dynamic bitrate”，日文为“無音時は送信しない / 可変ビットレート / 可変ビットレート制約 / 前方誤り訂正”与“ビットレートモード / 固定ビットレート / 可変・制約付き / 可変ビットレート”。
@@ -53,7 +59,7 @@
 
 ---
 
-## 未发布 — 2026-12-25 · 全仓审计修复与安全/健壮性加固
+### 2026-12-25 · 全仓审计修复与安全/健壮性加固
 
 本轮为全仓审计后的统一修复（未改变协议版本，仍为 v3；不兼容旧行为之处已在协议规范同步）。
 
@@ -99,7 +105,7 @@
 
 ---
 
-## 未发布 — 2026-12-25 · Android 设置界面精简与默认编码参数调整
+### 2026-12-25 · Android 设置界面精简与默认编码参数调整
 
 - Android 首页采集设置下移除“麦克风音源”“预期延迟”的说明文字；高级设置移除各选项下方的说明文字
   （测试音、带宽、码率、VBR/DTX、VBR 约束、FEC、预期丢包率），并清理三语言对应字符串资源与
@@ -112,7 +118,7 @@
 - 验证：`android/` `./gradlew.bat :app:testDebugUnitTest --offline` 通过，81 项单元测试全通过
   （新增 `opusDefaults_matchAndroidDefaults` 锁定默认值）。
 
-## 未发布 — 2026-12-25 · 构建依赖剪枝
+### 2026-12-25 · 构建依赖剪枝
 
 - Windows `windows/Cargo.toml`：
   - `[build-dependencies]` 的 `image` 收窄为 `default-features = false, features = ["png", "ico"]`；
@@ -141,7 +147,7 @@
     共 80 项单元测试通过；`:app:dependencies --configuration releaseRuntimeClasspath` 不再包含
     `ui-tooling-preview`。
 
-## 未发布 — 2026-12-25 · 移除首次连接确认与配对拒绝
+### 2026-12-25 · 移除首次连接确认与配对拒绝
 
 - Windows 端移除 P2P 首次连接确认弹窗、配对持久化（`paired_device` / `paired_device_ip` 读写）与拒绝名单/提示；
   合法 CONNECT 在 Ready 状态直接绑定并回复 ACK。旧注册表中的 `paired_device` / `paired_device_ip` 值不再读写，也不主动删除。
@@ -153,7 +159,7 @@
   `handle_control` 正常绑定/异设备忽略/同设备端点迁移拒绝回归测试）+ 2 集成通过；
   `protocol/` `cargo test --offline` 112 通过。
 
-## 未发布 — 2026-12-08 · 2.4 GHz 实测默认参数调整与探针工具
+### 2026-12-08 · 2.4 GHz 实测默认参数调整与探针工具
 
 - 基于 2.4 GHz 链路（vivo V2463A ↔ MediaTek MT7925，每档 4 min，收敛后窗口）实测调整双端默认：
   - 接收目标水位 `WATER_TARGET_MS` 200 → **120 ms**：总延迟 227 → 128 ms，PLC 0 → 1.5 次/分
@@ -165,7 +171,7 @@
 - Windows 支持 `UDP2CAL_AUTOSTART=1` 无人值守进入运行态（托盘常驻/自动化）。
 - 全部实测数据、方法与复现说明见 [LATENCY_CALIBRATION.md](LATENCY_CALIBRATION.md) §5.3。
 
-## 未发布 — 2026-12-06 · Opus 源码移出版本库并自动拉取校验
+### 2026-12-06 · Opus 源码移出版本库并自动拉取校验
 
 - `opus-src/` 不再入库（`.gitignore` 排除），仓库体积减少约 30 MB；
   首次构建由脚本从 xiph.org 下载 Opus 1.6.1，按固定 SHA256 校验后解包、自动应用 v7a 本地补丁。
@@ -173,13 +179,15 @@
 - Python 测试 76 项全过；真实下载/解包结果与旧 `opus-src/` 逐文件一致（忽略 CRLF），缓存复用不重复下载。
   细节见 [BUILD.md](BUILD.md)「Opus 源码共用」。
 
-## 未发布 — 2026-12-01 · armeabi-v7a 链接修复
+### 2026-12-01 · armeabi-v7a 链接修复
 
 - 修复 32 位 Android（armeabi-v7a）构建在链接 `libopus_jni.so` 时因
   `undefined symbol: DNN_COMPUTE_LINEAR_IMPL` 失败：Opus 1.6.1 的
   `dnn/arm/arm_dnn_map.c` 中该查表定义条件与 `dnn/nnet.h` 的 RTCD 选用条件不一致，
   v7a（有 NEON、无 DOTPROD）正好命中。已在 `opus-src` 内打本地补丁，
   详见 [BUILD.md](BUILD.md)「Opus 源码共用」；arm64-v8a 不受影响。
+
+---
 
 ## v1.5.4 — 2026-11-27 · Material 3、多语言与全链路可靠性
 
