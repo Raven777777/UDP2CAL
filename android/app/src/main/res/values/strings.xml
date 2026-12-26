@@ -51,14 +51,14 @@
     <string name="opus_input_sample_rate">Input sample rate</string>
     <string name="opus_realtime_bitrate">Realtime bitrate</string>
     <string name="opus_target_bitrate">Target bitrate</string>
-    <string name="opus_vbr_mode">VBR mode</string>
+    <string name="opus_vbr_mode">Bitrate mode</string>
 
     <string name="mode_voice">Voice mode</string>
     <string name="mode_fullband">Fullband mode</string>
 
-    <string name="vbr_cbr">CBR</string>
-    <string name="vbr_constrained">VBR·constrained</string>
-    <string name="vbr_vbr">VBR</string>
+    <string name="vbr_cbr">Constant bitrate</string>
+    <string name="vbr_constrained">Dynamic (constrained)</string>
+    <string name="vbr_vbr">Dynamic bitrate</string>
 
     <string name="reverse_title">Reverse stream (PC→Phone)</string>
     <string name="reverse_active">● Active</string>
@@ -72,11 +72,11 @@
     <string name="settings_mic_source">Microphone source</string>
     <string name="settings_bandwidth">Audio bandwidth</string>
     <string name="settings_bitrate">Bitrate</string>
-    <string name="settings_dtx">DTX (send compact silence frames when silent)</string>
-    <string name="settings_vbr">VBR (dynamic bitrate)</string>
-    <string name="settings_vbr_constraint">VBR bitrate constraint</string>
+    <string name="settings_dtx">Do not send when silent</string>
+    <string name="settings_vbr">Dynamic bitrate</string>
+    <string name="settings_vbr_constraint">Dynamic bitrate constraint</string>
     <string name="settings_fec_section">Forward error correction and loss tolerance</string>
-    <string name="settings_fec">FEC (forward error correction)</string>
+    <string name="settings_fec">Forward error correction</string>
     <string name="settings_packet_loss">Expected packet loss: %1$d%%</string>
 
     <!-- 主页"采集设置"分区（麦克风音源 / 预期延迟由高级设置上移） -->
@@ -119,8 +119,8 @@
 
     <string name="source_mic_direct">MIC direct</string>
     <string name="source_mic_direct_fallback">Fell back to MIC direct</string>
-    <string name="source_raw_unprocessed">Raw (UNPROCESSED)</string>
-    <string name="source_voice_recognition">Voice recognition (VOICE_RECOGNITION)</string>
+    <string name="source_raw_unprocessed">Raw</string>
+    <string name="source_voice_recognition">Voice recognition</string>
     <string name="source_system_ns">System noise suppression</string>
     <string name="source_system_ns_fallback">System noise suppression (fell back to MIC)</string>
     <string name="source_test_tone">1 kHz test tone</string>

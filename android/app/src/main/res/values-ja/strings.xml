@@ -50,14 +50,14 @@
     <string name="opus_input_sample_rate">入力サンプルレート</string>
     <string name="opus_realtime_bitrate">リアルタイムビットレート</string>
     <string name="opus_target_bitrate">目標ビットレート</string>
-    <string name="opus_vbr_mode">VBR モード</string>
+    <string name="opus_vbr_mode">ビットレートモード</string>
 
     <string name="mode_voice">音声モード</string>
     <string name="mode_fullband">全帯域モード</string>
 
-    <string name="vbr_cbr">CBR</string>
-    <string name="vbr_constrained">VBR・制約付き</string>
-    <string name="vbr_vbr">VBR</string>
+    <string name="vbr_cbr">固定ビットレート</string>
+    <string name="vbr_constrained">可変・制約付き</string>
+    <string name="vbr_vbr">可変ビットレート</string>
 
     <string name="reverse_title">逆方向 (PC→スマホ)</string>
     <string name="reverse_active">● アクティブ</string>
@@ -67,15 +67,15 @@
     <string name="reverse_fb_stereo">FB 48 kHz ステレオ</string>
 
     <string name="settings_encoding">エンコード設定</string>
-    <string name="settings_complexity">エンコード複雑度 (Complexity): %1$d</string>
-    <string name="settings_mic_source">マイク音源 (Mic Source)</string>
-    <string name="settings_bandwidth">音声帯域幅 (Bandwidth)</string>
-    <string name="settings_bitrate">ビットレート (Bitrate)</string>
-    <string name="settings_dtx">DTX (無音時は圧縮された無音フレームを送信)</string>
-    <string name="settings_vbr">VBR (可変ビットレート)</string>
-    <string name="settings_vbr_constraint">VBR ビットレート制約</string>
+    <string name="settings_complexity">エンコード複雑度: %1$d</string>
+    <string name="settings_mic_source">マイク音源</string>
+    <string name="settings_bandwidth">音声帯域幅</string>
+    <string name="settings_bitrate">ビットレート</string>
+    <string name="settings_dtx">無音時は送信しない</string>
+    <string name="settings_vbr">可変ビットレート</string>
+    <string name="settings_vbr_constraint">可変ビットレート制約</string>
     <string name="settings_fec_section">前方誤り訂正とパケットロス耐性</string>
-    <string name="settings_fec">FEC (前方誤り訂正)</string>
+    <string name="settings_fec">前方誤り訂正</string>
     <string name="settings_packet_loss">想定パケット損失率: %1$d%%</string>
 
     <!-- ホームの「キャプチャ設定」（マイク音源 / 目標遅延を詳細設定から移動） -->
@@ -84,7 +84,7 @@
 
     <string name="mic_voice">音声</string>
     <string name="mic_direct">直通</string>
-    <string name="mic_raw">Raw</string>
+    <string name="mic_raw">未加工</string>
     <string name="mic_recognition">認識</string>
 
     <string name="bw_nb">狭帯域 NB · 8 kHz</string>
@@ -118,8 +118,8 @@
 
     <string name="source_mic_direct">MIC 直通</string>
     <string name="source_mic_direct_fallback">MIC 直通にフォールバック</string>
-    <string name="source_raw_unprocessed">Raw (UNPROCESSED)</string>
-    <string name="source_voice_recognition">音声認識 (VOICE_RECOGNITION)</string>
+    <string name="source_raw_unprocessed">未加工</string>
+    <string name="source_voice_recognition">音声認識</string>
     <string name="source_system_ns">システムノイズ抑制</string>
     <string name="source_system_ns_fallback">システムノイズ抑制 (MIC にフォールバック)</string>
     <string name="source_test_tone">1 kHz テストトーン</string>

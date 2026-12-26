@@ -49,12 +49,14 @@ class AndroidBuildTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _build(self, install_deps):
+    def _build(self, install_deps, run_side_effect=None):
         calls = []
         rust_calls = []
 
         def fake_run(cmd, **kwargs):
             calls.append(list(cmd))
+            if run_side_effect is not None:
+                return run_side_effect(list(cmd), calls)
             return runner.RunResult(code=0, lines=[])
 
         def fake_target(rust, triple, logger, env=None):
@@ -86,6 +88,8 @@ class AndroidBuildTest(unittest.TestCase):
                     return_value=envmod.RustInfo(self.root / "cargo", self.root / "rustc"),
                 ), \
                 patch.object(android.deps, "heal_daemon_registry"), \
+                patch.object(android.deps, "heal_gradle_transforms", return_value=0), \
+                patch.object(android, "_gradle_home", return_value=str(self.root / "gradle-home")), \
                 patch.object(android, "_gradle_env", return_value={}), \
                 patch.object(android.build_common, "success_box"), \
                 patch.object(android, "find_apk", return_value=self.apk), \
@@ -114,6 +118,130 @@ class AndroidBuildTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(rust_calls), 1)
         self.assertIsNotNone(rust_calls[0][1])
+
+
+class GradleCacheHealTest(unittest.TestCase):
+    def _make_cache(self, root):
+        transforms = Path(root) / "gradle-home" / "caches" / "8.9" / "transforms"
+        transforms.mkdir(parents=True)
+        return transforms
+
+    def test_corrupt_entries_detected_and_removed(self):
+        from udp2cal import deps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            transforms = self._make_cache(tmp)
+            good = transforms / "good"
+            good.mkdir()
+            (good / "metadata.bin").write_bytes(b"data")
+            missing = transforms / "missing"
+            missing.mkdir()
+            (missing / "results.bin").write_bytes(b"data")
+            empty = transforms / "empty"
+            empty.mkdir()
+            (empty / "metadata.bin").write_bytes(b"")
+
+            corrupt = set(deps.corrupt_transform_entries(Path(tmp) / "gradle-home", min_age_s=0))
+            self.assertEqual(corrupt, {missing, empty})
+
+            removed = deps.heal_gradle_transforms(
+                Path(tmp) / "gradle-home", FakeLogger(), min_age_s=0
+            )
+            self.assertEqual(removed, 2)
+            self.assertTrue(good.is_dir())
+            self.assertFalse(missing.exists())
+            self.assertFalse(empty.exists())
+
+    def test_fresh_entry_skipped_by_prepass(self):
+        from udp2cal import deps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            transforms = self._make_cache(tmp)
+            fresh = transforms / "fresh"
+            fresh.mkdir()
+            removed = deps.heal_gradle_transforms(Path(tmp) / "gradle-home", FakeLogger())
+            self.assertEqual(removed, 0)
+            self.assertTrue(fresh.is_dir())
+
+    def test_metadata_failure_entries_limited_to_transform_cache(self):
+        from udp2cal import deps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            transforms = self._make_cache(tmp)
+            entry = transforms / "deadbeef"
+            entry.mkdir()
+            outside = Path(tmp) / "elsewhere" / "abc"
+            outside.mkdir(parents=True)
+            result = runner.RunResult(
+                code=1,
+                lines=[
+                    "> Could not read workspace metadata from {}\\metadata.bin".format(entry),
+                    "Could not read workspace metadata from {}\\metadata.bin".format(outside),
+                ],
+            )
+            found = deps.metadata_failure_entries(result, Path(tmp) / "gradle-home")
+            self.assertEqual(found, [entry])
+
+
+class GradleRetryTest(unittest.TestCase):
+    def test_metadata_failure_retries_after_cleanup(self):
+        from udp2cal import android as android_mod, deps as depsmod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "gradle-home"
+            transforms = home / "caches" / "8.9" / "transforms"
+            transforms.mkdir(parents=True)
+            project = root / "android"
+            project.mkdir()
+            (project / "gradlew.bat").write_text("@echo off\n", encoding="ascii")
+
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                if len(calls) == 1:
+                    entry = transforms / "deadbeef"
+                    entry.mkdir()
+                    return runner.RunResult(
+                        code=1,
+                        lines=["Could not read workspace metadata from {}\\metadata.bin".format(entry)],
+                    )
+                return runner.RunResult(code=0, lines=[])
+
+            logger = FakeLogger()
+            with patch.object(android_mod.deps, "heal_daemon_registry"), \
+                    patch.object(android_mod.deps, "heal_gradle_transforms", return_value=0), \
+                    patch.object(android_mod.deps, "metadata_failure_entries", wraps=depsmod.metadata_failure_entries), \
+                    patch.object(android_mod, "_gradle_home", return_value=str(home)), \
+                    patch.object(android_mod, "_gradle_env", return_value={}), \
+                    patch.object(android_mod, "preflight", return_value={"java": envmod.JavaInfo(root / "jdk"), "sdk": envmod.SdkInfo(root / "sdk")}), \
+                    patch.object(android_mod.deps, "resolve_sdk", return_value=envmod.SdkInfo(root / "sdk")), \
+                    patch.object(android_mod.proxymod, "resolve", return_value=None), \
+                    patch.object(android_mod.deps, "ensure_gradle_wrapper", return_value=True), \
+                    patch.object(android_mod.deps, "ensure_local_properties", return_value=True), \
+                    patch.object(android_mod.deps, "ensure_sdk_components", return_value=True), \
+                    patch.object(android_mod.deps, "ensure_rust_target", return_value=True), \
+                    patch.object(android_mod.envmod, "detect_rust", return_value=envmod.RustInfo(root / "cargo", root / "rustc")), \
+                    patch.object(android_mod, "find_apk", return_value=root / "app-debug.apk"), \
+                    patch.object(android_mod.shutil, "copy2", side_effect=lambda src, dst: Path(dst).write_bytes(b"apk")), \
+                    patch.object(android_mod.build_common, "success_box"), \
+                    patch.dict(android_mod.config.ANDROID_TARGETS, {"modern": {"dir": project, "prefix": "udp2cal", "label": "test"}}), \
+                    patch.object(android_mod.config, "ROOT", root), \
+                    patch.object(android_mod.runner, "run", side_effect=fake_run):
+                (root / "app-debug.apk").write_bytes(b"apk")
+                ctx = SimpleNamespace(
+                    target="modern", abi="arm64-v8a", build_type="Debug",
+                    install_deps=False, java_home=None, sdk_dir=None,
+                    proxy_mode="direct", mirror_mode="off",
+                )
+                code = android_mod.build(ctx, logger)
+
+            self.assertEqual(code, 0)
+            # 第一次失败 + --stop + 重试
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[1][1], "--stop")
+            self.assertFalse((transforms / "deadbeef").exists())
 
 
 class WrapperCheckTest(unittest.TestCase):

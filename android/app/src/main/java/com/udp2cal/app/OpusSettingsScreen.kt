@@ -323,6 +323,7 @@ fun OpusSettingsScreen(
             }
 
             // ═══ 语言 ═══
+            item { SectionTitle(stringResource(R.string.language_title)) }
             item {
                 val languageOptions = remember {
                     listOf(AppLocale.SYSTEM to context.getString(R.string.language_system)) +
@@ -336,8 +337,9 @@ fun OpusSettingsScreen(
                     mutableStateOf(tags.indexOf(Prefs.language).takeIf { it >= 0 } ?: 0)
                 }
                 SettingsCard {
+                    // 分区标题已在卡片上方显示"语言"，卡片内不再重复。
                     StepSlider(
-                        label = stringResource(R.string.language_title),
+                        label = "",
                         valueText = languageOptions[languageIndex].second,
                         value = languageIndex,
                         values = IntArray(tags.size) { it },

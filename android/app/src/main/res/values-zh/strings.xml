@@ -50,14 +50,14 @@
     <string name="opus_input_sample_rate">输入采样率</string>
     <string name="opus_realtime_bitrate">实时码率</string>
     <string name="opus_target_bitrate">目标码率</string>
-    <string name="opus_vbr_mode">VBR模式</string>
+    <string name="opus_vbr_mode">码率模式</string>
 
     <string name="mode_voice">语音模式</string>
     <string name="mode_fullband">全频模式</string>
 
-    <string name="vbr_cbr">CBR</string>
-    <string name="vbr_constrained">VBR·约束</string>
-    <string name="vbr_vbr">VBR</string>
+    <string name="vbr_cbr">固定码率</string>
+    <string name="vbr_constrained">动态·约束</string>
+    <string name="vbr_vbr">动态码率</string>
 
     <string name="reverse_title">反向串流 (PC→Phone)</string>
     <string name="reverse_active">● 活跃</string>
@@ -67,15 +67,15 @@
     <string name="reverse_fb_stereo">FB 48 kHz 立体声</string>
 
     <string name="settings_encoding">编码参数</string>
-    <string name="settings_complexity">编码复杂度 (Complexity): %1$d</string>
-    <string name="settings_mic_source">麦克风音源 (Mic Source)</string>
-    <string name="settings_bandwidth">音频带宽 (Bandwidth)</string>
-    <string name="settings_bitrate">码率 (Bitrate)</string>
-    <string name="settings_dtx">DTX (静音时发送精简静音帧)</string>
-    <string name="settings_vbr">VBR (动态码率)</string>
-    <string name="settings_vbr_constraint">VBR 码率约束</string>
+    <string name="settings_complexity">编码复杂度: %1$d</string>
+    <string name="settings_mic_source">麦克风音源</string>
+    <string name="settings_bandwidth">音频带宽</string>
+    <string name="settings_bitrate">码率</string>
+    <string name="settings_dtx">静音时不发送</string>
+    <string name="settings_vbr">动态码率</string>
+    <string name="settings_vbr_constraint">动态码率约束</string>
     <string name="settings_fec_section">前向纠错与丢包容错</string>
-    <string name="settings_fec">FEC (前向纠错)</string>
+    <string name="settings_fec">前向纠错</string>
     <string name="settings_packet_loss">预期丢包率: %1$d%%</string>
 
     <!-- 主页"采集设置"分区（麦克风音源 / 预期延迟由高级设置上移） -->
@@ -118,8 +118,8 @@
 
     <string name="source_mic_direct">MIC直出</string>
     <string name="source_mic_direct_fallback">已回退MIC直出</string>
-    <string name="source_raw_unprocessed">原始直出(UNPROCESSED)</string>
-    <string name="source_voice_recognition">语音识别(VOICE_RECOGNITION)</string>
+    <string name="source_raw_unprocessed">原始直出</string>
+    <string name="source_voice_recognition">语音识别</string>
     <string name="source_system_ns">系统硬件降噪</string>
     <string name="source_system_ns_fallback">系统硬件降噪(已回退MIC)</string>
     <string name="source_test_tone">1kHz 测试音</string>
