@@ -92,7 +92,7 @@ WASAPI 的 `IAudioClock` 是驱动自己的采样计数，cpal 回调里的
 一条 3.5 mm 线把播放设备的输出接回**另一块**声卡的输入（同一块声卡也行，
 只要驱动支持“线路输入 + 输出”同时工作）。
 
-1. 播放设备选**真实声卡**（不能用 VB-Cable，虚拟设备没有 DAC 延迟）。
+1. 播放设备选**真实声卡**（不能用 VB-Cable，虚拟设备没有 DAC 延迟；VB-Cable 自身环回延迟见 §3.5）。
 2. 手机端播放测试信号（**PRBS / 扫频 / 脉冲串**，不要只用 1 kHz 正弦：
    1 kHz 相位每 1 ms 重复一次，无法唯一确定几十 ms 的延迟）。
 3. PC 端正常接收，等日志出现稳态水位。
@@ -130,6 +130,28 @@ WASAPI 的 `IAudioClock` 是驱动自己的采样计数，cpal 回调里的
 **验收不再只卡“≤190 ms”一个数**：120 ms 是接收端水位目标，端到端还包含采集、
 编码、发送排队与网络；设备/环境不同不能用一个固定毫秒数一刀切。必须同时记录
 水位、比率、PLC、阶跃裁剪、underrun 与录音对齐结果。
+
+### 3.5 VB-Cable 自身环回延迟（`scripts/vbctest`）
+
+工具：`scripts/vbctest/measure_latency.py`（说明与完整数据见 `scripts/vbctest/README.md`）。
+它向 `CABLE Input` 播 chirp、从 `CABLE Output` 采集，用互相关 + WASAPI 回调时间戳测
+VB-Cable 内部环回延迟；适用于排查“输出到 VB-Cable 之后又多出多少延迟”。
+
+**本机基准（2026-12-27，VB-Cable 45 / 驱动 3.3.1.7，48 kHz，WASAPI shared）：**
+
+| 配置（`VBAudioCableWDM_Latency` 等样本值） | 实测环回延迟（含引擎/应用缓冲） |
+| --- | --- |
+| 本机原始 `Latency=3072` / `Max=7168` | 98–114 ms（平均约 103 ms） |
+| 出厂默认 `Latency=7168` / `Max=7168` | 94.6–120.7 ms（9 次平均约 106 ms） |
+| `Latency=768` / `Max=4096`（写入后未重启） | 93–109 ms（未生效） |
+| `Latency=384` / `Max=4096` | shared 模式静音（384 < 引擎 480 样本周期） |
+
+注意：
+- **延迟参数需重启 Windows 才真正生效**，仅重启设备/重装驱动无效；上表数值是未重启前测得，
+  实际仍跑开机配置（3072）。重启后可用 `python scripts/vbctest/measure_latency.py --runs 3` 复测。
+- 该数值是端到端（含 Windows 共享引擎与流缓冲），不是纯驱动延迟；回调时间戳有 ±10–20 ms 偏差，
+  绝对值用于同机前后对比。VB-Cable 不支持 WASAPI exclusive；WDM-KS 时间戳不可靠，不作基准。
+- 调参前先确认端点默认格式（本机 48000 Hz/16-bit/2ch）与 `VBAudioCableWDM_SR` 一致，避免重采样。
 
 ---
 
