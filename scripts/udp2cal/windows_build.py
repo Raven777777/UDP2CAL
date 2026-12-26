@@ -56,6 +56,36 @@ def build_cargo_command(cargo, triple: str, build_type: str, locked: bool = Fals
     return cmd
 
 
+def find_rust_lld(rust) -> Optional[Path]:
+    """定位 Rust 工具链随附的 rust-lld（LLD 的 PE/COFF 驱动）。
+
+    rustup 安装的 windows-msvc 工具链在
+    ``<sysroot>/lib/rustlib/<host>/bin/rust-lld.exe`` 提供多调用 LLD；
+    rustc 识别该文件名后会自动以 ``-flavor link`` 调用，可替代 MSVC link.exe。
+    未随工具链提供时返回 None，调用方回退到默认链接器。
+    """
+    sysroot = runner.capture([str(rust.rustc), "--print", "sysroot"], timeout=20)
+    if not sysroot.ok or not sysroot.lines:
+        return None
+    version = runner.capture([str(rust.rustc), "-vV"], timeout=20)
+    host = ""
+    if version.ok:
+        for line in version.lines:
+            if line.startswith("host:"):
+                host = line.split(":", 1)[1].strip()
+                break
+    if not host:
+        return None
+    lld = Path(sysroot.lines[0].strip()) / "lib" / "rustlib" / host / "bin" / "rust-lld.exe"
+    return lld if lld.is_file() else None
+
+
+def linker_env(triple: str, lld: Path) -> dict:
+    """让 cargo 对指定目标改用 rust-lld 的环境变量（不覆盖用户 RUSTFLAGS）。"""
+    key = "CARGO_TARGET_{}_LINKER".format(triple.upper().replace("-", "_"))
+    return {key: str(lld)}
+
+
 def _mirror_args() -> List[str]:
     return [
         "--config",
@@ -88,6 +118,12 @@ def build(ctx, logger) -> int:
         logger.hint("安装: https://rustup.rs  (winget install Rustlang.Rustup)")
         return 1
     logger.ok("Rust: {}".format(rust.version or rust.rustc))
+
+    lld = None if getattr(ctx, "no_lld", False) else find_rust_lld(rust)
+    if lld is not None:
+        logger.ok("Linker: rust-lld ({})".format(lld))
+    else:
+        logger.detail("Linker: 系统默认（MSVC link.exe）")
 
     cmake_path, cmake_version = envmod.detect_cmake()
     if cmake_path is None:
@@ -132,6 +168,8 @@ def build(ctx, logger) -> int:
             pass
 
     env = _cargo_env(proxy)
+    if lld is not None:
+        env.update(linker_env(triple, lld))
 
     locked_flag = getattr(ctx, "locked", None)
     if locked_flag is None:

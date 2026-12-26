@@ -266,6 +266,7 @@ def cmd_win(args) -> int:
     ctx.arch = "x86" if getattr(args, "x86", False) else "x64"
     ctx.win_type = "Debug" if getattr(args, "debug", False) else "Release"
     ctx.upx = True if getattr(args, "upx", False) else False
+    ctx.no_lld = True if getattr(args, "no_lld", False) else False
     no_locked = getattr(args, "no_locked", None)
     # 未指定时留给 windows_build 按 windows/Cargo.lock 是否存在决定
     ctx.locked = False if no_locked else None
@@ -521,6 +522,11 @@ def build_parser() -> argparse.ArgumentParser:
     win_arch.add_argument("--x64", action="store_true", help="64 位 x86_64（默认）")
     win_arch.add_argument("--x86", action="store_true", help="32 位 i686")
     p_win.add_argument("--upx", action="store_true", help="使用 UPX 压缩（仅 Release）")
+    p_win.add_argument(
+        "--no-lld",
+        action="store_true",
+        help="不使用 Rust 工具链内置 rust-lld，改回 MSVC link.exe 链接",
+    )
     p_win.add_argument(
         "--no-locked",
         action="store_true",

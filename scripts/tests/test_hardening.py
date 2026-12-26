@@ -600,6 +600,86 @@ class WindowsBuildHardeningTest(unittest.TestCase):
         self.assertIs(False, seen[1].locked)
         self.assertIs(None, build.Ctx().locked)
 
+    def test_find_rust_lld_uses_sysroot_host(self):
+        rust = envmod.RustInfo(Path("cargo"), Path("rustc"), None, "rustc 1.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot = Path(tmp) / "toolchain"
+            lld = sysroot / "lib" / "rustlib" / "x86_64-pc-windows-msvc" / "bin" / "rust-lld.exe"
+            lld.parent.mkdir(parents=True)
+            lld.write_bytes(b"")
+            responses = {
+                ("rustc", "--print", "sysroot"): runner.RunResult(code=0, lines=[str(sysroot)]),
+                ("rustc", "-vV"): runner.RunResult(
+                    code=0,
+                    lines=["rustc 1.0", "host: x86_64-pc-windows-msvc", "release: 1.0"],
+                ),
+            }
+
+            def fake_capture(cmd, **kwargs):
+                return responses[tuple(str(x) for x in cmd)]
+
+            with patch.object(windows_build.runner, "capture", side_effect=fake_capture):
+                self.assertEqual(windows_build.find_rust_lld(rust), lld)
+            self.assertEqual(
+                windows_build.linker_env("i686-pc-windows-msvc", lld),
+                {"CARGO_TARGET_I686_PC_WINDOWS_MSVC_LINKER": str(lld)},
+            )
+            lld.unlink()
+            with patch.object(windows_build.runner, "capture", side_effect=fake_capture):
+                self.assertIsNone(windows_build.find_rust_lld(rust))
+        with patch.object(windows_build.runner, "capture", return_value=runner.RunResult(code=127, lines=[])):
+            self.assertIsNone(windows_build.find_rust_lld(rust))
+
+    def _run_build_capture_env(self, no_lld, lld):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "win"
+            project.mkdir()
+            captured = []
+            rust = envmod.RustInfo(Path("cargo"), Path("rustc"), None, "rustc 1.0")
+
+            def fake_run(cmd, logger=None, **kwargs):
+                captured.append(dict(kwargs.get("env") or {}))
+                return runner.RunResult(code=101, lines=[])
+
+            ctx = SimpleNamespace(
+                arch="x64",
+                win_type="Release",
+                upx=False,
+                locked=False,
+                install_deps=False,
+                no_lld=no_lld,
+                proxy_mode="direct",
+                mirror_mode="off",
+            )
+            with patch.object(windows_build.envmod, "detect_rust", return_value=rust), \
+                    patch.object(windows_build.envmod, "detect_cmake", return_value=(Path("cmake"), "3.22.1")), \
+                    patch.object(windows_build.envmod, "detect_msvc", return_value=Path("msvc")), \
+                    patch.object(windows_build.proxymod, "resolve", return_value=None), \
+                    patch.object(windows_build.opus, "ensure", return_value=True), \
+                    patch.object(windows_build, "find_rust_lld", return_value=lld), \
+                    patch.object(windows_build.config, "WINDOWS_DIR", project), \
+                    patch.object(windows_build.runner, "run", side_effect=fake_run):
+                windows_build.build(ctx, FakeLogger())
+        self.assertEqual(len(captured), 1)
+        return captured[0]
+
+    def test_lld_linker_env_default_on_and_opt_out(self):
+        key = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"
+        lld = Path("rust-lld.exe")
+        self.assertEqual(self._run_build_capture_env(False, lld).get(key), str(lld))
+        self.assertNotIn(key, self._run_build_capture_env(True, lld))
+        self.assertNotIn(key, self._run_build_capture_env(False, None))
+
+    def test_cmd_win_no_lld_flag(self):
+        seen = []
+        parser = build.build_parser()
+        with patch.object(build, "make_logger", return_value=FakeLogger()), \
+                patch.object(build.winmod, "build", side_effect=lambda ctx, _l: seen.append(ctx) or 0):
+            build.cmd_win(parser.parse_args(["win"]))
+            build.cmd_win(parser.parse_args(["win", "--no-lld"]))
+        self.assertFalse(seen[0].no_lld)
+        self.assertTrue(seen[1].no_lld)
+
 
 class ProbeMeasureScriptTest(unittest.TestCase):
     SCRIPT = ROOT / "tools" / "probe" / "measure.ps1"

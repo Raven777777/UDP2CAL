@@ -54,6 +54,7 @@ build.bat win --x64 --release --upx
 > 若使用 CMake ≥ 4.0，脚本已自动设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`。
 >
 > 依赖锁定：`windows/Cargo.lock` 存在时默认向 cargo 传 `--locked`；加 `--no-locked` 可关闭（锁文件缺失时不传）。
+> 链接器：Windows 构建默认使用 Rust 工具链内置的 `rust-lld`（`<sysroot>/lib/rustlib/<host>/bin/rust-lld.exe`，LLD 的 PE/COFF 驱动），脚本通过 `CARGO_TARGET_<TRIPLE>_LINKER` 注入（不改写 `RUSTFLAGS`）；实测 Release 构建中应用 crate 重编+链接由约 52 s 降到约 41 s（最终链接约 0.1 s）。加 `--no-lld` 可回退到 MSVC `link.exe`；工具链未随附 `rust-lld.exe` 时自动回退。
 > 脚本显式清除外部 `CARGO_TARGET_DIR`，始终按 `windows/target/<triple>/<profile>` 定位产物。
 > `--proxy` 默认 `direct`（不继承系统/环境代理，避免环境污染）；`--proxy host:port` / `--proxy auto` 支持直连策略，传入的 host/port 会校验合法性（拒绝带认证信息的 URL）。`doctor` 也支持 `--proxy`（默认 direct）与 `--mirror`（默认 auto）。
 > `--java-home` / `--sdk-dir` 支持相对路径（脚本解析为绝对路径后使用）；`local.properties` 中的相对 `sdk.dir` 会被改写为绝对路径，空/纯空白 `sdk.dir` 视为缺失并补写，重复的 `sdk.dir` 键会合并为一条（修改前备份，非 UTF-8 字节保留）。
