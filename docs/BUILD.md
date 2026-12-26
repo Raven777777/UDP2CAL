@@ -60,6 +60,7 @@ build.bat win --x64 --release --upx
 > `find_apk` 只查看 `android/app/build/outputs/apk/<debug|release>/` 下的直接文件，并优先精确的 `app-<type>.apk`，不会误选 `androidTest` 子目录产物。
 > `build.bat` 退出时恢复原控制台代码页，`build.bat --version` 显示 `1.5.4`（与 `scripts/udp2cal/__init__.py`、Cargo/Android 版本一致）。
 > 并发构建对共享缓存/配置文件使用跨进程文件锁 + 唯一临时文件 `os.replace` 原子写。
+> Gradle 缓存自愈：Android 构建前扫描 `~/.gradle/caches/*/transforms/`，删除缺失或空 `metadata.bin` 的损坏条目并重启 Gradle daemon；若构建仍报 `Could not read workspace metadata from .../metadata.bin`，会按报错路径清理对应条目、停 daemon 后重试一次。
 > `windows/build.rs` 声明监视 `build.rs`、`icon.png` 与 `lang` 目录；`windows/icon.png` 缺失、解码失败、ICO 保存失败或 `winres::compile` 失败均使构建失败。
 >
 > 若系统中安装了 `upx.exe`，可加 `--upx` 压缩 EXE；压缩后的产物后缀为 `.upx.exe`（如 `udp2cal_x64.upx.exe`）。
@@ -236,6 +237,7 @@ scripts/
 | `icon.png` 缺失导致构建失败 | 图标被移动或重命名 | 恢复 `windows/icon.png`（EXE 资源图标）与项目根 `icon.png`（窗口/托盘，缺失即编译失败） |
 | Android 构建找不到 SDK / NDK | `local.properties` 路径错误 | 执行 `build.bat doctor --fix` 自动修正（`--fix` 写入 `local.properties` 失败会计入未解决问题并返回非 0，按提示手动处理） |
 | Gradle wrapper 版本不匹配 | 本地 gradle 缓存异常 | 脚本只校验 wrapper 文件是否存在；缺失时直接报错，需在 `android/` 下执行 `gradle wrapper --gradle-version 8.9`；版本异常时删除 `~/.gradle/caches` 后重试 |
+| `Could not read workspace metadata from .../transforms/<hash>/metadata.bin` | Gradle transform 缓存条目损坏（缺 `metadata.bin`，daemon 残留旧索引） | 脚本会自动清理损坏条目、停止 daemon 并重试一次，无需手工清缓存；若手动复现，删除该 `transforms/<hash>` 目录后执行 `gradlew --stop` 再构建 |
 | `lintVitalAnalyzeRelease` 报 `IncompatibleClassChangeError: KaCallableMemberCall` | AGP 8.7 的 lint 与 Kotlin 2.0 分析 API 不兼容（Google issue 374783344），崩溃点为 `NullSafeMutableLiveData` 检查 | 已在 `app/build.gradle.kts` 禁用该检查；升级到 AGP 8.8.2+ 后可删除该行恢复 |
 | `--proxy` 构建报 `'127.0.0.1' 不是内部或外部命令` | `-Dhttp.nonProxyHosts` 中的 `\|` 被 cmd 当作管道符 | 已修复（`scripts/udp2cal/proxy.py` 为该参数加引号）；旧脚本可改用 `--proxy direct` 绕过 |
 | `A problem occurred starting process 'command 'cargo''` | Gradle 继承了 Git Bash 的 POSIX `PATH`，Java 解析不了；或 `PATH` 里根本没有 cargo | 用 cmd 构建（`build.bat android`）并把 `cargo` 放进 `PATH`；`CARGO=<绝对路径>` 与 `~/.cargo/bin/cargo.exe` 回退只在直接调用 gradlew 时生效（Gradle 的 `cargoExe()`） |

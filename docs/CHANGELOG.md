@@ -5,6 +5,24 @@
 
 ---
 
+## 未发布 — 2026-12-26 · 构建脚本优化：Gradle 缓存自愈
+
+- `scripts/udp2cal/deps.py` 新增 Gradle transform 缓存自愈：`gradle_transform_roots` / `corrupt_transform_entries` / `remove_gradle_transform_entries` / `heal_gradle_transforms` / `metadata_failure_entries`。构建前清理缺失或空 `metadata.bin` 的损坏条目（跳过 60 s 内刚写入的条目以免并发误删）；命中报错 `Could not read workspace metadata from ...metadata.bin` 时仅清理报错路径下位于本机 transform 缓存根目录内的条目，并停止 daemon 后重试一次。
+- `scripts/udp2cal/android.py`：构建前自愈损坏缓存并按需 `gradlew --stop` 重启 daemon；Gradle 调用抽成 `_run_gradle_build`（首次失败时解析缓存损坏路径并自动重试一次）；`_gradle_env` 只构造一次（依赖安装与正式构建共用，避免重复解析 JDK/SDK/代理）。
+- 验证：`python -m pytest scripts/tests -q` 全部通过（新增 Gradle 缓存检测/清理/失败重试用例）；`build.bat android --abi arm64-v8a --debug` 构建成功。
+
+---
+
+## 未发布 — 2026-12-26 · Android 文案去重与语言卡片分区标题
+
+- Android 高级设置与首页三语（zh/en/ja）移除中英重复表述：编码复杂度不再附 `(Complexity)`、麦克风音源不再附 `(Mic Source)`、音频带宽不再附 `(Bandwidth)`、码率不再附 `(Bitrate)`；日文 `settings_complexity/mic_source/bandwidth/bitrate` 同步去掉括号英文。
+- DTX/VBR/FEC 及其约束与运行时码率模式改为纯本地化表述：中文为“静音时不发送 / 动态码率 / 动态码率约束 / 前向纠错”（状态卡“码率模式：固定码率 / 动态·约束 / 动态码率”），英文为 “Do not send when silent / Dynamic bitrate / Dynamic bitrate constraint / Forward error correction” 与 “Bitrate mode / Constant bitrate / Dynamic (constrained) / Dynamic bitrate”，日文为“無音時は送信しない / 可変ビットレート / 可変ビットレート制約 / 前方誤り訂正”与“ビットレートモード / 固定ビットレート / 可変・制約付き / 可変ビットレート”。
+- 音源状态文案同步去掉重复英文常量：`source_raw_unprocessed`（原始直出 / Raw / 未加工）与 `source_voice_recognition`（语音识别 / Voice recognition / 音声認識）；日文 `mic_raw` 由 `Raw` 改为“未加工”。
+- 语言设置分区补上卡片上方的 `SectionTitle`（与编码参数、关于等分区一致），卡片内滑块不再重复显示“语言”标签。
+- 验证：`android/` `:app:testDebugUnitTest --offline` 通过。
+
+---
+
 ## 未发布 — 2026-12-25 · 全仓审计修复与安全/健壮性加固
 
 本轮为全仓审计后的统一修复（未改变协议版本，仍为 v3；不兼容旧行为之处已在协议规范同步）。

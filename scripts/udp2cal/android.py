@@ -112,6 +112,36 @@ def _gradle_home() -> str:
     return str((Path.home() / ".gradle").resolve())
 
 
+def _stop_gradle_daemon(project_dir: Path, env: dict, logger) -> None:
+    """停止 Gradle daemon；失败只记录细节，不阻断后续构建。"""
+    result = runner.run(
+        [str(project_dir / "gradlew.bat"), "--stop"],
+        logger=logger,
+        cwd=project_dir,
+        env=env,
+        tail_lines=20,
+        quiet=True,
+    )
+    if not result.ok:
+        logger.detail("Gradle daemon 停止失败（退出码 {}）".format(result.code))
+
+
+def _run_gradle_build(base_cmd: List[str], project_dir: Path, env: dict, logger, mirror_mode: str):
+    """执行 Gradle 构建；auto 模式下网络失败自动追加镜像重试。"""
+    if mirror_mode == "auto":
+        return build_common.run_with_mirror(
+            runner.run,
+            base_cmd,
+            lambda: _auto_mirror_args(logger),
+            logger,
+            warn_message="检测到官方仓库访问失败，切换国内镜像重试",
+            cwd=project_dir,
+            env=env,
+            tail_lines=250,
+        )
+    return runner.run(base_cmd, logger=logger, cwd=project_dir, env=env, tail_lines=250)
+
+
 def find_apk(project_dir: Path, build_type: str) -> Optional[Path]:
     """在 AGP 的 `outputs/apk/<build_type>/` 中定位目标 APK。
 
@@ -190,10 +220,11 @@ def build(ctx, logger) -> int:
     if not deps.ensure_local_properties(project_dir, sdk, logger):
         return 1
 
+    env = _gradle_env(java, sdk, proxy)
+    tool_env = dict(env)
+    if proxy is not None:
+        tool_env["JAVA_TOOL_OPTIONS"] = " ".join(proxymod.jvm_args(proxy))
     if getattr(ctx, "install_deps", True):
-        tool_env = _gradle_env(java, sdk, proxy)
-        if proxy is not None:
-            tool_env["JAVA_TOOL_OPTIONS"] = " ".join(proxymod.jvm_args(proxy))
         if not deps.ensure_sdk_components(sdk, ctx.target, logger, env=tool_env):
             logger.warn("组件校验未通过，仍尝试构建（Gradle 可能自行下载）")
     else:
@@ -228,22 +259,26 @@ def build(ctx, logger) -> int:
     # bin/java 已缺失，Gradle 8.9 的 DaemonCompatibilitySpec.jvmCompatible 会对它
     # 调用 Jvm.forHome 并抛 JavaHomeException，直接构建失败。
     # 注册表只是缓存，构建前先清掉指向失效 JDK 的条目。
-    deps.heal_daemon_registry(_gradle_home(), logger)
+    gradle_home = _gradle_home()
+    deps.heal_daemon_registry(gradle_home, logger)
 
-    env = _gradle_env(java, sdk, proxy)
-    if mirror_mode == "auto":
-        result = build_common.run_with_mirror(
-            runner.run,
-            base_cmd,
-            lambda: _auto_mirror_args(logger),
-            logger,
-            warn_message="检测到官方仓库访问失败，切换国内镜像重试",
-            cwd=project_dir,
-            env=env,
-            tail_lines=250,
-        )
-    else:
-        result = runner.run(base_cmd, logger=logger, cwd=project_dir, env=env, tail_lines=250)
+    # 损坏的 transform 缓存条目（缺 metadata.bin）会让 merge*GlobalSynthetics 等
+    # 任务直接失败；构建前清理，并重启仍持有旧索引的 daemon。
+    if deps.heal_gradle_transforms(gradle_home, logger):
+        logger.info("重启 Gradle daemon 以丢弃已失效的缓存索引")
+        _stop_gradle_daemon(project_dir, env, logger)
+
+    result = _run_gradle_build(base_cmd, project_dir, env, logger, mirror_mode)
+
+    # 构建过程中新出现的缓存损坏：按错误里的精确路径清理后重试一次
+    if not result.ok:
+        broken = deps.metadata_failure_entries(result, gradle_home)
+        removed = deps.remove_gradle_transform_entries(broken, logger)
+        if removed:
+            logger.blank()
+            logger.warn("检测到 Gradle transform 缓存损坏，已清理 {} 个条目并重试".format(removed))
+            _stop_gradle_daemon(project_dir, env, logger)
+            result = _run_gradle_build(base_cmd, project_dir, env, logger, mirror_mode)
 
     if not result.ok:
         logger.blank()

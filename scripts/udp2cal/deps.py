@@ -14,6 +14,7 @@ import datetime
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -392,6 +393,134 @@ def heal_daemon_registry(gradle_home, logger) -> int:
         for home in sorted(set(stale)):
             logger.detail("  失效 JDK: {}".format(home))
     return healed
+
+
+# ---------------------------------------------------------------- Gradle transform 缓存
+
+# 正常条目同时有 metadata.bin（索引）与 results.bin；daemon 异常退出/磁盘写满后
+# 可能只剩 results.bin + transformed，Gradle 之后会在 merge*GlobalSynthetics 等
+# 任务读取 workspace metadata 时报：
+#   Could not read workspace metadata from <home>/caches/<ver>/transforms/<hash>/metadata.bin
+# 条目是可重建缓存，删除即可恢复；清理后还需停掉仍持有旧索引的 daemon。
+
+_TRANSFORM_METADATA = "metadata.bin"
+# 预扫描跳过刚写入的条目，避免误删并发生成的构建正在使用的缓存
+_FRESH_TRANSFORM_SECONDS = 60.0
+_METADATA_FAILURE_RE = re.compile(
+    r"([A-Za-z]:[\\/][^\r\n\"']*?metadata\.bin|/[^\r\n\"']*?metadata\.bin)",
+    re.IGNORECASE,
+)
+
+
+def gradle_transform_roots(gradle_home) -> List[Path]:
+    """列出 Gradle 用户目录下的 transform 缓存根目录。"""
+    caches = Path(gradle_home) / "caches"
+    if not caches.is_dir():
+        return []
+    roots: List[Path] = []
+    try:
+        children = list(caches.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if not child.is_dir():
+            continue
+        for name in ("transforms", "transforms-4"):
+            candidate = child / name
+            if candidate.is_dir():
+                roots.append(candidate)
+    for name in ("transforms", "transforms-4"):
+        candidate = caches / name
+        if candidate.is_dir():
+            roots.append(candidate)
+    return roots
+
+
+def _transform_entry_corrupt(entry: Path) -> bool:
+    meta = entry / _TRANSFORM_METADATA
+    try:
+        return not meta.is_file() or meta.stat().st_size == 0
+    except OSError:
+        return True
+
+
+def corrupt_transform_entries(gradle_home, min_age_s: float = 0.0) -> List[Path]:
+    """返回缺失/空 metadata.bin 的 transform 缓存条目目录。"""
+    now = time.time()
+    found: List[Path] = []
+    for root in gradle_transform_roots(gradle_home):
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or not _transform_entry_corrupt(entry):
+                continue
+            if min_age_s > 0:
+                try:
+                    if now - entry.stat().st_mtime < min_age_s:
+                        continue
+                except OSError:
+                    continue
+            found.append(entry)
+    return found
+
+
+def remove_gradle_transform_entries(entries, logger) -> int:
+    """删除指定 transform 缓存条目，返回实际删除数量。"""
+    removed = 0
+    for entry in entries:
+        try:
+            shutil.rmtree(str(entry))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warn("清理 Gradle 缓存失败 {}: {}".format(entry, exc))
+            continue
+        removed += 1
+        logger.detail("已清理损坏的 Gradle 缓存: {}".format(entry))
+    return removed
+
+
+def heal_gradle_transforms(
+    gradle_home, logger, min_age_s: float = _FRESH_TRANSFORM_SECONDS
+) -> int:
+    """构建前清理损坏的 transform 缓存条目；返回清理数量。"""
+    entries = corrupt_transform_entries(gradle_home, min_age_s=min_age_s)
+    removed = remove_gradle_transform_entries(entries, logger)
+    if removed:
+        logger.warn("已清理 {} 个损坏的 Gradle transform 缓存条目".format(removed))
+    return removed
+
+
+def metadata_failure_entries(result, gradle_home) -> List[Path]:
+    """从 Gradle 失败输出中提取被报错的 transform 缓存条目目录。
+
+    只接受位于本机 Gradle transform 缓存根目录下的路径，避免把输出里的
+    任意路径当作删除目标。
+    """
+    roots = {_norm_path(root) for root in gradle_transform_roots(gradle_home)}
+    if not roots:
+        return []
+    found: List[Path] = []
+    seen = set()
+    for line in getattr(result, "lines", []) or []:
+        if "metadata.bin" not in line.lower():
+            continue
+        for match in _METADATA_FAILURE_RE.finditer(line):
+            entry = Path(match.group(1).strip()).parent
+            try:
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            key = _norm_path(resolved)
+            if key in seen or _norm_path(resolved.parent) not in roots:
+                continue
+            if not entry.is_dir():
+                continue
+            seen.add(key)
+            found.append(entry)
+    return found
 
 
 # ---------------------------------------------------------------- SDK 组件
