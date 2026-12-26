@@ -58,7 +58,7 @@ build.bat win --x64 --release --upx
 > `--proxy` 默认 `direct`（不继承系统/环境代理，避免环境污染）；`--proxy host:port` / `--proxy auto` 支持直连策略，传入的 host/port 会校验合法性（拒绝带认证信息的 URL）。`doctor` 也支持 `--proxy`（默认 direct）与 `--mirror`（默认 auto）。
 > `--java-home` / `--sdk-dir` 支持相对路径（脚本解析为绝对路径后使用）；`local.properties` 中的相对 `sdk.dir` 会被改写为绝对路径，空/纯空白 `sdk.dir` 视为缺失并补写，重复的 `sdk.dir` 键会合并为一条（修改前备份，非 UTF-8 字节保留）。
 > `find_apk` 只查看 `android/app/build/outputs/apk/<debug|release>/` 下的直接文件，并优先精确的 `app-<type>.apk`，不会误选 `androidTest` 子目录产物。
-> `build.bat` 退出时恢复原控制台代码页，`build.bat --version` 显示 `1.5.4`（与 `scripts/udp2cal/__init__.py`、Cargo/Android 版本一致）。
+> `build.bat` 退出时恢复原控制台代码页，`build.bat --version` 显示 `1.5.6`（与 `scripts/udp2cal/__init__.py`、Cargo/Android 版本一致）。
 > 并发构建对共享缓存/配置文件使用跨进程文件锁 + 唯一临时文件 `os.replace` 原子写。
 > Gradle 缓存自愈：Android 构建前扫描 `~/.gradle/caches/*/transforms/`，删除缺失或空 `metadata.bin` 的损坏条目并重启 Gradle daemon；若构建仍报 `Could not read workspace metadata from .../metadata.bin`，会按报错路径清理对应条目、停 daemon 后重试一次。
 > `windows/build.rs` 声明监视 `build.rs`、`icon.png` 与 `lang` 目录；`windows/icon.png` 缺失、解码失败、ICO 保存失败或 `winres::compile` 失败均使构建失败。

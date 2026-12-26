@@ -1107,7 +1107,7 @@ class VersionAndBatchTest(unittest.TestCase):
                 timeout=60,
             )
         output = (proc.stdout or b"").decode("utf-8", "replace")
-        self.assertIn("1.5.4", output)
+        self.assertIn("1.5.6", output)
         self.assertIn("437", output.strip().splitlines()[-1])
 
 
