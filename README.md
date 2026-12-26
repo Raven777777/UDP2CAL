@@ -15,13 +15,7 @@ Reverse:  PC speakers → WASAPI Loopback → Opus encode → UDP → phone earp
 
 ---
 
-<div align="center">
-  <a href="https://www.bilibili.com/video/BV1HASnzvEFu/">
-    <img src="https://i1.hdslb.com/bfs/archive/24c27f63ac59f98af12f8e2982947eb9dd73f53d.jpg" width="560" alt="UDP2CAL tutorial video on Bilibili" />
-  </a>
-  <br>
-  <sub>▶ <a href="https://www.bilibili.com/video/BV1HASnzvEFu/">Watch the tutorial video on Bilibili</a></sub>
-</div>
+▶ [Watch the tutorial video on Bilibili](https://www.bilibili.com/video/BV1HASnzvEFu/) (English subtitles available)
 
 ---
 

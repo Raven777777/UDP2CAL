@@ -14,13 +14,7 @@ Android 手机 ↔ 双向音频 ↔ Windows PC
 
 ---
 
-<div align="center">
-  <a href="https://www.bilibili.com/video/BV1HASnzvEFu/">
-    <img src="https://i1.hdslb.com/bfs/archive/24c27f63ac59f98af12f8e2982947eb9dd73f53d.jpg" width="560" alt="UDP2CAL 使用教程视频" />
-  </a>
-  <br>
-  <sub>▶ <a href="https://www.bilibili.com/video/BV1HASnzvEFu/">在 Bilibili 观看使用教程视频</a></sub>
-</div>
+▶ [在 Bilibili 观看使用教程视频](https://www.bilibili.com/video/BV1HASnzvEFu/)（含英文字幕）
 
 ---
 
