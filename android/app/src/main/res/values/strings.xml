@@ -8,20 +8,18 @@
     <string name="action_later">Later</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_back">← Back</string>
-    <string name="action_start">Start</string>
-    <string name="action_stop">Stop</string>
+    <string name="action_start">Start service</string>
+    <string name="action_stop">Stop service</string>
     <string name="action_advanced">Advanced</string>
-    <string name="action_manual_input">Manual</string>
-    <string name="action_collapse">Collapse</string>
     <string name="action_auto_discover">Auto discover</string>
     <string name="action_standby">Standby mode</string>
     <string name="standby_exit_hint">Tap to exit standby</string>
     <string name="action_searching">Searching…</string>
     <string name="action_select">Select →</string>
 
-    <string name="status_connected">Connected</string>
+    <string name="status_connected">Service running</string>
     <string name="status_connecting">Connecting…</string>
-    <string name="status_disconnected">Not connected</string>
+    <string name="status_disconnected">Service stopped</string>
 
     <string name="discover_searching">Searching for PCs on the LAN…</string>
     <string name="discover_not_found">No receiver found. Make sure the PC app is running and both are on the same Wi-Fi.</string>
@@ -31,7 +29,6 @@
     </plurals>
 
     <string name="target_title">Target device</string>
-    <string name="target_none">Not selected</string>
     <string name="target_ip">Target IP</string>
     <string name="target_port">Port</string>
 

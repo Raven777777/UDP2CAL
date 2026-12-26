@@ -5,6 +5,36 @@
 
 ---
 
+## 未发布 — 2026-12-26 · Android 全部滑块改为松手提交
+
+- `ValueSlider` / `StepSlider` 调用约定统一为：拖动过程 `onValueChange` 只更新本地预览状态（滑块位置与数值文字），松手 `onValueChangeFinished` 才写 `Prefs` / 下发服务；提交前对比当前 Prefs 值，未变化不重复写入。
+- 覆盖主页麦克风音源、预期延迟，以及高级设置编码复杂度、带宽、码率、预期丢包率（语言滑块原本已如此）；拖动过程不再反复写配置或触发 `setReverseWaterTargetMs`。
+- 文档：`UiCommon.kt` 注释与 `docs/ARCHITECTURE.md` 同步约定。
+
+---
+
+## 未发布 — 2026-12-26 · Android 主页目标卡片精简、高级设置覆盖层与语言热切换
+
+- 顶栏统一：主页服务状态、右上“高级设置”与高级设置页“← 返回”统一为 `titleMedium` 字号；高级设置顶栏不再显示“高级设置”标题，仅保留返回按钮。
+- 高级设置改为覆盖层：`MainActivity` 始终保留主页组合，`AnimatedVisibility` 自右侧滑入覆盖主页、返回时向右滑出；点击事件由覆盖层消费，不再穿透主页。返回后主页按钮状态、提示条与滚动位置不再重建刷新。
+- 语言热切换：`AppLocale.forLanguage()` 基于应用系统配置生成 `ContextThemeWrapper`，`CompositionLocalProvider` 同步提供 `LocalContext` / `LocalConfiguration` / `LocalResources`；切换语言不再调用 `recreate()`，开始采集时调整语言也不会闪动，覆盖层与主页原位保留（Service 通知仍经 `refreshNotification()` 更新）。高级设置「语言」标题移回卡片内滑块标签，与其他设置卡片一致。
+- 目标设备卡片：移除顶部地址显示与“手动输入/收起”切换；目标 IP 与端口输入框改为常驻卡片顶部，左右等宽的“自动发现/息屏挂机”与“启动/停止服务”按钮放在输入框下方；删除不再使用的 `target_none` / `action_manual_input` / `action_collapse` 三语文案。
+- 验证：Android `:app:testDebugUnitTest --offline` 通过；`build.bat android --abi arm64-v8a --debug` 构建成功（未做真机视觉验证）。
+
+---
+
+## 未发布 — 2026-12-26 · Android 主页控制区改版与主题统一
+
+- 主页移除顶部主操作卡片（原巨型圆形按钮/呼吸环及后续横向控制面板均不再保留），首屏直接进入目标设备分区。
+- 顶栏 `UDP2CAL` 文字替换为三态服务指示灯（`ServiceStatusIndicator`）：未运行为中性灰圆点 + “服务未运行”，连接中为青蓝进度环 + “正在连接…”，已连接为薄荷绿圆点 + “服务运行中”；颜色 220ms 过渡。
+- 目标设备卡片底部按钮左右等宽拆分（48dp 高、16dp 圆角）：左侧 Tonal 按钮未连接时为“自动发现”（搜索中显示“搜索中…”并禁用，运行中禁用），已连接时变为“息屏挂机”；右侧主按钮未运行时为“启动服务”（`play_arrow` 主色），运行中变为“停止服务”（`stop`，暗红 `errorContainer` + 浅红 `onErrorContainer`），目标无效或搜索中禁用。
+- 三语更新 `action_start/stop` 为“启动服务/停止服务”（日文 サービス開始/サービス停止）、`status_*` 为服务状态文案。
+- `Theme.kt` 统一深色色板（背景 `#0E1412`、卡片 `#1C2521`/`#252F2A`、主色 `#75E6B5`、`onPrimary #123A2C`、青蓝容器 `#08718A`、`errorContainer #542E32`）与形状标度（卡片 `large=24dp` / 主控卡 `extraLarge=28dp` / 内部控件 `medium=16dp`）。
+- 首页与高级设置统一设计：`SettingsCard` 内边距 24/20dp、元素间距 16dp、`SectionTitle` 上间距加大形成 24–32dp 分区间距；高级设置标题色改为 primary、各卡片移除不一致的 spacing 覆盖、关于卡片内边距 24dp；首页输入框与次要按钮统一 16dp 圆角，提示条/设备行使用 16dp 圆角。
+- 验证：Android `:app:testDebugUnitTest --offline` 通过；`build.bat android --abi arm64-v8a --debug` 构建成功（未做真机视觉截图验证）。
+
+---
+
 ## 未发布 — 2026-12-26 · 构建脚本优化：Gradle 缓存自愈
 
 - `scripts/udp2cal/deps.py` 新增 Gradle transform 缓存自愈：`gradle_transform_roots` / `corrupt_transform_entries` / `remove_gradle_transform_entries` / `heal_gradle_transforms` / `metadata_failure_entries`。构建前清理缺失或空 `metadata.bin` 的损坏条目（跳过 60 s 内刚写入的条目以免并发误删）；命中报错 `Could not read workspace metadata from ...metadata.bin` 时仅清理报错路径下位于本机 transform 缓存根目录内的条目，并停止 daemon 后重试一次。

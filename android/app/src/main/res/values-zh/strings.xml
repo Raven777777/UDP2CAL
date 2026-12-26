@@ -8,20 +8,18 @@
     <string name="action_later">稍后</string>
     <string name="action_cancel">取消</string>
     <string name="action_back">← 返回</string>
-    <string name="action_start">开始</string>
-    <string name="action_stop">停止</string>
+    <string name="action_start">启动服务</string>
+    <string name="action_stop">停止服务</string>
     <string name="action_advanced">高级设置</string>
-    <string name="action_manual_input">手动输入</string>
-    <string name="action_collapse">收起</string>
     <string name="action_auto_discover">自动发现</string>
     <string name="action_standby">息屏挂机</string>
     <string name="standby_exit_hint">轻触退出息屏挂机</string>
     <string name="action_searching">搜索中…</string>
     <string name="action_select">选择 →</string>
 
-    <string name="status_connected">已连接</string>
+    <string name="status_connected">服务运行中</string>
     <string name="status_connecting">正在连接…</string>
-    <string name="status_disconnected">未连接</string>
+    <string name="status_disconnected">服务未运行</string>
 
     <string name="discover_searching">正在搜索局域网内的PC端…</string>
     <string name="discover_not_found">未找到接收端，请确保 PC 端已打开且在同一 Wi-Fi 下</string>
@@ -30,7 +28,6 @@
     </plurals>
 
     <string name="target_title">目标设备</string>
-    <string name="target_none">未选择</string>
     <string name="target_ip">目标 IP</string>
     <string name="target_port">端口</string>
 

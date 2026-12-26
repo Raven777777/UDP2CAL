@@ -94,15 +94,18 @@ fun OpusSettingsScreen(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.action_advanced)) },
+                title = {},
                 navigationIcon = {
                     TextButton(onClick = hapticClick(onBack)) {
-                        Text(stringResource(R.string.action_back))
+                        Text(
+                            text = stringResource(R.string.action_back),
+                            style = MaterialTheme.typography.titleMedium
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    titleContentColor = MaterialTheme.colorScheme.primary,
                     navigationIconContentColor = MaterialTheme.colorScheme.primary
                 )
             )
@@ -133,7 +136,7 @@ fun OpusSettingsScreen(
             if (status.isRunning) {
                 item { SectionTitle(stringResource(R.string.opus_status_title)) }
                 item {
-                    SettingsCard(spacing = 10.dp) {
+                    SettingsCard {
                         StatusRow(
                             label = stringResource(R.string.opus_status_title),
                             value = stringResource(
@@ -182,7 +185,7 @@ fun OpusSettingsScreen(
                 if (status.reverseAudio) {
                     item { SectionTitle(stringResource(R.string.reverse_title)) }
                     item {
-                        SettingsCard(spacing = 10.dp) {
+                        SettingsCard {
                             StatusRow(
                                 label = stringResource(R.string.reverse_title),
                                 value = stringResource(R.string.reverse_active),
@@ -213,13 +216,14 @@ fun OpusSettingsScreen(
             // ═══ 编码参数 ═══
             item { SectionTitle(stringResource(R.string.settings_encoding)) }
             item {
-                SettingsCard(spacing = 18.dp) {
+                SettingsCard {
                     ValueSlider(
                         label = stringResource(R.string.settings_complexity, complexity.toInt()),
                         value = complexity,
-                        onValueChange = {
-                            complexity = it
-                            Prefs.opusComplexity = it.toInt()
+                        onValueChange = { complexity = it },
+                        onValueChangeFinished = {
+                            val value = complexity.toInt()
+                            if (value != Prefs.opusComplexity) Prefs.opusComplexity = value
                         },
                         valueRange = 1f..10f,
                         steps = 8
@@ -233,10 +237,10 @@ fun OpusSettingsScreen(
                         values = BW_CODES,
                         tickLabels = BW_SHORT_RES.map { stringResource(it) },
                         onValueChange = { v ->
-                            if (v != bandwidth) {
-                                bandwidth = v
-                                Prefs.opusBandwidth = v
-                            }
+                            if (v != bandwidth) bandwidth = v
+                        },
+                        onValueChangeFinished = {
+                            if (bandwidth != Prefs.opusBandwidth) Prefs.opusBandwidth = bandwidth
                         }
                     )
 
@@ -251,10 +255,10 @@ fun OpusSettingsScreen(
                             values = steps,
                             tickLabels = steps.map { it.toString() },
                             onValueChange = { v ->
-                                if (v != bitrate) {
-                                    bitrate = v
-                                    Prefs.opusBitrateKbps = v
-                                }
+                                if (v != bitrate) bitrate = v
+                            },
+                            onValueChangeFinished = {
+                                if (bitrate != Prefs.opusBitrateKbps) Prefs.opusBitrateKbps = bitrate
                             }
                         )
                     }
@@ -297,7 +301,7 @@ fun OpusSettingsScreen(
             // ═══ 前向纠错与丢包容错 ═══
             item { SectionTitle(stringResource(R.string.settings_fec_section)) }
             item {
-                SettingsCard(spacing = 18.dp) {
+                SettingsCard {
                     SettingSwitchRow(
                         title = stringResource(R.string.settings_fec),
                         checked = fec,
@@ -312,9 +316,10 @@ fun OpusSettingsScreen(
                     ValueSlider(
                         label = stringResource(R.string.settings_packet_loss, packetLoss.toInt()),
                         value = packetLoss,
-                        onValueChange = {
-                            packetLoss = it
-                            Prefs.opusPacketLoss = it.toInt()
+                        onValueChange = { packetLoss = it },
+                        onValueChangeFinished = {
+                            val value = packetLoss.toInt()
+                            if (value != Prefs.opusPacketLoss) Prefs.opusPacketLoss = value
                         },
                         valueRange = 0f..30f,
                         steps = 29
@@ -323,23 +328,20 @@ fun OpusSettingsScreen(
             }
 
             // ═══ 语言 ═══
-            item { SectionTitle(stringResource(R.string.language_title)) }
             item {
-                val languageOptions = remember {
+                val languageOptions = remember(context) {
                     listOf(AppLocale.SYSTEM to context.getString(R.string.language_system)) +
                         AppLocale.available(context)
                 }
                 // 语言 tag 不是数值，滑块按选项下标定位，选中后再映射回 tag。
                 val tags = remember(languageOptions) { languageOptions.map { it.first } }
-                // 拖动过程中只预览本地下标，松手（onValueChangeFinished）才提交一次
-                // 语言切换，避免跨多档拖动触发多次 recreate()。
+                // 拖动过程中只预览本地下标，松手（onValueChangeFinished）才提交一次语言切换
                 var languageIndex by remember(tags) {
                     mutableStateOf(tags.indexOf(Prefs.language).takeIf { it >= 0 } ?: 0)
                 }
                 SettingsCard {
-                    // 分区标题已在卡片上方显示"语言"，卡片内不再重复。
                     StepSlider(
-                        label = "",
+                        label = stringResource(R.string.language_title),
                         valueText = languageOptions[languageIndex].second,
                         value = languageIndex,
                         values = IntArray(tags.size) { it },
@@ -365,7 +367,7 @@ fun OpusSettingsScreen(
                     )
                 ) {
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(20.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -445,8 +447,8 @@ private fun StatusRow(
 }
 
 /**
- * 滑块松手时决定是否提交语言切换：下标越界或选中的仍是当前语言时返回 null，
- * 避免无意义的通知刷新与 Activity recreate。纯 Kotlin，便于 JVM 单测。
+ * 语言滑块松手时决定是否提交语言切换：下标越界或选中的仍是当前语言时返回 null，
+ * 避免无意义的通知刷新与界面重组。纯 Kotlin，便于 JVM 单测。
  */
 internal fun languageTagToCommit(selectedIndex: Int, tags: List<String>, currentTag: String): String? =
     tags.getOrNull(selectedIndex)?.takeIf { it != currentTag }

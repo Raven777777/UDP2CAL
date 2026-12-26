@@ -472,7 +472,7 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
 | `ReverseLink` `sessionLock` / `applyRemoteSsrc` / `resetSession` | `service/ReverseLink.kt` | `sessionLock`（锁序 `sessionLock → linkLock`）把 `startSession` 代次递增与 `stop(expectedGeneration)` 的“代次校验 + 取消 playJob + 清缓冲 + 状态更新”放进同一临界区；`stopAndJoinForGeneration` 在等待旧播放退出后按代次丢弃后续 `clearBuffered`/`flush`/状态；`applyRemoteSsrc`/`resetSession` 捕获进入时代次，代次变化则丢弃后续动作；`DeferredStopper` 延后停止 AudioTrack 并在停机排空，仅当旧播放协程卡在 `AudioTrack.write` 时启用 |
 | `connectOpusFlags` / `buildConnectPayloadFor` | `service/ControlLoop.kt` | 从 `EncoderCfg` 生成 CONNECT 保留位/Opus 标志与负载，校验与 Rust 一致 |
 | `HomeNoticeState` / `HomeBanner` / `normalizeTargetPortInput` | `MainScreen.kt` | 提示条 3 s 定时快照、显式重试清抑制、发现成功复位错误；端口失焦回写归一值 |
-| `AppLocale` 缓存 / `SettingSwitchRow` / `Prefs` | `AppLocale.kt`、`UiCommon.kt`、`Prefs.kt` | 本地化 Context 按 (基准 Context, tag, 基准 locale) 缓存；开关整行切换；配置读写统一钳制与档位吸附；语言滑块松手（`onValueChangeFinished`）只提交一次 |
+| `AppLocale` 缓存 / `SettingSwitchRow` / `Prefs` | `AppLocale.kt`、`UiCommon.kt`、`Prefs.kt` | 本地化 Context 按 (基准 Context, tag, 基准 locale) 缓存；开关整行切换；配置读写统一钳制与档位吸附；全部滑块拖动只更新预览，`onValueChangeFinished` 松手时才提交一次（语言滑块额外经 `languageTagToCommit` 去重） |
 | `CaptureStatus.afterSessionStopped` / `afterPlaybackExit` / `reverseUnavailable` | `service/CaptureStatus.kt` | 会话结束清运行时字段；反向异常退出置 `reverseUnavailable`/`reverseAudio=false`，不写全局 `errorRes`；2 s 冷却后受控重建 |
 | `opus_jni.c` 校验 | `cpp/opus_jni.c`、`cpp/opus_jni_decoder.c` | ctl 返回值逐个检查（DRED OFF 时容忍 `OPUS_UNIMPLEMENTED`）；`normalize_fec_config`；null 参数检查；解码器帧长不符返回 -1（原 0），调用方按 PLC 处理 |
 
@@ -505,7 +505,9 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
   新增语言 = 放入一个 `.lang` 文件并重新编译，无需改 Rust 代码。
 - **Android**：`res/values/`（英文默认）+ `res/values-<tag>/strings.xml`。
   `AppLocale` 通过 `attachBaseContext` 覆盖 locale（本地化 Context 按基准 Context/语言/locale 缓存），Service 侧用 `AppLocale.s()` 取词；
-  高级设置「语言」卡片（滑块松手 `onValueChangeFinished` 只提交一次）写入 `SharedPreferences.language`。新增语言 = 增加
+  高级设置「语言」卡片（滑块松手 `onValueChangeFinished` 只提交一次）写入 `SharedPreferences.language`，随后通过
+  `AppLocale.forLanguage()` + `CompositionLocalProvider(LocalContext/LocalConfiguration/LocalResources)` 在 Compose 树内即时切换，
+  不再 `recreate()` Activity（主页状态与高级设置覆盖层都保持原位）。新增语言 = 增加
   `values-<tag>/strings.xml` 并在 `values/arrays.xml` 的 `language_tags` 加一项。
 - 运行时状态（模式 / 音源 / AEC / VBR）使用枚举而非中文子串，翻译后不会破坏状态判断。
 - `scripts/tests/test_i18n.py` 校验中英文资源 key 与占位符一致。
