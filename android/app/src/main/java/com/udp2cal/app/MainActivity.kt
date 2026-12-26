@@ -20,11 +20,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -35,7 +34,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -147,6 +148,12 @@ class MainActivity : ComponentActivity() {
             var showOpusSettings by rememberSaveable { mutableStateOf(false) }
             // 息屏挂机只由用户手动开启/退出，不再倒计时自动进入。
             var blackout by rememberSaveable { mutableStateOf(false) }
+            // 语言切换直接在 Compose 树内替换本地化 Context，不再 recreate Activity：
+            // 主页与高级设置覆盖层都留在原位，不会闪烁或重置滚动/提示状态。
+            var languageTag by remember { mutableStateOf(Prefs.language) }
+            val localizedContext = remember(languageTag) {
+                AppLocale.forLanguage(this@MainActivity, languageTag)
+            }
             val window = activity.window
 
             // 息屏画面：静态黑底 + 隐藏系统栏，触屏/返回退出。
@@ -184,45 +191,48 @@ class MainActivity : ComponentActivity() {
                 else activity.moveTaskToBack(false)
             }
 
+            CompositionLocalProvider(
+                LocalContext provides localizedContext,
+                LocalConfiguration provides localizedContext.resources.configuration,
+                LocalResources provides localizedContext.resources
+            ) {
             Udp2CalTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Box(Modifier.fillMaxSize()) {
-                        AnimatedContent(
-                            targetState = showOpusSettings,
-                            modifier = Modifier.fillMaxSize(),
-                            // 设置页从右侧跟进，主页向左让位（反向退出）
-                            transitionSpec = {
-                                if (targetState) {
-                                    slideInHorizontally(tween(280)) { it } togetherWith
-                                        slideOutHorizontally(tween(280)) { -it / 4 }
-                                } else {
-                                    slideInHorizontally(tween(280)) { -it / 4 } togetherWith
-                                        slideOutHorizontally(tween(280)) { it }
-                                }
-                            },
-                            label = "settingsNav"
-                        ) { settingsOpen ->
-                            if (settingsOpen) {
+                        // 主页始终保留在底层，返回时不会重建/刷新状态
+                        MainScreen(
+                            onStart = { ip, port -> doStart(ip, port) },
+                            onStop = { doStop() },
+                            service = serviceState.value,
+                            onOpenSettings = { showOpusSettings = true },
+                            onEnterStandby = { blackout = true },
+                            batteryWhitelisted = batteryWhitelisted.value
+                        )
+
+                        // 高级设置覆盖层：自右侧滑入覆盖主页，返回时向右滑出
+                        AnimatedVisibility(
+                            visible = showOpusSettings,
+                            enter = slideInHorizontally(tween(280)) { it },
+                            exit = slideOutHorizontally(tween(280)) { it },
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Box(
+                                Modifier.fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.background)
+                                    // 消费触摸，避免点击穿透到下方主页
+                                    .pointerInput(Unit) { detectTapGestures { } }
+                            ) {
                                 OpusSettingsScreen(
                                     onBack = { showOpusSettings = false },
                                     service = serviceState.value,
                                     onLanguageChanged = { tag ->
-                                        // 同语言不重建 Activity；滑块已改为松手提交一次
+                                        // 同语言不触发刷新；滑块已改为松手提交一次
                                         if (tag != Prefs.language) {
                                             Prefs.language = tag
                                             captureService?.refreshNotification()
-                                            recreate()
+                                            languageTag = tag
                                         }
                                     }
-                                )
-                            } else {
-                                MainScreen(
-                                    onStart = { ip, port -> doStart(ip, port) },
-                                    onStop = { doStop() },
-                                    service = serviceState.value,
-                                    onOpenSettings = { showOpusSettings = true },
-                                    onEnterStandby = { blackout = true },
-                                    batteryWhitelisted = batteryWhitelisted.value
                                 )
                             }
                         }
@@ -266,6 +276,7 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 }
+            }
             }
         }
     }

@@ -72,3 +72,76 @@ val AutorenewIcon: ImageVector by lazy {
             }
             .build()
 }
+
+/** Material Symbols: play_arrow（24dp） */
+val PlayArrowIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "play_arrow",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    )
+        .apply {
+            path(
+                fill = SolidColor(Color.Black),
+                fillAlpha = 1f,
+                stroke = null,
+                strokeAlpha = 1f,
+                strokeLineWidth = 1f,
+                strokeLineCap = StrokeCap.Butt,
+                strokeLineJoin = StrokeJoin.Bevel,
+                strokeLineMiter = 1f,
+                pathFillType = PathFillType.Companion.NonZero,
+            ) {
+                moveTo(8f, 6.82f)
+                verticalLineTo(17.18f)
+                quadToRelative(0f, 0.79f, 0.64f, 1.16f)
+                quadToRelative(0.64f, 0.37f, 1.36f, -0.09f)
+                lineToRelative(8.1f, -5.18f)
+                quadToRelative(0.56f, -0.37f, 0.56f, -1.07f)
+                quadToRelative(0f, -0.7f, -0.56f, -1.07f)
+                lineToRelative(-8.1f, -5.18f)
+                quadToRelative(-0.72f, -0.46f, -1.36f, -0.09f)
+                quadToRelative(-0.64f, 0.37f, -0.64f, 1.16f)
+                close()
+            }
+        }
+        .build()
+}
+
+/** Material Symbols: stop（24dp，圆角方块） */
+val StopIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "stop",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    )
+        .apply {
+            path(
+                fill = SolidColor(Color.Black),
+                fillAlpha = 1f,
+                stroke = null,
+                strokeAlpha = 1f,
+                strokeLineWidth = 1f,
+                strokeLineCap = StrokeCap.Butt,
+                strokeLineJoin = StrokeJoin.Bevel,
+                strokeLineMiter = 1f,
+                pathFillType = PathFillType.Companion.NonZero,
+            ) {
+                moveTo(8f, 6f)
+                horizontalLineTo(16f)
+                quadToRelative(2f, 0f, 2f, 2f)
+                verticalLineTo(16f)
+                quadToRelative(0f, 2f, -2f, 2f)
+                horizontalLineTo(8f)
+                quadToRelative(-2f, 0f, -2f, -2f)
+                verticalLineTo(8f)
+                quadToRelative(0f, -2f, 2f, -2f)
+                close()
+            }
+        }
+        .build()
+}

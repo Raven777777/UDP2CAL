@@ -40,6 +40,24 @@ object AppLocale {
         return wrapper
     }
 
+    /**
+     * 运行时 Compose 树使用的本地化 Context（切换语言无需 recreate Activity）。
+     * 以应用级系统配置为基准再套目标语言，避免在已本地化的 Activity 上叠加旧 locale；
+     * 始终返回 ContextThemeWrapper，跟随系统时可恢复原始系统语言。
+     */
+    fun forLanguage(base: Context, tag: String): Context {
+        val allowed = base.resources.getStringArray(R.array.language_tags).asList()
+        val effectiveTag = resolveLanguageTag(allowed, tag)
+        val systemBase = base.applicationContext ?: base
+        val baseConfig = Configuration(systemBase.resources.configuration)
+        if (effectiveTag.isNotEmpty()) {
+            baseConfig.setLocales(LocaleList.forLanguageTags(effectiveTag))
+        }
+        val wrapper = ContextThemeWrapper(base, R.style.Theme_UDP2CAL)
+        wrapper.applyOverrideConfiguration(baseConfig)
+        return wrapper
+    }
+
     fun s(context: Context, @StringRes id: Int, vararg args: Any): String {
         val resources = localized(context, Prefs.savedLanguage(context)).resources
         return if (args.isEmpty()) resources.getString(id) else resources.getString(id, *args)

@@ -8,20 +8,18 @@
     <string name="action_later">後で</string>
     <string name="action_cancel">キャンセル</string>
     <string name="action_back">← 戻る</string>
-    <string name="action_start">開始</string>
-    <string name="action_stop">停止</string>
+    <string name="action_start">サービス開始</string>
+    <string name="action_stop">サービス停止</string>
     <string name="action_advanced">詳細設定</string>
-    <string name="action_manual_input">手動入力</string>
-    <string name="action_collapse">閉じる</string>
     <string name="action_auto_discover">自動検出</string>
     <string name="action_standby">画面オフ待機</string>
     <string name="standby_exit_hint">タップで待機を終了</string>
     <string name="action_searching">検索中…</string>
     <string name="action_select">選択 →</string>
 
-    <string name="status_connected">接続済み</string>
+    <string name="status_connected">サービス実行中</string>
     <string name="status_connecting">接続中…</string>
-    <string name="status_disconnected">未接続</string>
+    <string name="status_disconnected">サービス停止中</string>
 
     <string name="discover_searching">LAN 上の PC を検索中…</string>
     <string name="discover_not_found">受信側が見つかりません。PC 側アプリが起動しており、同じ Wi-Fi に接続されていることを確認してください。</string>
@@ -30,7 +28,6 @@
     </plurals>
 
     <string name="target_title">接続先デバイス</string>
-    <string name="target_none">未選択</string>
     <string name="target_ip">接続先 IP</string>
     <string name="target_port">ポート</string>
 

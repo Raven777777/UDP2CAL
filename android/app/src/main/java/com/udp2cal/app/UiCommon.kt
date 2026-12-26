@@ -74,12 +74,12 @@ internal fun SectionTitle(text: String, modifier: Modifier = Modifier) {
         text = text,
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = modifier.padding(start = 4.dp, top = 8.dp, bottom = 2.dp)
+        modifier = modifier.padding(start = 4.dp, top = 16.dp, bottom = 2.dp)
     )
 }
 
 /**
- * 统一的分组卡片：surfaceContainer + large 圆角。
+ * 统一的分组卡片：surfaceContainer + 24dp 圆角。
  * M3 用"容器层级"而不是阴影表达高度，因此这里不用 elevation。
  */
 @Composable
@@ -95,7 +95,7 @@ internal fun SettingsCard(
         colors = CardDefaults.cardColors(containerColor = containerColor)
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(spacing),
             content = content
         )
@@ -154,7 +154,9 @@ internal fun SettingSwitchRow(
 
 /**
  * 连续档位滑块：标题行（左侧名称、右侧当前值）+ M3 Slider。
- * 所有取值都由调用方写回 Prefs，这里只负责交互与排版。
+ * 统一约定：调用方在 [onValueChange] 中只更新本地预览状态（驱动滑块与文字），
+ * 真正的 Prefs 落盘 / 服务下发放到 [onValueChangeFinished] 松手提交一次，
+ * 拖动过程不产生配置副作用。
  */
 @Composable
 internal fun ValueSlider(
@@ -183,6 +185,7 @@ internal fun ValueSlider(
 /**
  * 离散档位滑块：档位值数组 + 刻度文案。
  * 滑块位置按 [value] 在 [values] 中的下标计算，找不到时回退到 [fallbackIndex]。
+ * 提交约定同 [ValueSlider]：拖动只更新调用方本地预览，[onValueChangeFinished] 才提交。
  */
 @Composable
 internal fun StepSlider(
