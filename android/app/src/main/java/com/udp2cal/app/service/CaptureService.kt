@@ -438,7 +438,7 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
         )
     }
 
-    /** 首页 → 采集设置：反向（PC→手机）目标水位，运行时立即生效 */
+    /** 高级设置 → 采集设置：反向（PC→手机）目标水位，运行时立即生效 */
     fun setReverseWaterTargetMs(ms: Int) = lifecycle.setReverseWaterTargetMs(ms)
 
     /**

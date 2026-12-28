@@ -28,7 +28,6 @@
         <item quantity="other">Found %1$d devices, please choose</item>
     </plurals>
 
-    <string name="target_title">Target device</string>
     <string name="target_ip">Target IP</string>
     <string name="target_port">Port</string>
 

@@ -5,7 +5,7 @@ use crate::i18n;
 use crate::logf;
 use iced::futures::SinkExt;
 use std::sync::OnceLock;
-// 预期延迟档位（ms），直接派生自协议常量，与 Android 首页 → 采集设置保持一致。
+// 预期延迟档位（ms），直接派生自协议常量，与 Android 高级设置 → 采集设置保持一致。
 use udp2cal_protocol::rtp::WATER_TARGET_STEPS_MS;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::System::Threading::{

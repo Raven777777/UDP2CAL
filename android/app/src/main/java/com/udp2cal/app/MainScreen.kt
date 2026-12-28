@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,14 +32,13 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -134,11 +134,10 @@ internal fun normalizeTargetPortInput(text: String): Int =
 /**
  * 主页（Material 3）。
  *
- * 版式遵循 M3 的"分区 + 卡片"结构：TopAppBar 承载三态服务指示与高级设置入口，
- * 内容区自上而下为 目标设备（IP/端口输入 + 发现/启停）→ 提示条 → 采集参数 → 省电引导。
+ * 内容区自上而下为 目标设备卡片（IP/端口输入 + 发现/启停）→ 提示条 → 省电引导；
+ * 底部栏左下角为三态服务指示，右下角为齿轮形高级设置入口。
  *
- * 麦克风音源与预期延迟两项**常用**参数已从高级设置移到此处（原始写 Prefs 的行为不变），
- * 采集链路重建 / 反向水位下发仍由既有业务逻辑响应，这里只做 UI 读写。
+ * 麦克风音源与预期延迟已移至高级设置运行时状态区之后（见 OpusSettingsScreen）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -162,10 +161,6 @@ fun MainScreen(
     var discoveredDevices by remember { mutableStateOf<List<DiscoveryManager.DiscoverResult>>(emptyList()) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
-
-    // ── 采集参数（自高级设置上移） ──
-    var micSource by remember { mutableStateOf(Prefs.opusSignal) }
-    var waterTargetMs by remember { mutableStateOf(Prefs.waterTargetMs) }
 
     LaunchedEffect(service) {
         service?.status?.collect { status ->
@@ -214,25 +209,23 @@ fun MainScreen(
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                title = {
-                    ServiceStatusIndicator(connected = connected, isRunning = isRunning)
-                },
-                actions = {
-                    TextButton(onClick = hapticClick(onOpenSettings)) {
-                        Text(
-                            text = stringResource(R.string.action_advanced),
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.primary,
-                    actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            )
+        bottomBar = {
+            Row(
+                modifier = Modifier.fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ServiceStatusIndicator(connected = connected, isRunning = isRunning)
+                IconButton(onClick = hapticClick(onOpenSettings)) {
+                    Icon(
+                        imageVector = SettingsIcon,
+                        contentDescription = stringResource(R.string.action_advanced),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     ) { innerPadding ->
         LazyColumn(
@@ -240,10 +233,7 @@ fun MainScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // ── 目标设备 ──
-            item {
-                SectionTitle(stringResource(R.string.target_title))
-            }
+            // ── 目标设备（无分区标题，输入框直接位于卡片顶部） ──
             item {
                 SettingsCard {
                     // IP / 端口始终显示在卡片顶部，按钮在其下方
@@ -382,52 +372,6 @@ fun MainScreen(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
                         )
                     }
-                }
-            }
-
-            // ── 采集设置（麦克风音源 + 预期延迟，自高级设置上移） ──
-            item {
-                SectionTitle(stringResource(R.string.home_section_capture))
-            }
-            item {
-                SettingsCard {
-                    StepSlider(
-                        label = stringResource(R.string.settings_mic_source),
-                        valueText = stringResource(MIC_SIGNAL_LABEL_RES[
-                            MIC_SIGNAL_CODES.indexOf(micSource).takeIf { it >= 0 } ?: 1
-                        ]),
-                        value = micSource,
-                        values = MIC_SIGNAL_CODES,
-                        tickLabels = MIC_SIGNAL_LABEL_RES.map { stringResource(it) },
-                        onValueChange = { v ->
-                            if (v != micSource) micSource = v
-                        },
-                        onValueChangeFinished = {
-                            if (micSource != Prefs.opusSignal) Prefs.opusSignal = micSource
-                        },
-                        fallbackIndex = 1
-                    )
-
-                    SettingDivider()
-
-                    StepSlider(
-                        label = stringResource(R.string.home_latency_title),
-                        valueText = "$waterTargetMs ms",
-                        value = waterTargetMs,
-                        values = Udp2CalProtocol.WATER_TARGET_STEPS_MS,
-                        tickLabels = Udp2CalProtocol.WATER_TARGET_STEPS_MS.map { it.toString() },
-                        onValueChange = { ms ->
-                            if (ms != waterTargetMs) waterTargetMs = ms
-                        },
-                        onValueChangeFinished = {
-                            if (waterTargetMs != Prefs.waterTargetMs) {
-                                Prefs.waterTargetMs = waterTargetMs
-                                service?.setReverseWaterTargetMs(waterTargetMs)
-                            }
-                        },
-                        fallbackIndex = Udp2CalProtocol.WATER_TARGET_STEPS_MS
-                            .indexOf(Udp2CalProtocol.WATER_TARGET_MS).coerceAtLeast(0)
-                    )
                 }
             }
 

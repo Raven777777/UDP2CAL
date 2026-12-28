@@ -27,7 +27,6 @@
         <item quantity="other">%1$d 台のデバイスが見つかりました。選択してください</item>
     </plurals>
 
-    <string name="target_title">接続先デバイス</string>
     <string name="target_ip">接続先 IP</string>
     <string name="target_port">ポート</string>
 

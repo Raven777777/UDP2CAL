@@ -577,7 +577,7 @@ Reconnecting ──(ACK)──> Connected
 | `FRAME_MS` | 10 ms | 固定 |
 | `FRAME_SAMPLES` | 480 | 48 kHz |
 | `JITTER_START_MS` | 30 ms | 预缓冲硬下限（3 帧可解码；基准包后已知终点的中段洞由 PLC 补齐）；实际启动还要求水位达到本方向的启动目标 |
-| `WATER_TARGET_MS` | 默认 120 ms（两方向各自） | 目标**总**水位（抖动缓冲 + PCM 环 + 声卡缓冲）。每个方向独立定值，**不要求两端同值**；运行时可在 Windows 托盘 / Android 首页“采集设置”调整，见 §7.10.1 |
+| `WATER_TARGET_MS` | 默认 120 ms（两方向各自） | 目标**总**水位（抖动缓冲 + PCM 环 + 声卡缓冲）。每个方向独立定值，**不要求两端同值**；运行时可在 Windows 托盘 / Android 高级设置“采集设置”调整，见 §7.10.1 |
 | `WATER_TARGET_MIN_MS` / `WATER_TARGET_MAX_MS` | 80 / 600 ms | 运行时设置与环境变量覆盖值的允许区间，越界钳位 |
 | `STEP_TRIM_GROWTH_MS` | 80 ms | 仅诊断：记录“单次 tick 增长超过该值”的次数，**不再作为裁剪判据** |
 | `STEP_TRIM_EXCESS_MS` | 100 ms | 阶跃判据：总水位 > `target + 100` ms 且持续 `STEP_TRIM_HOLD_MS` |
@@ -1053,7 +1053,7 @@ NACK/WSOLA/双流同样受“数据必须在播放头前到”的约束，均不
   `HKCU\Software\UDP2CAL\water_target_ms` 并立即生效（`Session` 原子值 → 解码线程
   `DriftController::set_target()`）。注册表值为 0（未设置）时回退环境变量
   `UDP2CAL_WATER_TARGET_MS` / 默认 120；该环境变量仍保留作现场调试入口。
-- **Android（反向接收）**：首页 → 采集设置“预期延迟”滑块，写入 SharedPreferences 并经
+- **Android（反向接收）**：高级设置 → 采集设置“预期延迟”滑块，写入 SharedPreferences 并经
   `ProtocolNative.dcSetTargetMs` 立即生效；服务常驻时每次起流也会重新读取当前设置。
 - 目标经 `DriftController::with_target()` / `set_target()` 注入，PI 的 `err` 仍只对比这一个量；
   起播预缓冲 `start_ms` 同步取当前目标。
@@ -1433,7 +1433,7 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 | `DISCOVER_PORT` | `44043` | 发现广播端口 |
 | `DEFAULT_LISTEN_PORT` | `44044` | Windows 默认监听端口 |
 | `JITTER_START_MS` | `30` | 预缓冲（3 帧） |
-| `WATER_TARGET_MS` | `120` | 每方向默认可听总水位（抖动缓冲 + PCM 环 + 声卡）；运行时可在 Windows 托盘 / Android 首页“采集设置”调整 |
+| `WATER_TARGET_MS` | `120` | 每方向默认可听总水位（抖动缓冲 + PCM 环 + 声卡）；运行时可在 Windows 托盘 / Android 高级设置“采集设置”调整 |
 | `WATER_TARGET_ENV` | `"UDP2CAL_WATER_TARGET_MS"` | Windows 注册表未设置目标水位时的回退覆盖（现场调试） |
 | `WATER_TARGET_MIN_MS` / `WATER_TARGET_MAX_MS` | `80` / `600` | 运行时设置与环境变量覆盖值的允许区间，越界钳位 |
 | `STEP_TRIM_GROWTH_MS` | `80` | 仅诊断：不再单独触发裁剪 |

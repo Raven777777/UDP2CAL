@@ -27,7 +27,6 @@
         <item quantity="other">找到 %1$d 个设备，请选择</item>
     </plurals>
 
-    <string name="target_title">目标设备</string>
     <string name="target_ip">目标 IP</string>
     <string name="target_port">端口</string>
 

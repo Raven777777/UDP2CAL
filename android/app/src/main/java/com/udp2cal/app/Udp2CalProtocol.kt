@@ -551,7 +551,7 @@ object Udp2CalProtocol {
 
         fun targetMs(): Int = ProtocolNative.dcTargetMs(h)
 
-        /** 运行时重定目标（首页 → 采集设置滑块），不影响已积累的积分/水位。 */
+        /** 运行时重定目标（高级设置 → 采集设置滑块），不影响已积累的积分/水位。 */
         fun setTargetMs(ms: Int) {
             ProtocolNative.dcSetTargetMs(h, ms)
         }

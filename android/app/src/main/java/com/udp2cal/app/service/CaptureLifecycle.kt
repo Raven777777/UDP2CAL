@@ -892,7 +892,7 @@ internal class CaptureLifecycle(
     /** 服务停机：归还反向链路的原生句柄（见 ReverseLink.closeNative） */
     fun closeNative() = reverse.closeNative()
 
-    /** 首页 → 采集设置：反向（PC→手机）目标水位，运行时立即生效 */
+    /** 高级设置 → 采集设置：反向（PC→手机）目标水位，运行时立即生效 */
     fun setReverseWaterTargetMs(ms: Int) = reverse.setWaterTarget(ms)
 
     // ══════════════════════════════════════════════════════════

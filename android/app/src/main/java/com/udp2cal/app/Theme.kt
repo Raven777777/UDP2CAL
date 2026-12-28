@@ -20,6 +20,8 @@ import androidx.compose.ui.unit.sp
  *
  * 应用本身是常暗工具类界面（息屏省电、录音场景），因此固定使用 darkColorScheme，
  * 不跟随系统亮色，避免录制时白底刺眼。
+ *
+ * 页面背景为纯黑（#000000），卡片与浮层用中性深灰层级（surfaceContainer*）与黑色区分。
  */
 private val Udp2CalDarkColors = darkColorScheme(
     primary = Color(0xFF75E6B5),             // 薄荷绿：深色面上的可读主色
@@ -43,10 +45,10 @@ private val Udp2CalDarkColors = darkColorScheme(
     errorContainer = Color(0xFF542E32),
     onErrorContainer = Color(0xFFFFDAD9),
 
-    background = Color(0xFF0E1412),
+    background = Color(0xFF000000),
     onBackground = Color(0xFFE1E9E4),
 
-    surface = Color(0xFF0E1412),
+    surface = Color(0xFF000000),
     onSurface = Color(0xFFE1E9E4),
     surfaceVariant = Color(0xFF3F4A44),
     onSurfaceVariant = Color(0xFFAAB8B0),
@@ -60,14 +62,14 @@ private val Udp2CalDarkColors = darkColorScheme(
     outlineVariant = Color(0xFF3F4A44),
     scrim = Color(0xFF000000),
 
-    // 升降层（M3 用 surface container 层级代替阴影表达高度）
-    surfaceBright = Color(0xFF3A4540),
-    surfaceDim = Color(0xFF0E1412),
-    surfaceContainerLowest = Color(0xFF0A0F0D),
-    surfaceContainerLow = Color(0xFF151C18),
-    surfaceContainer = Color(0xFF1C2521),
-    surfaceContainerHigh = Color(0xFF252F2A),
-    surfaceContainerHighest = Color(0xFF303A35)
+    // 升降层（M3 用 surface container 层级代替阴影表达高度）：中性深灰，浮于纯黑背景之上
+    surfaceBright = Color(0xFF3A3A3A),
+    surfaceDim = Color(0xFF000000),
+    surfaceContainerLowest = Color(0xFF0A0A0A),
+    surfaceContainerLow = Color(0xFF141414),
+    surfaceContainer = Color(0xFF1E1E1E),
+    surfaceContainerHigh = Color(0xFF282828),
+    surfaceContainerHighest = Color(0xFF333333)
 )
 
 /** 形状标度：卡片 24/28dp、内部控件 16dp、小元素 8dp */

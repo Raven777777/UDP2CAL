@@ -42,9 +42,8 @@ import com.udp2cal.app.service.vbrRes
 /**
  * 高级设置（Material 3）。
  *
- * 只保留"配置一次就不再动"的编码器参数、语言与关于信息。
- * 麦克风音源与预期延迟属于频繁调整项，已移到主页（见 MainScreen 的采集设置卡片）；
- * 两处写回的 Prefs 键完全一致，因此业务侧无需任何改动。
+ * 包含 Opus 编码器参数、语言与关于信息；麦克风音源与预期延迟组成的「采集设置」
+ * 卡片位于运行时状态区（「Opus 编码状态」与「反向串流」）之后、「编码参数」之前（自首页移入）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,6 +77,10 @@ fun OpusSettingsScreen(
     var fec by remember { mutableStateOf(Prefs.opusFec != 0) }
     var packetLoss by remember { mutableStateOf(Prefs.opusPacketLoss.toFloat()) }
     var vbrConstraint by remember { mutableStateOf(Prefs.opusVbrConstraint == 1) }
+
+    // ── 采集设置（自首页移入） ──
+    var micSource by remember { mutableStateOf(Prefs.opusSignal) }
+    var waterTargetMs by remember { mutableStateOf(Prefs.waterTargetMs) }
 
     // ── 运行时状态 ──
     var status by remember { mutableStateOf(CaptureStatus()) }
@@ -180,36 +183,82 @@ fun OpusSettingsScreen(
                         )
                     }
                 }
+            }
 
-                // ── 反向串流（仅反向活跃时显示，零值项不显示） ──
-                if (status.reverseAudio) {
-                    item { SectionTitle(stringResource(R.string.reverse_title)) }
-                    item {
-                        SettingsCard {
+            // ── 反向串流（仅反向活跃时显示，零值项不显示） ──
+            if (status.isRunning && status.reverseAudio) {
+                item { SectionTitle(stringResource(R.string.reverse_title)) }
+                item {
+                    SettingsCard {
+                        StatusRow(
+                            label = stringResource(R.string.reverse_title),
+                            value = stringResource(R.string.reverse_active),
+                            valueColor = MaterialTheme.colorScheme.primary
+                        )
+                        if (status.reverseBitrateKbps > 0f) {
                             StatusRow(
-                                label = stringResource(R.string.reverse_title),
-                                value = stringResource(R.string.reverse_active),
+                                label = stringResource(R.string.reverse_bitrate),
+                                value = "%.1fkbps".format(status.reverseBitrateKbps),
                                 valueColor = MaterialTheme.colorScheme.primary
                             )
-                            if (status.reverseBitrateKbps > 0f) {
-                                StatusRow(
-                                    label = stringResource(R.string.reverse_bitrate),
-                                    value = "%.1fkbps".format(status.reverseBitrateKbps),
-                                    valueColor = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                            if (status.reverseJitter.isNotEmpty()) {
-                                StatusRow(
-                                    label = stringResource(R.string.reverse_jitter),
-                                    value = status.reverseJitter
-                                )
-                            }
+                        }
+                        if (status.reverseJitter.isNotEmpty()) {
                             StatusRow(
-                                label = stringResource(R.string.reverse_bandwidth),
-                                value = stringResource(R.string.reverse_fb_stereo)
+                                label = stringResource(R.string.reverse_jitter),
+                                value = status.reverseJitter
                             )
                         }
+                        StatusRow(
+                            label = stringResource(R.string.reverse_bandwidth),
+                            value = stringResource(R.string.reverse_fb_stereo)
+                        )
                     }
+                }
+            }
+
+            // ═══ 采集设置（麦克风音源 + 预期延迟，自首页移入） ═══
+            item {
+                SectionTitle(stringResource(R.string.home_section_capture))
+            }
+            item {
+                SettingsCard {
+                    StepSlider(
+                        label = stringResource(R.string.settings_mic_source),
+                        valueText = stringResource(MIC_SIGNAL_LABEL_RES[
+                            MIC_SIGNAL_CODES.indexOf(micSource).takeIf { it >= 0 } ?: 1
+                        ]),
+                        value = micSource,
+                        values = MIC_SIGNAL_CODES,
+                        tickLabels = MIC_SIGNAL_LABEL_RES.map { stringResource(it) },
+                        onValueChange = { v ->
+                            if (v != micSource) micSource = v
+                        },
+                        onValueChangeFinished = {
+                            if (micSource != Prefs.opusSignal) Prefs.opusSignal = micSource
+                        },
+                        fallbackIndex = 1
+                    )
+
+                    SettingDivider()
+
+                    StepSlider(
+                        label = stringResource(R.string.home_latency_title),
+                        valueText = "$waterTargetMs ms",
+                        value = waterTargetMs,
+                        values = Udp2CalProtocol.WATER_TARGET_STEPS_MS,
+                        tickLabels = Udp2CalProtocol.WATER_TARGET_STEPS_MS.map { it.toString() },
+                        onValueChange = { ms ->
+                            if (ms != waterTargetMs) waterTargetMs = ms
+                        },
+                        onValueChangeFinished = {
+                            if (waterTargetMs != Prefs.waterTargetMs) {
+                                Prefs.waterTargetMs = waterTargetMs
+                                service?.setReverseWaterTargetMs(waterTargetMs)
+                            }
+                        },
+                        fallbackIndex = Udp2CalProtocol.WATER_TARGET_STEPS_MS
+                            .indexOf(Udp2CalProtocol.WATER_TARGET_MS).coerceAtLeast(0)
+                    )
                 }
             }
 
