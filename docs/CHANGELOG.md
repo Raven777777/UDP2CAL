@@ -7,6 +7,13 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2026-12-28 · 修复 Android 17 反向音频无声（AudioTrack 起播阈值死锁，#4）
+
+- `AudioPlayer.tryCreateTrack()` 在 `build()` 后、`play()` 前，对 API 31+ 调用 `setStartThresholdInFrames(startThresholdFramesFor(bufSize / 4))`（1 个 Opus 帧 = 480 帧 = 10 ms，并钳到本次请求缓冲帧数内；返回错误码或抛异常都仅警告，不阻止建轨）。
+- 根因：Android 17 在 BT A2DP 等路由下把请求的 2 帧缓冲（960 帧）扩大分配为 245 ms（11760 帧），默认起播阈值随之等于 11760 帧；解码侧按 `DECODE_LIMIT_MS=40` 节流、最多写入约 49 ms（2375 帧）即永久 `Wait`，AudioTrack 等不到起播阈值，播放头停在 0，约 0.4 s 后 `BUFFER TIMEOUT` / `CBLK_DISABLED` 与 `flush()` 循环，反向完全无声。显式阈值降到 1 帧后，首帧（重采样后约 455 帧）不足阈值、第二帧累计约 935 帧即起播（~20 ms，首帧后 `pipeMs=9ms ≤ PLC_LEAD_MS` 保证会写第二帧），播放头前进、解码侧恢复生产，死锁解除；稳态缓冲深度仍由 `DECODE_LIMIT_MS` 约束。
+- 单测：`AudioPlayerHeadTest.startThreshold_fitsRequestedBuffer_andBelowDecodeCeiling`、`startThresholdFor_clampsToRequestedBuffer`（守护阈值/钳位约束，不含 AudioTrack 运行时调用）；`docs/BUGFIX.md`、`PROTOCOL_V3_RTP.md`、`ARCHITECTURE.md` 同步声卡起播阈值说明。
+- 验证：Android `:app:testDebugUnitTest --offline` 通过（未做 Android 17 真机验证）。
+
 ### 2026-12-26 · Android 英文文案微调
 
 - 英文界面 `opus_status_title` 由 “Opus encoding status” 精简为 “Opus status”。

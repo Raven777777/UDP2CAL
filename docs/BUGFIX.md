@@ -9,6 +9,14 @@
 
 ---
 
+## 2026-12-28 — Android 17 反向音频无声（AudioTrack 起播阈值死锁）
+
+| # | 模块 | 现象 | 根因 | 修复 |
+|---|------|------|------|------|
+| 1 | Android | Android 17（BT A2DP）下反向流持续发送/解码/写入，但完全无声；`logcat` 循环出现 `BUFFER TIMEOUT`、`FrmRdy` 卡在 2375 帧（49 ms）、`playState=PLAYING` 而 `head=0` | 未调用 `setStartThresholdInFrames()` 时，AudioTrack 起播阈值默认为**服务端实际分配**的缓冲容量；Android 17 把请求的 2 帧（960 帧）扩大分配为 11760 帧（245 ms），而解码侧在 `pendingFrames` 达到 `DECODE_LIMIT_MS=40` 后停写（Android 以 `pendingFrames` 充当 `ring_ms`，实测最多约 49 ms/2375 帧）。起播阈值与生产上限互斥：播放头停在 0，等待 ~0.4 s 后 AudioFlinger 以 `BUFFER TIMEOUT` 将 track 移出活跃列表并置 `CBLK_DISABLED`，`flush()` 重置后循环 | `AudioPlayer.tryCreateTrack()` 建轨后、`play()` 前，在 API 31+ 调用 `setStartThresholdInFrames(startThresholdFramesFor(bufFrames))`（1 帧 = 10 ms 并钳到请求缓冲内，返回错误码或抛异常都只告警、不阻止建轨）；重采样首帧约 455 帧未达 480 阈值，第二帧累计 ~935 帧即起播（~20 ms，此时 `pipeMs=9ms ≤ PLC_LEAD_MS`，解码侧必继续产出第二帧），播放头前进 → `pendingFrames` 下降 → 解码侧恢复生产，死锁解除。稳态缓冲深度仍由 `DECODE_LIMIT_MS` 控制；API 29–30 保持系统默认。单测 `AudioPlayerHeadTest.startThreshold_fitsRequestedBuffer_andBelowDecodeCeiling` / `startThresholdFor_clampsToRequestedBuffer` 守住“阈值 ≤ 请求缓冲、严格低于解码生产门限且钳位正确”。验证：`:app:testDebugUnitTest --offline` 通过；待 Android 17 真机播放验证 |
+
+---
+
 ## 2026-12-25 — 全仓审计修复（协议/Windows/Android/构建与工具链）
 
 本轮覆盖协议算法、Windows 接收/发送/控制面、Android 生命周期与 JNI、构建脚本、probe/wifitest 的安全与健壮性修复，并补入最后一轮矫正（Windows 有界防火墙等待与提示合并、`listen_ip`/REG_SZ 口径、FEC 未知模式保守统计、反向重启孤立 pending、Android 音频路由所有权/恢复重试/迟到启动/停止代次原子性、wifitest HTTP/WS 与拒绝线程池、doctor/opus 缓存健壮性）。验证：`protocol` `cargo test` 126（`--features jni` 139）、Windows 174 单测 + 2 集成、Android `:app:testDebugUnitTest` 193、Python `scripts/tests` 175、`scripts/wifitest/test_app.py` 28、`tools/probe` `cargo test` 13 全部通过。

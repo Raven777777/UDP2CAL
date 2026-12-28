@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTimestamp
 import android.media.AudioTrack
+import android.os.Build
 import android.util.Log
 
 /** 播放头累计状态：raw 是 AudioTrack 的 32 位回绕计数，frames 是展开后的累计帧数。 */
@@ -196,7 +197,29 @@ class AudioPlayer internal constructor(
          * 更小的缓冲不会降低听感延迟（延迟主要由抖动缓冲水位决定，
          * 目标水位默认 120 ms），只会把欠载风险换成爆音。
          */
-        private const val BUFFER_FRAMES = 2 * Udp2CalProtocol.OPUS_FRAME_SAMPLES
+        internal const val BUFFER_FRAMES = 2 * Udp2CalProtocol.OPUS_FRAME_SAMPLES
+
+        /**
+         * AudioTrack 起播阈值：1 个 Opus 帧（480 帧 = 10 ms）。
+         *
+         * 不设置时系统默认阈值等于**服务端实际分配**的缓冲容量（API 31+
+         * 由 `setStartThresholdInFrames` 显式覆盖）。Android 17 在部分路由
+         * （如 BT A2DP）下会把请求的 2 帧扩大分配成 245 ms（11760 帧），
+         * 而解码侧按 `DECODE_LIMIT_MS=40` 节流，提交量最多到约 49 ms
+         * （2375 帧）就永久 `Wait`：AudioTrack 永远等不到 11760 帧起播，
+         * 播放头停在 0，约 0.4 s 后 `BUFFER TIMEOUT` 触发 `CBLK_DISABLED`，
+         * `flush()` 重置后无限循环，反向音频完全无声。
+         *
+         * 阈值压到 1 帧后，解码侧提交约 1–2 帧（重采样首帧略短于 480 帧，
+         * 第二帧累计即超过阈值，~20 ms）混音器就开始消费，播放头前进 →
+         * `pendingFrames` 下降 → 解码侧恢复生产，死锁被打破；稳态缓冲
+         * 深度仍由 `DECODE_LIMIT_MS` 控制，不受影响。
+         */
+        internal const val START_THRESHOLD_FRAMES = Udp2CalProtocol.OPUS_FRAME_SAMPLES
+
+        /** 实际传给 `setStartThresholdInFrames` 的阈值：钳到本次请求的缓冲帧数内。 */
+        internal fun startThresholdFramesFor(bufferFrames: Int): Int =
+            if (bufferFrames in 1 until START_THRESHOLD_FRAMES) bufferFrames else START_THRESHOLD_FRAMES
     }
 
     @Volatile private var audioTrack: AudioTrack? = null
@@ -324,7 +347,7 @@ class AudioPlayer internal constructor(
                 .setSampleRate(SAMPLE_RATE)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                 .build()
-            audioTrack = AudioTrack.Builder()
+            val track = AudioTrack.Builder()
                 .setAudioAttributes(attrs)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufSize)
@@ -332,6 +355,21 @@ class AudioPlayer internal constructor(
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .apply { if (sessionId > 0) setSessionId(sessionId) }
                 .build()
+            // API 31+ 才能显式设置起播阈值；更早版本保持系统默认。
+            // 必须在 play() 之前调用；返回错误码或个别 ROM 抛异常都只告警，
+            // 不得阻止建轨（否则已 build 的 track 会泄漏）。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val threshold = startThresholdFramesFor(bufSize / (BYTES_PER_SAMPLE * CHANNELS))
+                try {
+                    val rc = track.setStartThresholdInFrames(threshold)
+                    if (rc != AudioTrack.SUCCESS) {
+                        Log.w(TAG, "setStartThresholdInFrames($threshold) 失败: $rc")
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "setStartThresholdInFrames($threshold) 异常", e)
+                }
+            }
+            audioTrack = track
             isVoiceCommActive = (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION)
             true
         } catch (e: Exception) {

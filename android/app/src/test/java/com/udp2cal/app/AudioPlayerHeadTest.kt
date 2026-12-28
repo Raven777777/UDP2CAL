@@ -1,6 +1,7 @@
 package com.udp2cal.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AudioPlayerHeadTest {
@@ -47,5 +48,27 @@ class AudioPlayerHeadTest {
         )
         assertEquals(123, same.headRaw)
         assertEquals(7L, same.headFrames)
+    }
+
+    /**
+     * 起播阈值必须 ≤ 请求的缓冲帧数，且严格低于解码侧生产门限：
+     * 解码侧在 `pendingFrames` 达到 `DECODE_LIMIT_MS` 后停止生产（Android
+     * 用 `pendingFrames` 充当 ring_ms），若起播阈值更高，AudioTrack 等不到
+     * 起播阈值、解码侧又不再写入，双方死锁（Android 17 默认阈值 = 245 ms
+     * 分配缓冲时复现的反向无声）。
+     */
+    @Test
+    fun startThreshold_fitsRequestedBuffer_andBelowDecodeCeiling() {
+        val threshold = AudioPlayer.startThresholdFramesFor(AudioPlayer.BUFFER_FRAMES)
+        assertEquals(Udp2CalProtocol.OPUS_FRAME_SAMPLES, threshold)
+        assertTrue(threshold in 1..AudioPlayer.BUFFER_FRAMES)
+        val thresholdMs = threshold * 1000L / Udp2CalProtocol.OPUS_SAMPLE_RATE
+        assertTrue(thresholdMs < Udp2CalProtocol.DECODE_LIMIT_MS)
+    }
+
+    @Test
+    fun startThresholdFor_clampsToRequestedBuffer() {
+        assertEquals(120, AudioPlayer.startThresholdFramesFor(120))
+        assertEquals(AudioPlayer.START_THRESHOLD_FRAMES, AudioPlayer.startThresholdFramesFor(0))
     }
 }

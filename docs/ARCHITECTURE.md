@@ -419,6 +419,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 毫秒换算向上取整 | `session/audio.rs::frames_to_ms_ceil` | `ring_ms`/`pipe_ms` 向下取整会让 `DECODE_LIMIT_MS=40`/`PLC_LEAD_MS=20` 实际超出不足 1 ms；向上取整后成为真实时长上界 |
 | 设备延迟实测（写入后口径） | `audio.rs` 回调：`buffered_before + 本回调 need_frames + stream_latency`（`playback − callback` 再加本批时长） | 声卡自报，是唯一可信来源。写入前口径会系统性少算一整批（典型 10 ms），且 `played_frames − device_latency` 提前一个批次；`played_after − device_latency_post` 才等于回调开始时的可听位置。`BufferSize::Fixed` 只是请求值：帧数→hns 换算有 ±1 帧以内的舍入误差，共享模式下 WASAPI 还会把过小的周期向上取整到引擎最小周期 |
 | 预解码深度 ≤40 ms | `rtp::JitterBuffer::pull`：`ring_ms >= DECODE_LIMIT_MS` 就返回 `Wait`（解码线程每轮也检查） | 不设上限时，断流期解码线程会以 CPU 速度灌 PLC，`next_ts` 跑到可听点前面几百毫秒，恢复后真包全被判迟到 |
+| Android 起播阈值 ≤ 解码生产门限 | `AudioPlayer.tryCreateTrack()`（API 31+）：`setStartThresholdInFrames(startThresholdFramesFor(bufFrames))` = 1 帧/10 ms（钳到请求缓冲内） | 默认阈值等于服务端实际分配容量；Android 17 部分路由会扩大分配（如 245 ms），高于解码侧停写的 ~49 ms，双方死锁导致反向无声（`BUFFER TIMEOUT` 循环）。阈值低于 `DECODE_LIMIT_MS` 才能在提交 1–2 帧（首帧重采样后约 455 帧，第二帧累计 ~935 帧，~20 ms）内起播；稳态水位仍由 `DECODE_LIMIT_MS` 控制 |
 | 回调唤醒解码线程 | `audio.rs`：`thread.unpark()` | 播放头前移本身就是"该拉下一帧"的信号，不需要定时器 |
 | 前馈管设备钟差 + 反馈管长期残差 | `rtp::DeviceRateEstimator` / `rtp::DriftController` | 前馈观测 `(设备帧, QPC)`，测的是媒体时钟相对**声卡设备时钟**的频差；反馈对 4 s 低通后的水位做慢 PI，只修长期残差。前馈斜率的限速按真实 `dt_ms / FRAME_MS` 缩放（5 ms 间隔为 0.5×步进，不取 `max(1.0)` 放大 2 倍）；观测间隔超过 `RATE_OBS_GAP_RESET_S=3 s` 整窗重置 |
 | 没有播放头，也没有偏移记账 | 旧 `PlayheadClock`（base/余数/offset/`note_*`）已删除 | 一旦存在"设备帧↔媒体时间戳"换算，就必须记住偏移；改为纯水位口径后，`played_frames` 不参与任何播放判定，换算链与三处补丁一起消失 |

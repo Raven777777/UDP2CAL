@@ -796,7 +796,7 @@ PREBUFFER ──(可解码 >= 3 帧且水位 >= start_ms；已知终点洞由 PL
 - `start_ms` 每个方向独立，可取 [30, 当前目标]；当前实现取目标值，以一次可闻的启动等待换取稳态不欠载。运行中调整目标时，`start_ms` 同步更新，供下次起流/重同步使用。
 - 若首包丢失，以第一个收到的包为基准；不得无限等待“第 0 帧”。
 - Windows cpal 回调在预缓冲完成前输出静音；播放进度由回调侧的 `played_frames` 表达，并通过 `OutputCallbackInfo::timestamp().playback`（WASAPI `IAudioClock::GetPosition` + QPC）建立设备进度映射。
-- Android 的 AudioTrack 只需 2 帧（20 ms）硬件缓冲并启用 low-latency 通路；这 2 帧是输出缓冲，不是应用层无限队列。
+- Android 的 AudioTrack 只需 2 帧（20 ms）硬件缓冲并启用 low-latency 通路；这 2 帧是输出缓冲，不是应用层无限队列（实际分配容量由系统决定，Android 17 在部分路由下可放大到 245 ms，因此必须显式设置起播阈值，见 §7.12）。
 
 **重同步**
 
@@ -1188,6 +1188,7 @@ AudioTrack / 声卡
   `ring_ms` 取 `written − playbackHead`（即尚未被混音器消费的提交量），
   生产节拍由 `AudioTrack.write` 的阻塞本身提供（见 7.10）。
 - 预缓冲：AudioTrack 创建后立即 `play()`（`BUFFER_FRAMES = 2 帧 = 20 ms` 只是请求的最小缓冲，不预写 2 帧）；起播等待由 `start_ms` 水位决定（§7.7）。之后按播放头拉取；播放头失效/读失败时原地重建 AudioTrack 而不是永久退出。
+- **起播阈值**：API 31+ 建轨后、`play()` 前调用 `setStartThresholdInFrames(startThresholdFramesFor(bufFrames))`（1 帧 = 10 ms 并钳到请求缓冲内）。不设置时系统阈值默认等于服务端实际分配的缓冲容量，若系统扩大分配（如 Android 17 BT A2DP 的 245 ms）会高于解码侧上限 `DECODE_LIMIT_MS=40`（Android 以 `pendingFrames` 作 `ring_ms`，最多写入约 49 ms 即停写），AudioTrack 永远达不到起播阈值、播放头停在 0，形成死锁（`BUFFER TIMEOUT` → `CBLK_DISABLED` → `flush()` 循环）。阈值必须 ≤ 请求缓冲帧数且严格低于 `DECODE_LIMIT_MS`（`AudioPlayer.startThresholdFramesFor` 负责钳位）；重采样首帧约 455 帧不足 480 阈值，第二帧累计 ~935 帧即起播（此时 `pipeMs=9 ms ≤ PLC_LEAD_MS`，解码侧必继续写第二帧）。稳态缓冲深度仍由 `DECODE_LIMIT_MS` 控制，起播阈值不改变稳态水位；返回错误码或抛异常仅告警，不阻止建轨。
 - 反向解码器/播放异常退出是**自愈型状态**：置 `reverseUnavailable=true`、`reverseAudio=false`（不写全局 `errorRes`），2 s 冷却后受控重建/重启；解码器帧长不匹配（`decode`/`decodeFec`）返回 -1，由调用方按丢包 PLC 处理。
 - 阶跃裁剪门控与 Windows 同构：`can_trim = jitter.playing && !isStepTrimRecovery(underrunAt, now)`，刚发生 PLC/欠载后的 `STEP_TRIM_HOLD_MS`（1500 ms）恢复期内不裁剪（§7.10.2）。
 - **空闲期供数**：发送端只在有真实媒体时发 RTP，不再为空闲合成静音（否则端点
