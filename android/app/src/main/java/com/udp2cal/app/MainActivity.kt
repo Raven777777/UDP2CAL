@@ -13,7 +13,6 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -30,20 +29,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import com.udp2cal.app.service.CaptureService
 
 class MainActivity : ComponentActivity() {
@@ -71,15 +63,35 @@ class MainActivity : ComponentActivity() {
     /** 麦克风权限被拒（Compose 侧据此弹窗） */
     private val permissionDenied = mutableStateOf(false)
 
-    /** 是否已加入电池优化白名单（息屏不断流；Compose 侧据此显示引导按钮） */
-    private val batteryWhitelisted = mutableStateOf(true)
+    /** 本次进程是否已发起过电池优化白名单申请（避免 onResume 反复弹系统确认页） */
+    private var batteryPromptRequested = false
 
-    private fun refreshBatteryWhitelist() {
-        batteryWhitelisted.value = try {
+    /**
+     * 息屏后 Doze/国产 ROM 可能掐断 UDP 心跳：启动时随录音/通知权限一起申请加入电池优化白名单。
+     * 优先直跳"请求忽略电池优化"确认页；个别 ROM 拦截该意图时退回电池优化设置列表页。
+     */
+    private fun requestBatteryWhitelistIfNeeded() {
+        if (batteryPromptRequested) return
+        val ignoring = try {
             (getSystemService(Context.POWER_SERVICE) as PowerManager)
                 .isIgnoringBatteryOptimizations(packageName)
         } catch (_: Exception) {
             true
+        }
+        if (ignoring) return
+        batteryPromptRequested = true
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -87,9 +99,11 @@ class MainActivity : ComponentActivity() {
         // 拒绝后必须给出明确指引：否则用户点"开始采集"只会看到
         // "网络连接失败 / 麦克风初始化失败"，完全看不出根因是权限
         permissionDenied.value = !granted
-        requestNotifIfNeeded()
+        if (granted) requestNotifIfNeeded()
     }
     private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        // 通知权限回调后再申请电池白名单，避免两个系统对话框互相覆盖
+        requestBatteryWhitelistIfNeeded()
     }
 
     private fun openAppSettings() {
@@ -106,19 +120,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 用户从系统设置返回后重新判定（电池优化白名单 + 麦克风权限）
-        refreshBatteryWhitelist()
+        // 用户从系统设置返回后重新判定麦克风权限
         if (permissionDenied.value &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         ) {
             permissionDenied.value = false
             requestNotifIfNeeded()
         }
-    }
-
-    override fun onPause() {
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        super.onPause()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -134,7 +142,6 @@ class MainActivity : ComponentActivity() {
         Prefs.init(applicationContext)
         // 发现广播/连接前就要能选 Wi-Fi 网络；监听本身由 CaptureService 起停
         WifiNetworkBinder.init(applicationContext)
-        refreshBatteryWhitelist()
         bindRequested = bindService(Intent(this, CaptureService::class.java), connection, Context.BIND_AUTO_CREATE)
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -146,48 +153,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             val activity = LocalContext.current as Activity
             var showOpusSettings by rememberSaveable { mutableStateOf(false) }
-            // 息屏挂机只由用户手动开启/退出，不再倒计时自动进入。
-            var blackout by rememberSaveable { mutableStateOf(false) }
             // 语言切换直接在 Compose 树内替换本地化 Context，不再 recreate Activity：
             // 主页与高级设置覆盖层都留在原位，不会闪烁或重置滚动/提示状态。
             var languageTag by remember { mutableStateOf(Prefs.language) }
             val localizedContext = remember(languageTag) {
                 AppLocale.forLanguage(this@MainActivity, languageTag)
             }
-            val window = activity.window
-
-            // 息屏画面：静态黑底 + 隐藏系统栏，触屏/返回退出。
-            // 常亮只属于息屏挂机；普通界面跟随系统超时灭屏（采集由前台服务继续）。
-            DisposableEffect(blackout) {
-                val controller = WindowCompat.getInsetsController(window, window.decorView)
-                if (blackout) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    controller.systemBarsBehavior =
-                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    controller.hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    controller.show(WindowInsetsCompat.Type.systemBars())
-                }
-                onDispose {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    if (blackout) controller.show(WindowInsetsCompat.Type.systemBars())
-                }
-            }
-
-            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-                if (blackout) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    WindowCompat.getInsetsController(window, window.decorView)
-                        .hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
-            }
 
             BackHandler(enabled = true) {
-                if (blackout) blackout = false
-                else if (showOpusSettings) showOpusSettings = false
+                if (showOpusSettings) showOpusSettings = false
                 else activity.moveTaskToBack(false)
             }
 
@@ -205,8 +179,7 @@ class MainActivity : ComponentActivity() {
                             onStop = { doStop() },
                             service = serviceState.value,
                             onOpenSettings = { showOpusSettings = true },
-                            onEnterStandby = { blackout = true },
-                            batteryWhitelisted = batteryWhitelisted.value
+                            homeActive = !showOpusSettings
                         )
 
                         // 高级设置覆盖层：自右侧滑入覆盖主页，返回时向右滑出
@@ -233,24 +206,6 @@ class MainActivity : ComponentActivity() {
                                             languageTag = tag
                                         }
                                     }
-                                )
-                            }
-                        }
-
-                        if (blackout) {
-                            // 静态黑屏：不重绘、不常驻动画，触屏任意处退出
-                            Box(
-                                Modifier.fillMaxSize()
-                                    .background(Color.Black)
-                                    .pointerInput(Unit) {
-                                        detectTapGestures { blackout = false }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.standby_exit_hint),
-                                    color = Color.White.copy(alpha = 0.16f),
-                                    style = MaterialTheme.typography.bodySmall
                                 )
                             }
                         }
@@ -296,8 +251,11 @@ class MainActivity : ComponentActivity() {
 
     private fun requestNotifIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            requestBatteryWhitelistIfNeeded()
+        }
     }
 
     override fun onDestroy() {

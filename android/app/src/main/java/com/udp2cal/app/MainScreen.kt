@@ -1,15 +1,12 @@
 package com.udp2cal.app
 
-import android.content.Intent
-import android.net.Uri
-import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,26 +18,24 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,11 +44,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.udp2cal.app.service.CaptureService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -131,12 +128,17 @@ internal fun normalizeTargetPortInput(text: String): Int =
     text.trim().toIntOrNull()?.takeIf { it in 1..65535 }
         ?: Udp2CalProtocol.DEFAULT_LISTEN_PORT
 
+/** 首页停留期间自动重扫局域网接收端的间隔（距上次扫描结束开始计时）。 */
+private const val DISCOVERY_RESCAN_INTERVAL_MS = 4_000L
+
 /**
  * 主页（Material 3）。
  *
- * 内容区自上而下为 目标设备卡片（IP/端口输入 + 发现/启停）→ 提示条 → 省电引导；
+ * 内容区自上而下为 目标设备卡片（IP/端口输入 + 启停）→ 局域网接收端胶囊（自动扫描，
+ * 无结果时显示刷新按钮）→ 提示条；
  * 底部栏左下角为三态服务指示，右下角为齿轮形高级设置入口。
  *
+ * [homeActive] 为 false（如高级设置覆盖层打开）或服务运行中时暂停自动扫描。
  * 麦克风音源与预期延迟已移至高级设置运行时状态区之后（见 OpusSettingsScreen）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -146,8 +148,7 @@ fun MainScreen(
     onStop: () -> Unit,
     service: CaptureService?,
     onOpenSettings: () -> Unit,
-    onEnterStandby: () -> Unit,
-    batteryWhitelisted: Boolean
+    homeActive: Boolean
 ) {
     var targetIp by remember { mutableStateOf(Prefs.targetIp) }
     var targetPort by remember { mutableStateOf(Prefs.targetPort.toString()) }
@@ -155,12 +156,12 @@ fun MainScreen(
     var connected by remember { mutableStateOf(false) }
     // 服务状态错误可能持续存在并在后续状态刷新时重复发射；自动消失后按 key 抑制重弹
     var notice by remember { mutableStateOf(HomeNoticeState()) }
-    var isSearching by remember { mutableStateOf(false) }
-    // 设备发现列表
-    var showDeviceDialog by remember { mutableStateOf(false) }
+    // 局域网自动发现结果与扫描状态
     var discoveredDevices by remember { mutableStateOf<List<DiscoveryManager.DiscoverResult>>(emptyList()) }
+    var isScanning by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     LaunchedEffect(service) {
         service?.status?.collect { status ->
@@ -181,26 +182,58 @@ fun MainScreen(
         }
     }
 
-    val discover: () -> Unit = {
-        scope.launch {
-            isSearching = true
-            notice = notice.onLocalMessage(ctx.getString(R.string.discover_searching), isError = false)
-            val devices = DiscoveryManager.discoverServers()
-            if (devices.isEmpty()) {
-                notice = notice.onLocalMessage(ctx.getString(R.string.discover_not_found), isError = true)
-            } else {
-                discoveredDevices = devices
-                showDeviceDialog = true
-                notice = notice.onLocalMessage(
-                    ctx.resources.getQuantityString(
-                        R.plurals.discover_found, devices.size, devices.size
-                    ),
-                    isError = false,
-                )
+    val scanOnce: suspend () -> Unit = {
+        if (!isScanning) {
+            isScanning = true
+            try {
+                discoveredDevices = DiscoveryManager.discoverServers()
+            } finally {
+                isScanning = false
             }
-            isSearching = false
         }
-        Unit
+    }
+
+    // 仅 Activity 可见（RESUMED）时允许扫描；切后台自动停止，回到前台立即重扫
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isResumed = true
+                Lifecycle.Event.ON_PAUSE -> isResumed = false
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 首页可见且服务未运行时自动扫描；停留在首页期间周期重扫，
+    // 设备列表按 IP 去重（DiscoveryManager 保证）并整体刷新以反映上下线。
+    LaunchedEffect(homeActive, isRunning, isResumed) {
+        if (!homeActive || isRunning || !isResumed) return@LaunchedEffect
+        while (true) {
+            scanOnce()
+            delay(DISCOVERY_RESCAN_INTERVAL_MS)
+        }
+    }
+
+    val selectDevice: (DiscoveryManager.DiscoverResult) -> Unit = { device ->
+        targetIp = device.ip
+        targetPort = device.port.toString()
+        Prefs.targetIp = device.ip
+        Prefs.targetPort = device.port
+        Prefs.targetDeviceId = Udp2CalProtocol.deviceIdToString(device.deviceId)
+        notice = notice.onLocalMessage(
+            ctx.getString(
+                R.string.device_selected,
+                device.ip,
+                device.port,
+                device.deviceName,
+            ),
+            isError = false,
+        )
     }
 
     // 目标非法时禁用「启动服务」，避免存下空 IP / 越界端口后永远连不上
@@ -275,7 +308,7 @@ fun MainScreen(
                         }
                     )
 
-                    // 底部左右等宽双按钮：左=自动发现/息屏挂机，右=启动/停止服务
+                    // 整行通栏启停按钮（自动发现已改为卡片下方自动扫描胶囊列表）
                     val stopContainer by animateColorAsState(
                         targetValue = if (isRunning) MaterialTheme.colorScheme.errorContainer
                         else MaterialTheme.colorScheme.primary,
@@ -288,73 +321,62 @@ fun MainScreen(
                         animationSpec = tween(220),
                         label = "startStopContent"
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        FilledTonalButton(
-                            onClick = hapticClick(if (connected) onEnterStandby else discover),
-                            enabled = if (connected) true else !isSearching && !isRunning,
-                            modifier = Modifier.weight(1f).height(48.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                        ) {
-                            if (!connected && !isSearching) {
-                                Icon(
-                                    imageVector = AutorenewIcon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
+                    Button(
+                        onClick = hapticClick {
+                            if (isRunning) {
+                                onStop()
+                            } else {
+                                target?.let {
+                                    notice = notice.onUserRetry()
+                                    onStart(it.first, it.second)
+                                }
                             }
-                            Text(
-                                maxLines = 1,
-                                text = when {
-                                    connected -> stringResource(R.string.action_standby)
-                                    isSearching -> stringResource(R.string.action_searching)
-                                    else -> stringResource(R.string.action_auto_discover)
-                                }
-                            )
-                        }
-
-                        Button(
-                            onClick = hapticClick {
-                                if (isRunning) {
-                                    onStop()
-                                } else {
-                                    target?.let {
-                                        notice = notice.onUserRetry()
-                                        onStart(it.first, it.second)
-                                    }
-                                }
-                            },
-                            enabled = if (isRunning) true else target != null && !isSearching,
-                            modifier = Modifier.weight(1f).height(48.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = stopContainer,
-                                contentColor = stopContent,
-                                disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
-                                disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                            )
-                        ) {
-                            Icon(
-                                imageVector = if (isRunning) StopIcon else PlayArrowIcon,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                maxLines = 1,
-                                text = stringResource(if (isRunning) R.string.action_stop else R.string.action_start)
-                            )
-                        }
+                        },
+                        enabled = if (isRunning) true else target != null,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = stopContainer,
+                            contentColor = stopContent,
+                            disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
+                            disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (isRunning) StopIcon else PlayArrowIcon,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            maxLines = 1,
+                            text = stringResource(if (isRunning) R.string.action_stop else R.string.action_start)
+                        )
                     }
                 }
             }
 
-            // ── 状态 / 错误提示条（发现提示紧贴目标设备卡片下方） ──
+            // ── 局域网接收端：自动扫描结果直接以一设备一胶囊列在目标卡片下方 ──
+            item {
+                if (discoveredDevices.isEmpty()) {
+                    RefreshDevicesButton(
+                        isScanning = isScanning,
+                        enabled = !isRunning && !isScanning,
+                        onClick = { scope.launch { scanOnce() } }
+                    )
+                } else {
+                    DeviceCapsules(
+                        devices = discoveredDevices,
+                        targetIp = targetIp.trim(),
+                        targetPort = targetPort.trim(),
+                        enabled = !isRunning,
+                        onSelect = selectDevice
+                    )
+                }
+            }
+
+            // ── 状态 / 错误提示条 ──
             val banner = notice.banner
             if (banner.message.isNotEmpty()) {
                 item {
@@ -375,121 +397,82 @@ fun MainScreen(
                 }
             }
 
-            // ── 息屏断流引导：仅当未加入电池优化白名单时显示 ──
-            // 每秒一次的 CONNECT 心跳就是系统认账的保活，白名单足够，无需加密心跳。
-            if (!batteryWhitelisted) {
-                item {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.large,
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 18.dp, bottom = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = stringResource(R.string.battery_title),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.tertiary
-                                )
-                                Text(
-                                    text = stringResource(R.string.battery_desc),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            TextButton(
-                                onClick = hapticClick {
-                                    // 优先直跳"请求忽略电池优化"确认页；个别 ROM 拦截该意图时
-                                    // 退回电池优化设置列表页
-                                    try {
-                                        ctx.startActivity(
-                                            Intent(
-                                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                                Uri.parse("package:" + ctx.packageName)
-                                            )
-                                        )
-                                    } catch (_: Exception) {
-                                        try {
-                                            ctx.startActivity(
-                                                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                            )
-                                        } catch (_: Exception) {
-                                        }
-                                    }
-                                }
-                            ) { Text(stringResource(R.string.action_settings)) }
-                        }
-                    }
-                }
-            }
-
         }
     }
+}
 
-    // ── 设备选择弹窗 ──
-    if (showDeviceDialog && discoveredDevices.isNotEmpty()) {
-        AlertDialog(
-            onDismissRequest = { showDeviceDialog = false },
-            title = { Text(stringResource(R.string.device_title)) },
-            text = {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(discoveredDevices) { device ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth()
-                                .clip(MaterialTheme.shapes.medium)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .clickable(onClick = hapticClick {
-                                    targetIp = device.ip
-                                    targetPort = device.port.toString()
-                                    Prefs.targetIp = device.ip
-                                    Prefs.targetPort = device.port
-                                    Prefs.targetDeviceId = Udp2CalProtocol.deviceIdToString(device.deviceId)
-                                    notice = notice.onLocalMessage(
-                                        ctx.getString(
-                                            R.string.device_selected,
-                                            device.ip,
-                                            device.port,
-                                            device.deviceName,
-                                        ),
-                                        isError = false,
-                                    )
-                                    showDeviceDialog = false
-                                })
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = device.deviceName,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = "${device.ip}:${device.port}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Text(
-                                text = stringResource(R.string.action_select),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
+/** 未发现任何接收端时的刷新按钮（胶囊形），点击立即发起一次扫描。 */
+@Composable
+private fun RefreshDevicesButton(
+    isScanning: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    FilledTonalButton(
+        onClick = hapticClick(onClick),
+        enabled = enabled,
+        shape = RoundedCornerShape(50),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 0.dp),
+        modifier = Modifier.height(40.dp)
+    ) {
+        if (isScanning) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = LocalContentColor.current
+            )
+        } else {
+            Icon(
+                imageVector = AutorenewIcon,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(stringResource(R.string.action_refresh))
+    }
+}
+
+/** 局域网接收端胶囊列表：每个设备一个胶囊，显示名称与 IP:端口，选中高亮。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DeviceCapsules(
+    devices: List<DiscoveryManager.DiscoverResult>,
+    targetIp: String,
+    targetPort: String,
+    enabled: Boolean,
+    onSelect: (DiscoveryManager.DiscoverResult) -> Unit,
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        devices.forEach { device ->
+            val selected = device.ip == targetIp && device.port.toString() == targetPort
+            FilterChip(
+                selected = selected,
+                onClick = hapticClick { onSelect(device) },
+                enabled = enabled,
+                shape = RoundedCornerShape(50),
+                label = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = device.deviceName,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "${device.ip}:${device.port}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LocalContentColor.current.copy(alpha = 0.72f),
+                            maxLines = 1
+                        )
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = hapticClick { showDeviceDialog = false }) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            }
-        )
+            )
+        }
     }
 }
 

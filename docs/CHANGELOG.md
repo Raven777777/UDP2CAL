@@ -7,6 +7,14 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2026-12-29 · Android 首页自动发现胶囊列表，移除自动发现按钮与息屏挂机
+
+- 目标设备卡片底部仅保留通栏「启动/停止服务」按钮；移除「自动发现」按钮与「息屏挂机」功能（黑屏覆盖层、`FLAG_KEEP_SCREEN_ON` 常亮与系统栏隐藏逻辑、退出提示文案）。
+- 首页打开/回到前台后自动扫描局域网接收端，停留在首页期间每约 4 秒重扫一次（服务运行中、应用退后台或打开高级设置覆盖层时暂停）；扫描结果直接列在目标设备卡片下方，每个接收端一个胶囊（设备名 + IP:端口，`FilterChip`，按当前目标 IP/端口高亮选中，点击填入目标并写入 `Prefs`）；服务运行中禁用胶囊点击；无结果时显示胶囊形「刷新」按钮，点击立即重扫。
+- 移除发现弹窗及不再使用的三语文案（`action_auto_discover`、`action_standby`、`standby_exit_hint`、`action_searching`、`action_select`、`discover_searching`、`discover_not_found`、`discover_found`、`device_title`、`action_cancel`、`battery_title`、`battery_desc`），新增 `action_refresh`；`DiscoveryManager.discoverServers()` 不再吞掉协程取消。
+- 首页「息屏保持连接」电池优化白名单引导卡片移除，改为启动时在录音/通知权限之后自动申请系统「忽略电池优化」确认（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`，ROM 拦截时退回电池优化设置列表页），每次进程仅请求一次。
+- 验证：Android `:app:testDebugUnitTest --offline` 通过（未做真机视觉验证）。
+
 ### 2026-12-29 · Android 采集设置卡片移入高级设置
 
 - 首页“采集设置”卡片（麦克风音源、预期延迟两个滑块）移至高级设置，位于运行时状态区（“Opus 编码状态”及其下方的“反向串流”状态）之后、“编码参数”之前，未运行时也始终可见；首页仅保留目标设备卡片、提示条与息屏断流引导。写入的 Prefs 键与业务逻辑不变。

@@ -6,36 +6,20 @@
     <string name="permission_message">UDP2CAL needs microphone access to capture phone audio. Allow Microphone in system settings, then return.</string>
     <string name="action_settings">Settings</string>
     <string name="action_later">Later</string>
-    <string name="action_cancel">Cancel</string>
     <string name="action_back">← Back</string>
     <string name="action_start">Start service</string>
     <string name="action_stop">Stop service</string>
     <string name="action_advanced">Advanced</string>
-    <string name="action_auto_discover">Auto discover</string>
-    <string name="action_standby">Standby mode</string>
-    <string name="standby_exit_hint">Tap to exit standby</string>
-    <string name="action_searching">Searching…</string>
-    <string name="action_select">Select →</string>
+    <string name="action_refresh">Refresh</string>
 
     <string name="status_connected">Service running</string>
     <string name="status_connecting">Connecting…</string>
     <string name="status_disconnected">Service stopped</string>
 
-    <string name="discover_searching">Searching for PCs on the LAN…</string>
-    <string name="discover_not_found">No receiver found. Make sure the PC app is running and both are on the same Wi-Fi.</string>
-    <plurals name="discover_found">
-        <item quantity="one">Found %1$d device, please choose</item>
-        <item quantity="other">Found %1$d devices, please choose</item>
-    </plurals>
-
     <string name="target_ip">Target IP</string>
     <string name="target_port">Port</string>
 
-    <string name="device_title">Select receiver</string>
     <string name="device_selected">Selected: %1$s:%2$d (%3$s)</string>
-
-    <string name="battery_title">Keep the connection with the screen off</string>
-    <string name="battery_desc">Add to the battery optimization allowlist; some ROMs also require autostart and background data.</string>
 
     <string name="test_tone_title">1 kHz test tone</string>
 

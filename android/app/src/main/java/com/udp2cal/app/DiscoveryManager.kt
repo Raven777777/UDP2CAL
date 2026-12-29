@@ -82,6 +82,9 @@ object DiscoveryManager {
                     }
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 自动扫描在切后台/启动服务时会被取消：不能被下面的网络异常兜底吞掉
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
         } finally {

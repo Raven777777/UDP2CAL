@@ -6,35 +6,20 @@
     <string name="permission_message">UDP2CAL がスマートフォンの音声を取得するには録音権限が必要です。システム設定で「マイク」を許可してから戻ってください。</string>
     <string name="action_settings">設定を開く</string>
     <string name="action_later">後で</string>
-    <string name="action_cancel">キャンセル</string>
     <string name="action_back">← 戻る</string>
     <string name="action_start">サービス開始</string>
     <string name="action_stop">サービス停止</string>
     <string name="action_advanced">詳細設定</string>
-    <string name="action_auto_discover">自動検出</string>
-    <string name="action_standby">画面オフ待機</string>
-    <string name="standby_exit_hint">タップで待機を終了</string>
-    <string name="action_searching">検索中…</string>
-    <string name="action_select">選択 →</string>
+    <string name="action_refresh">更新</string>
 
     <string name="status_connected">サービス実行中</string>
     <string name="status_connecting">接続中…</string>
     <string name="status_disconnected">サービス停止中</string>
 
-    <string name="discover_searching">LAN 上の PC を検索中…</string>
-    <string name="discover_not_found">受信側が見つかりません。PC 側アプリが起動しており、同じ Wi-Fi に接続されていることを確認してください。</string>
-    <plurals name="discover_found">
-        <item quantity="other">%1$d 台のデバイスが見つかりました。選択してください</item>
-    </plurals>
-
     <string name="target_ip">接続先 IP</string>
     <string name="target_port">ポート</string>
 
-    <string name="device_title">受信側を選択</string>
     <string name="device_selected">選択済み: %1$s:%2$d (%3$s)</string>
-
-    <string name="battery_title">画面オフ中も接続を維持</string>
-    <string name="battery_desc">バッテリー最適化の許可リストに追加してください。一部の ROM では自動起動とバックグラウンド通信の許可も必要です。</string>
 
     <string name="test_tone_title">1 kHz テストトーン</string>
 

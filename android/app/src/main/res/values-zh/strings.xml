@@ -6,35 +6,20 @@
     <string name="permission_message">UDP2CAL 需要录音权限才能采集手机音频。请在系统设置中允许「麦克风」后返回。</string>
     <string name="action_settings">去设置</string>
     <string name="action_later">稍后</string>
-    <string name="action_cancel">取消</string>
     <string name="action_back">← 返回</string>
     <string name="action_start">启动服务</string>
     <string name="action_stop">停止服务</string>
     <string name="action_advanced">高级设置</string>
-    <string name="action_auto_discover">自动发现</string>
-    <string name="action_standby">息屏挂机</string>
-    <string name="standby_exit_hint">轻触退出息屏挂机</string>
-    <string name="action_searching">搜索中…</string>
-    <string name="action_select">选择 →</string>
+    <string name="action_refresh">刷新</string>
 
     <string name="status_connected">服务运行中</string>
     <string name="status_connecting">正在连接…</string>
     <string name="status_disconnected">服务未运行</string>
 
-    <string name="discover_searching">正在搜索局域网内的PC端…</string>
-    <string name="discover_not_found">未找到接收端，请确保 PC 端已打开且在同一 Wi-Fi 下</string>
-    <plurals name="discover_found">
-        <item quantity="other">找到 %1$d 个设备，请选择</item>
-    </plurals>
-
     <string name="target_ip">目标 IP</string>
     <string name="target_port">端口</string>
 
-    <string name="device_title">选择接收端</string>
     <string name="device_selected">已选择: %1$s:%2$d (%3$s)</string>
-
-    <string name="battery_title">息屏保持连接</string>
-    <string name="battery_desc">加入电池优化白名单；国产 ROM 还需允许自启动与后台联网</string>
 
     <string name="test_tone_title">1kHz 测试音</string>
 
