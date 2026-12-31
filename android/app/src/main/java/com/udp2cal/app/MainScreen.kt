@@ -5,6 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -20,8 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -132,10 +132,23 @@ internal fun normalizeTargetPortInput(text: String): Int =
 private const val DISCOVERY_RESCAN_INTERVAL_MS = 4_000L
 
 /**
+ * 首页胶囊形控件（刷新按钮 / 接收端胶囊 / 提示条）统一高度、圆角、内边距与图标间距。
+ * 水平内边距 24dp 与 [SettingsCard] 的内容内边距一致，使胶囊文字与卡片内「启动服务」左对齐。
+ */
+private val CapsuleHeight = 40.dp
+private val CapsuleShape = RoundedCornerShape(50)
+private val CapsuleHorizontalPadding = 24.dp
+private val CapsuleIconSpacing = 6.dp
+
+/** Material3 FilterChip 文字自带的内置水平内边距：Chip 内容 8dp + 标签行 8dp。 */
+private val FilterChipBuiltInHorizontalPadding = 16.dp
+
+/**
  * 主页（Material 3）。
  *
- * 内容区自上而下为 目标设备卡片（IP/端口输入 + 启停）→ 局域网接收端胶囊（自动扫描，
- * 无结果时显示刷新按钮）→ 提示条；
+ * 内容区自上而下为 目标设备卡片（IP/端口输入 + 启停拨动开关）→ 提示条 → 局域网接收端胶囊
+ * （自动扫描到的设备胶囊，刷新胶囊固定位于其下方）；提示条与胶囊/刷新按钮统一为 40dp 胶囊形
+ * （RoundedCornerShape(50)）、labelLarge 文案、24dp 水平内边距（与卡片内容左对齐）；
  * 底部栏左下角为三态服务指示，右下角为齿轮形高级设置入口。
  *
  * [homeActive] 为 false（如高级设置覆盖层打开）或服务运行中时暂停自动扫描。
@@ -269,7 +282,7 @@ fun MainScreen(
             // ── 目标设备（无分区标题，输入框直接位于卡片顶部） ──
             item {
                 SettingsCard {
-                    // IP / 端口始终显示在卡片顶部，按钮在其下方
+                    // IP / 端口始终显示在卡片顶部，启停开关在其下方
                     OutlinedTextField(
                         value = targetIp,
                         onValueChange = {
@@ -308,100 +321,72 @@ fun MainScreen(
                         }
                     )
 
-                    // 整行通栏启停按钮（自动发现已改为卡片下方自动扫描胶囊列表）
-                    val stopContainer by animateColorAsState(
-                        targetValue = if (isRunning) MaterialTheme.colorScheme.errorContainer
-                        else MaterialTheme.colorScheme.primary,
-                        animationSpec = tween(220),
-                        label = "startStopContainer"
-                    )
-                    val stopContent by animateColorAsState(
-                        targetValue = if (isRunning) MaterialTheme.colorScheme.onErrorContainer
-                        else MaterialTheme.colorScheme.onPrimary,
-                        animationSpec = tween(220),
-                        label = "startStopContent"
-                    )
-                    Button(
-                        onClick = hapticClick {
-                            if (isRunning) {
-                                onStop()
-                            } else {
+                    // 启停拨动开关（与高级设置 1kHz 测试音同款 SettingSwitchRow）
+                    SettingSwitchRow(
+                        title = stringResource(R.string.action_start),
+                        checked = isRunning,
+                        enabled = isRunning || target != null,
+                        onCheckedChange = { checked ->
+                            if (checked) {
                                 target?.let {
                                     notice = notice.onUserRetry()
                                     onStart(it.first, it.second)
                                 }
+                            } else {
+                                onStop()
                             }
                         },
-                        enabled = if (isRunning) true else target != null,
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = stopContainer,
-                            contentColor = stopContent,
-                            disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
-                            disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                        )
-                    ) {
-                        Icon(
-                            imageVector = if (isRunning) StopIcon else PlayArrowIcon,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            maxLines = 1,
-                            text = stringResource(if (isRunning) R.string.action_stop else R.string.action_start)
-                        )
-                    }
-                }
-            }
-
-            // ── 局域网接收端：自动扫描结果直接以一设备一胶囊列在目标卡片下方 ──
-            item {
-                if (discoveredDevices.isEmpty()) {
-                    RefreshDevicesButton(
-                        isScanning = isScanning,
-                        enabled = !isRunning && !isScanning,
-                        onClick = { scope.launch { scanOnce() } }
-                    )
-                } else {
-                    DeviceCapsules(
-                        devices = discoveredDevices,
-                        targetIp = targetIp.trim(),
-                        targetPort = targetPort.trim(),
-                        enabled = !isRunning,
-                        onSelect = selectDevice
+                        titleColor = if (isRunning) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
 
-            // ── 状态 / 错误提示条 ──
+            // ── 状态 / 错误提示条（位于目标卡片与接收端胶囊之间） ──
             val banner = notice.banner
             if (banner.message.isNotEmpty()) {
                 item {
                     Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = CapsuleHeight),
+                        shape = CapsuleShape,
                         color = if (banner.isError) MaterialTheme.colorScheme.errorContainer
                         else MaterialTheme.colorScheme.secondaryContainer
                     ) {
-                        Text(
-                            text = banner.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (banner.isError) MaterialTheme.colorScheme.onErrorContainer
-                            else MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-                        )
+                        Box(
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(horizontal = CapsuleHorizontalPadding, vertical = 8.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            Text(
+                                text = banner.message,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (banner.isError) MaterialTheme.colorScheme.onErrorContainer
+                                else MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
                     }
                 }
+            }
+
+            // ── 局域网接收端：设备胶囊在上，刷新胶囊固定在其下方 ──
+            item {
+                DeviceCapsules(
+                    devices = discoveredDevices,
+                    targetIp = targetIp.trim(),
+                    targetPort = targetPort.trim(),
+                    isScanning = isScanning,
+                    refreshEnabled = !isRunning && !isScanning,
+                    onRefresh = { scope.launch { scanOnce() } },
+                    enabled = !isRunning,
+                    onSelect = selectDevice
+                )
             }
 
         }
     }
 }
 
-/** 未发现任何接收端时的刷新按钮（胶囊形），点击立即发起一次扫描。 */
+/** 刷新胶囊：点击立即发起一次扫描；图标/扫描进度圈位于文字右侧，保证文字左对齐。 */
 @Composable
 private fun RefreshDevicesButton(
     isScanning: Boolean,
@@ -411,10 +396,16 @@ private fun RefreshDevicesButton(
     FilledTonalButton(
         onClick = hapticClick(onClick),
         enabled = enabled,
-        shape = RoundedCornerShape(50),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 0.dp),
-        modifier = Modifier.height(40.dp)
+        shape = CapsuleShape,
+        contentPadding = PaddingValues(horizontal = CapsuleHorizontalPadding, vertical = 0.dp),
+        modifier = Modifier.height(CapsuleHeight)
     ) {
+        // 文字从 24dp 开始，与设备胶囊、提示胶囊及卡片内「启动服务」左对齐；图标/进度圈放右侧
+        Text(
+            text = stringResource(R.string.action_refresh),
+            style = MaterialTheme.typography.labelLarge
+        )
+        Spacer(Modifier.width(CapsuleIconSpacing))
         if (isScanning) {
             CircularProgressIndicator(
                 modifier = Modifier.size(16.dp),
@@ -428,51 +419,74 @@ private fun RefreshDevicesButton(
                 modifier = Modifier.size(18.dp)
             )
         }
-        Spacer(Modifier.width(6.dp))
-        Text(stringResource(R.string.action_refresh))
     }
 }
 
-/** 局域网接收端胶囊列表：每个设备一个胶囊，显示名称与 IP:端口，选中高亮。 */
+/**
+ * 局域网接收端胶囊区：每个设备一个胶囊（名称 + IP:端口，选中高亮），
+ * 刷新胶囊固定位于设备胶囊下方；无设备时只有刷新胶囊。
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeviceCapsules(
     devices: List<DiscoveryManager.DiscoverResult>,
     targetIp: String,
     targetPort: String,
+    isScanning: Boolean,
+    refreshEnabled: Boolean,
+    onRefresh: () -> Unit,
     enabled: Boolean,
     onSelect: (DiscoveryManager.DiscoverResult) -> Unit,
 ) {
-    FlowRow(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        devices.forEach { device ->
-            val selected = device.ip == targetIp && device.port.toString() == targetPort
-            FilterChip(
-                selected = selected,
-                onClick = hapticClick { onSelect(device) },
-                enabled = enabled,
-                shape = RoundedCornerShape(50),
-                label = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = device.deviceName,
-                            style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "${device.ip}:${device.port}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = LocalContentColor.current.copy(alpha = 0.72f),
-                            maxLines = 1
-                        )
-                    }
+        if (devices.isNotEmpty()) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                devices.forEach { device ->
+                    val selected = device.ip == targetIp && device.port.toString() == targetPort
+                    FilterChip(
+                        selected = selected,
+                        onClick = hapticClick { onSelect(device) },
+                        enabled = enabled,
+                        shape = CapsuleShape,
+                        modifier = Modifier.height(CapsuleHeight),
+                        label = {
+                            // 补足 FilterChip 内置 16dp 到统一的 24dp 水平内边距
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(
+                                    horizontal = CapsuleHorizontalPadding - FilterChipBuiltInHorizontalPadding
+                                )
+                            ) {
+                                Text(
+                                    text = device.deviceName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1
+                                )
+                                Spacer(Modifier.width(CapsuleIconSpacing))
+                                Text(
+                                    text = "${device.ip}:${device.port}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = LocalContentColor.current.copy(alpha = 0.72f),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    )
                 }
-            )
+            }
         }
+        RefreshDevicesButton(
+            isScanning = isScanning,
+            enabled = refreshEnabled,
+            onClick = onRefresh
+        )
     }
 }
 

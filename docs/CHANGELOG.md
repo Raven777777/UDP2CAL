@@ -7,6 +7,20 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-01 · Android 首页启停拨动开关、胶囊字体边距统一与刷新胶囊常驻
+
+- 首页「启动服务」通栏按钮改为与高级设置「1kHz 测试音」同款 `SettingSwitchRow`：标题固定「启动服务」，开关状态绑定服务运行状态，运行中标题用 `primary` 色，目标非法且未运行时整行禁用；开启仍走 `onUserRetry()` + `onStart()`，关闭调用 `onStop()`。
+- 首页三处胶囊（设备胶囊、刷新胶囊、提示条）字体统一 `labelLarge`（设备 IP 同字号、72% 透明度），水平内边距统一 24dp（与 `SettingsCard` 内容左对齐），图标/文字间距 6dp，内容垂直居中；刷新胶囊的图标/进度圈移至文字右侧，使三处胶囊文字与卡片内「启动服务」左边缘对齐（设备胶囊额外补 8dp 抵消 `FilterChip` 内置 16dp 水平内边距）。
+- 修复设备胶囊出现后刷新按钮消失：刷新胶囊保持在设备胶囊下方（设备胶囊在上，刷新胶囊另起一行）；无设备时只显示刷新胶囊；扫描中显示进度圈并禁用，服务运行中禁用点击。
+- 验证：Android `:app:compileDebugKotlin --offline` 与 `:app:testDebugUnitTest --offline` 通过（未做真机视觉验证）。
+
+### 2027-01-01 · Android 首页胶囊样式统一与提示条位置调整
+
+- 首页接收端设备胶囊与「刷新」按钮统一为 40dp 高、`RoundedCornerShape(50)` 胶囊形、20dp 水平内边距。
+- 首页提示条改为与刷新胶囊一致的胶囊形（40dp 最小高度、胶囊圆角、`labelLarge` 文案、`secondaryContainer` / 错误态 `errorContainer`）。
+- 提示条移至「目标设备」卡片与接收端胶囊（无结果时为刷新按钮）之间，不再显示在刷新按钮下方。
+- 验证：Android `:app:compileDebugKotlin --offline` 与 `:app:testDebugUnitTest --offline` 通过（未做真机视觉验证）。
+
 ### 2026-12-29 · Android 首页自动发现胶囊列表，移除自动发现按钮与息屏挂机
 
 - 目标设备卡片底部仅保留通栏「启动/停止服务」按钮；移除「自动发现」按钮与「息屏挂机」功能（黑屏覆盖层、`FLAG_KEEP_SCREEN_ON` 常亮与系统栏隐藏逻辑、退出提示文案）。
