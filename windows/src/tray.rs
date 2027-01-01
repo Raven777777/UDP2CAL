@@ -1,4 +1,4 @@
-//! 系统托盘、图标与原生窗口激活。
+//! 系统托盘、图标与单实例窗口激活。
 
 use crate::app::Message;
 use crate::i18n;
@@ -7,16 +7,23 @@ use iced::futures::SinkExt;
 use std::sync::OnceLock;
 // 预期延迟档位（ms），直接派生自协议常量，与 Android 高级设置 → 采集设置保持一致。
 use crate::protocol::rtp::WATER_TARGET_STEPS_MS;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS,
-    SetEvent, WaitForSingleObject,
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, INFINITE, OpenEventW, OpenProcessToken,
+    SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
 };
-use windows::core::{BOOL, PCWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 // ==========================================
 // 图标加载 (编译期嵌入 icon.png)
@@ -60,8 +67,10 @@ enum TrayCommand {
 
 // 菜单事件在创建菜单的线程消息泵里派发，因此托盘对象按线程保存。
 thread_local! {
-    /// 托盘对象只能在创建它的线程上操作；语言/水位切换时用它重建菜单，
-    /// 由实际生效的状态重新生成勾选态（不依赖 muda 点击时的临时翻转）。
+    /// 托盘对象唯一所有者：只能在创建它的线程上操作。语言/水位切换时用它
+    /// 重建菜单，由实际生效的状态重新生成勾选态（不依赖 muda 点击时的临时
+    /// 翻转）；事件循环结束后由 `shutdown_tray()` 取走并 drop，触发平台
+    /// `Drop`（`NIM_DELETE`/`DestroyWindow`）。
     static TRAY_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -96,16 +105,16 @@ fn parse_menu_command(id: &str) -> Option<TrayCommand> {
     }
 }
 
-/// 创建系统托盘。失败（explorer 未就绪、远程会话、资源不足）返回 None，
-/// 由调用方降级为"关窗即退出"，绝不能 panic：发布版没有控制台，
-/// panic 的表现就是"双击图标毫无反应"。
+/// 创建系统托盘并成为其唯一所有者。失败（explorer 未就绪、远程会话、资源
+/// 不足）返回 false，由调用方降级为"关窗即退出"，绝不能 panic：发布版没有
+/// 控制台，panic 的表现就是"双击图标毫无反应"。
 pub(crate) fn install_tray(
     icon_rgba: Vec<u8>,
     width: u32,
     height: u32,
     water_target_ms: u32,
     language: &str,
-) -> Option<tray_icon::TrayIcon> {
+) -> bool {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     let _ = TRAY_COMMANDS.set(tokio::sync::Mutex::new(receiver));
 
@@ -131,7 +140,7 @@ pub(crate) fn install_tray(
         Ok(icon) => icon,
         Err(e) => {
             logf!("[Tray] 图标构造失败: {e}");
-            return None;
+            return false;
         }
     };
     match tray_icon::TrayIconBuilder::new()
@@ -142,17 +151,44 @@ pub(crate) fn install_tray(
         .build()
     {
         Ok(tray) => {
-            TRAY_ICON.with(|slot| *slot.borrow_mut() = Some(tray.clone()));
-            Some(tray)
+            TRAY_ICON.with(|slot| *slot.borrow_mut() = Some(tray));
+            true
         }
         Err(e) => {
             logf!("[Tray] 托盘创建失败: {e}");
-            None
+            false
         }
     }
 }
 
+/// 主线程在事件循环结束后（无论正常退出还是出错）取走并释放托盘对象，
+/// 触发平台 `Drop`（`NIM_DELETE`/`DestroyWindow`）。空槽位或重复调用安全。
+pub(crate) fn shutdown_tray() {
+    TRAY_ICON.with(|slot| {
+        let taken = slot.borrow_mut().take();
+        drop(taken);
+    });
+}
+
+/// 返回距离目标最近的档位下标；距离并列时取靠前的较小档位（与 Android
+/// `minByOrNull { abs }` 的遍历顺序一致）。
+fn nearest_step_index(target_ms: u32, steps: &[u32]) -> usize {
+    let mut best = 0usize;
+    let mut best_dist = u32::MAX;
+    for (index, &step) in steps.iter().enumerate() {
+        let dist = target_ms.abs_diff(step);
+        if dist < best_dist {
+            best = index;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
 fn build_menu(water_target_ms: u32, language: &str) -> tray_icon::menu::Menu {
+    let selected = WATER_TARGET_STEPS_MS
+        .get(nearest_step_index(water_target_ms, &WATER_TARGET_STEPS_MS))
+        .copied();
     let tray_menu = tray_icon::menu::Menu::new();
     let delay_menu = tray_icon::menu::Submenu::with_id(
         "water-target-menu",
@@ -164,7 +200,7 @@ fn build_menu(water_target_ms: u32, language: &str) -> tray_icon::menu::Menu {
             format!("water-{ms}"),
             format!("{ms}{}", i18n::t("unit.ms")),
             true,
-            ms == water_target_ms,
+            Some(ms) == selected,
             None,
         );
         let _ = delay_menu.append(&item);
@@ -204,20 +240,22 @@ fn build_menu(water_target_ms: u32, language: &str) -> tray_icon::menu::Menu {
     tray_menu
 }
 
-/// 语言切换后重建托盘菜单。托盘对象绑定在创建线程上；若当前线程没有它
-/// （理论上不会发生），主窗口仍会更新，菜单在下一次启动时使用新语言。
+/// 语言/水位切换后按生效状态重建托盘菜单。托盘对象绑定在创建线程上；若当前
+/// 线程没有它（理论上不会发生），主窗口仍会更新，菜单在下一次启动时使用新配置。
 pub(crate) fn refresh_menu(water_target_ms: u32, language: &str) {
     let menu = build_menu(water_target_ms, language);
     TRAY_ICON.with(|slot| match slot.try_borrow() {
         Ok(slot) => match slot.as_ref() {
             Some(tray) => tray.set_menu(Some(Box::new(menu))),
-            None => logf!("[Tray] 语言菜单刷新跳过：托盘尚未创建"),
+            None => logf!("[Tray] 菜单刷新跳过：托盘尚未创建"),
         },
-        Err(_) => logf!("[Tray] 语言菜单刷新跳过：托盘状态被占用"),
+        Err(_) => logf!("[Tray] 菜单刷新跳过：托盘状态被占用"),
     });
 }
 
-/// 单实例：按窗口标题激活已运行的实例
+/// 单实例兜底：仅当唤醒事件信号通道不可用（运行中的是旧版本/事件缺失）时，
+/// 按窗口标题直接激活已运行的实例。裸 `ShowWindow` 不会同步 winit 可见性
+/// 状态，可能导致之后点"X"关不掉，故正常路径不使用它。
 pub(crate) fn focus_existing_window(title: &str) {
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` 以 0 结尾，指针在调用期间有效；FindWindowW 失败时返回
@@ -267,9 +305,13 @@ static SHOW_EVENT: OnceLock<SharedHandle> = OnceLock::new();
 /// 创建供后续实例发信号的自动复位命名事件，句柄泄漏到进程结束
 /// （与单实例锁同生命周期，无需关闭）。
 ///
-/// 不手工构造 DACL：能检测到"已在运行"（打开互斥锁成功）的进程，必然也被
-/// 事件的默认 DACL 放行——互斥锁与事件都由同一 token 创建，默认授权包含
-/// 同一 user/logon SID；手工放行 Everyone 反而比默认更宽。
+/// 显式构造安全描述符：DACL 只授权当前用户 SID `EVENT_MODIFY_STATE|SYNCHRONIZE`
+/// （`0x00100002`，不依赖 `SYNCHRONIZE` 常量是否在 Threading 模块暴露），并附加
+/// 低完整性标签 `S:(ML;;NW;;;LW)`（no-write-up，允许中/高完整性进程写入）。
+/// 这样即使首实例以高完整性（管理员）创建事件、第二实例是中完整性（普通权限），
+/// 第二实例经 `OpenEventW` + `SetEvent` 仍能唤醒窗口；而在互斥锁返回
+/// `ERROR_ACCESS_DENIED` 的场景下，默认 DACL 会因高完整性标签拒绝写入，迫使
+/// 回退到裸 `ShowWindow`（重现"X 关不掉"）。
 ///
 /// 创建失败只留日志：第二个实例将回退到旧的直接激活路径，功能不受影响。
 pub(crate) fn create_show_request_event() {
@@ -284,11 +326,95 @@ pub(crate) fn create_show_request_event() {
     }
 }
 
+/// 构造唤醒事件的安全描述符：DACL 授权当前用户 `EVENT_MODIFY_STATE|SYNCHRONIZE`
+/// 并附加低完整性标签（no-write-up）。返回的 PSECURITY_DESCRIPTOR 归调用方，
+/// 需经 `LocalFree` 释放（`HLOCAL`）。
+fn low_integrity_user_sd() -> Result<PSECURITY_DESCRIPTOR, String> {
+    // SAFETY: 所有 Win32 指针都在调用期间有效；token 经守卫关闭，SID 字符串与
+    // 返回的 SD 分别由 LocalFree 释放（SD 由调用方释放）。
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("OpenProcessToken 失败: {e}"))?;
+
+        struct TokenGuard(HANDLE);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        let token = TokenGuard(token);
+
+        // 先查 TokenUser 所需长度：缓冲区不足时 GetTokenInformation 返回错误并
+        // 把所需字节数写入 needed。
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err(format!(
+                "GetTokenInformation 查询长度失败: {}",
+                windows::core::Error::from_thread()
+            ));
+        }
+        // 用 usize 缓冲保证满足 TOKEN_USER 指针对齐要求。
+        let mut buf = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .map_err(|e| format!("GetTokenInformation(TokenUser) 失败: {e}"))?;
+        // SAFETY: 上面的调用成功后缓冲区包含有效 TOKEN_USER（长度与对齐均满足）。
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+
+        let mut sid_w = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_w)
+            .map_err(|e| format!("ConvertSidToStringSidW 失败: {e}"))?;
+        let sid_result = sid_w.to_string();
+        let _ = LocalFree(Some(HLOCAL(sid_w.0.cast())));
+        let sid = sid_result.map_err(|e| format!("SID 字符串不是合法 UTF-16: {e}"))?;
+
+        let sddl: Vec<u16> = format!("D:(A;;0x00100002;;;{sid})S:(ML;;NW;;;LW)")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR::from_raw(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW 失败: {e}"))?;
+        Ok(sd)
+    }
+}
+
 fn create_named_show_event(name: &str) -> windows::core::Result<HANDLE> {
     // SAFETY: `wide` 以 0 结尾，指针在调用期间有效；返回的句柄归调用方。
     unsafe {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        CreateEventW(None, false, false, PCWSTR::from_raw(wide.as_ptr()))
+        match low_integrity_user_sd() {
+            Ok(sd) => {
+                let sa = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd.0,
+                    bInheritHandle: BOOL(0),
+                };
+                let created =
+                    CreateEventW(Some(&sa), false, false, PCWSTR::from_raw(wide.as_ptr()));
+                // CreateEventW 返回时安全描述符已被复制到内核对象，可立即释放。
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+                created
+            }
+            Err(e) => {
+                logf!("[IPC] 构造唤醒事件安全描述符失败，回退默认 DACL: {e}");
+                CreateEventW(None, false, false, PCWSTR::from_raw(wide.as_ptr()))
+            }
+        }
     }
 }
 
@@ -371,52 +497,6 @@ pub(crate) fn show_request_stream() -> impl iced::futures::Stream<Item = Message
     )
 }
 
-pub(crate) fn restore_native_window() {
-    let mut search = WindowSearch {
-        process_id: std::process::id(),
-        window: HWND(std::ptr::null_mut()),
-    };
-    // SAFETY: `LPARAM` 携带 `&mut search` 的地址，`EnumWindows` 是同步调用，
-    // 回调期间 `search` 保留独占可变借用且一直存活，不存在别名或悬垂。
-    unsafe {
-        let _ = EnumWindows(
-            Some(find_window_for_process),
-            LPARAM((&mut search as *mut WindowSearch) as isize),
-        );
-        if !search.window.0.is_null() {
-            let _ = ShowWindow(search.window, SW_RESTORE);
-            let _ = SetForegroundWindow(search.window);
-        }
-    }
-}
-
-struct WindowSearch {
-    process_id: u32,
-    window: HWND,
-}
-
-/// 只接受"可见 + 有标题"的顶层窗口。
-/// 历史上命中枚举到的第一个同进程窗口即可，可能选到不可见的辅助窗口，
-/// 导致托盘双击"没反应"。
-///
-/// # Safety
-/// `data` 必须是由 [`restore_native_window`] 传入的 `&mut WindowSearch` 地址；
-/// 回调是同步的，指针在该调用期间有效且不与其它借用冲突。
-unsafe extern "system" fn find_window_for_process(hwnd: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: 见上，`data` 来自 restore_native_window 的 `&mut search`。
-    let search = unsafe { &mut *(data.0 as *mut WindowSearch) };
-    let mut process_id = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
-    if process_id != search.process_id {
-        return BOOL(1);
-    }
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { GetWindowTextLengthW(hwnd) } == 0 {
-        return BOOL(1);
-    }
-    search.window = hwnd;
-    BOOL(0)
-}
-
 pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(
         10,
@@ -427,10 +507,9 @@ pub(crate) fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> 
             let mut commands = commands.lock().await;
             while let Some(command) = commands.recv().await {
                 let message = match command {
-                    TrayCommand::Restore => {
-                        restore_native_window();
-                        Message::ShowWindow
-                    }
+                    // 恢复只经 iced 的 Message::ShowWindow：同步 winit 的可见性/
+                    // 最小化状态，避免裸 ShowWindow 后点"X"隐藏失效。
+                    TrayCommand::Restore => Message::ShowWindow,
                     TrayCommand::Quit => Message::Quit,
                     TrayCommand::SetWaterTarget(ms) => Message::SetWaterTarget(ms),
                     TrayCommand::SetLanguage(code) => Message::SetLanguage(code),
@@ -484,7 +563,7 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    /// 单实例唤醒事件必须可被后续实例打开并触发（默认 DACL 即可，无需手工 ACL）。
+    /// 单实例唤醒事件必须可被后续实例打开并触发（显式 DACL 授权当前用户）。
     /// 用独立测试名，避免与正在运行的本程序事件冲突。
     #[test]
     fn show_event_is_openable_and_signalable() {
@@ -503,5 +582,63 @@ mod tests {
             // 测试自建自管的句柄，用完关闭（真实路径的句柄故意泄漏）。
             let _ = CloseHandle(handle);
         }
+    }
+
+    /// 显式安全描述符能对当前用户构造成功（非空 SD），且用该 SD 创建的独立命名
+    /// 事件可被 `EVENT_MODIFY_STATE|SYNCHRONIZE` 打开并触发。真实跨完整性
+    /// （管理员高完整性首实例 → 普通权限中完整性第二实例）无法在单测中制造，
+    /// 此处仅验证 SDDL/安全描述符与句柄往返。
+    #[test]
+    fn show_event_security_descriptor_builds_for_current_user() {
+        let sd = low_integrity_user_sd().expect("构造唤醒事件安全描述符失败");
+        assert!(!sd.0.is_null(), "安全描述符不应为空");
+        let name = format!("UDP2CAL_ShowWindow_Event_sd_test_{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: BOOL(0),
+            };
+            let handle = CreateEventW(Some(&sa), false, false, PCWSTR::from_raw(wide.as_ptr()))
+                .expect("用显式安全描述符创建事件失败");
+            // 安全描述符已被复制进内核对象，立即释放分配。
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            let opened = OpenEventW(
+                SYNCHRONIZATION_ACCESS_RIGHTS(EVENT_MODIFY_STATE.0 | SYNCHRONIZE_ACCESS),
+                false,
+                PCWSTR::from_raw(wide.as_ptr()),
+            )
+            .expect("打开显式 SD 创建的事件失败（DACL 未授权当前用户或权限位）");
+            SetEvent(opened).expect("触发显式 SD 创建的事件失败");
+            let _ = CloseHandle(opened);
+            let _ = CloseHandle(handle);
+        }
+    }
+
+    /// 最近档位：并列取靠前较小档位，越界取最近端点，不改运行值。
+    #[test]
+    fn nearest_step_ties_and_out_of_range() {
+        let steps = [80u32, 120, 160, 200, 300];
+        assert_eq!(nearest_step_index(80, &steps), 0);
+        assert_eq!(nearest_step_index(120, &steps), 1);
+        assert_eq!(nearest_step_index(150, &steps), 2);
+        assert_eq!(nearest_step_index(140, &steps), 1);
+        assert_eq!(nearest_step_index(160, &steps), 2);
+        assert_eq!(nearest_step_index(600, &steps), 4);
+        assert_eq!(nearest_step_index(0, &steps), 0);
+        // 与真实档位常量匹配
+        assert_eq!(
+            nearest_step_index(150, &WATER_TARGET_STEPS_MS),
+            nearest_step_index(150, &steps)
+        );
+    }
+
+    /// 空槽位下重复清理托盘安全（不创建真实托盘）。
+    #[test]
+    fn shutdown_tray_is_idempotent_and_safe_when_empty() {
+        shutdown_tray();
+        shutdown_tray();
+        TRAY_ICON.with(|slot| assert!(slot.borrow().is_none()));
     }
 }

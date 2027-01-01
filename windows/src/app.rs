@@ -769,14 +769,13 @@ pub(crate) fn run() -> Result<(), iced::Error> {
     let (icon_rgba, w, h) = tray::load_icon_rgba();
 
     // 系统托盘（失败不致命：降级为"关窗即退出"）
-    let tray_icon = tray::install_tray(
+    let tray_ok = tray::install_tray(
         icon_rgba.clone(),
         w,
         h,
         startup_cfg.resolved_water_target_ms(),
         &startup_cfg.language,
     );
-    let tray_ok = tray_icon.is_some();
     let tray_unavailable = !tray_ok;
     if tray_unavailable {
         logf!("[Tray] 托盘不可用，降级为关闭窗口即退出");
@@ -880,7 +879,9 @@ pub(crate) fn run() -> Result<(), iced::Error> {
     })
     .run();
 
-    drop(tray_icon);
+    // 事件循环已结束：在主线程显式释放唯一持有的托盘对象，触发平台 Drop
+    // （NIM_DELETE/DestroyWindow）；无论正常退出还是出错都执行。
+    tray::shutdown_tray();
     result
 }
 

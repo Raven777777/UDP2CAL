@@ -40,7 +40,7 @@ udp2cal/
 │  │  │  ├─ mod.rs     # Session 状态容器、P2pState/generation、CONNECT 处理、RestartQueue
 │  │  │  ├─ audio.rs   # 抖动缓冲、解码/播放线程（含两级漂移校正、FEC 前瞻、阶跃吸收）
 │  │  │  └─ tests.rs   # 控制面纯逻辑与独立 Session 实例测试
-│  │  ├─ tray.rs       # 系统托盘、图标加载、原生窗口激活、语言切换菜单
+│  │  ├─ tray.rs       # 系统托盘、图标加载、单实例唤醒事件、语言/水位切换菜单
 │  │  ├─ i18n.rs       # 内嵌语言表解析、当前语言、t()/tf() 取词
 │  │  ├─ diag.rs       # 诊断计数器与周期统计日志
 │  │  ├─ audio.rs      # cpal 输出 + 无锁 PCM 环 + played_frames + 可微调比率重采样
@@ -184,6 +184,7 @@ iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-
 tokio = { version = "1.54", features = ["net", "sync", "rt", "time"] }
 windows = { version = "0.101", features = [
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Networking_WinSock",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -212,7 +213,7 @@ tokio = { version = "1.54", features = ["macros"] }
 >
 > `image` 运行时只用 `png`；构建脚本用 `png` + `ico`（`ico` 依赖同时会拉入 `bmp` 编码/解码）。
 >
-> `windows` 的 `Win32_Security` 必须显式保留（`CreateEventW` / `CreateMutexW` / `CreateWaitableTimerExW` 生成代码需要）；`Win32_UI_Shell` 与 `Win32_Media_KernelStreaming` 由 `cpal` 传递启用，无需在直接依赖中重复声明；`Win32_System_LibraryLoader`、`Win32_System_Registry`、`Win32_UI_Input_KeyboardAndMouse`、`Win32_Graphics_Gdi` 已移除。
+> `windows` 的 `Win32_Security` 必须显式保留（`CreateEventW` / `CreateMutexW` / `CreateWaitableTimerExW` 生成代码、`OpenProcessToken` / `GetTokenInformation` 需要）；`Win32_Security_Authorization` 用于单实例唤醒事件安全描述符构造（`ConvertSidToStringSidW`、`ConvertStringSecurityDescriptorToSecurityDescriptorW`、`SDDL_REVISION_1` 所在模块）；`Win32_UI_Shell` 与 `Win32_Media_KernelStreaming` 由 `cpal` 传递启用，无需在直接依赖中重复声明；`Win32_System_LibraryLoader`、`Win32_System_Registry`、`Win32_UI_Input_KeyboardAndMouse`、`Win32_Graphics_Gdi` 已移除。
 
 ---
 
@@ -248,10 +249,10 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 点击关闭按钮 (X) | 隐藏窗口到系统托盘，任务栏消失（**托盘不可用时改为直接退出**） |
 | 点击最小化按钮 (—) | 最小化到任务栏 |
 | 左键单击托盘图标 | 无操作（仅右键显示菜单） |
-| 双击托盘图标 | 恢复并置顶主窗口 |
-| 托盘右键 → 预期延迟 → 80/120/160/200/300 ms | 切换 PC 正向接收目标水位，写注册表并立即生效 |
-| 托盘右键 → 退出 | 退出程序 |
-| 重复启动（第二实例） | 通过命名事件唤醒并聚焦第一实例后退出；`CreateMutexW` 返回 `ERROR_ACCESS_DENIED`（已有高权限实例）同样按已有实例处理；单实例判定在 `logger::init()`/i18n/启动横幅日志之前，重复实例不写/不轮转共享日志；即使绕过互斥体，同一日志目录的 `udp2cal.lock` 独占锁失败时 `logger::init()` 也静默降级为仅 stderr |
+| 双击托盘图标 | 只经 iced 的 `Message::ShowWindow`（解除最小化 + 可见性同步 + 聚焦）恢复并置顶主窗口，不再走裸 `ShowWindow` 原生窗口路径 |
+| 托盘右键 → 预期延迟 → 80/120/160/200/300 ms | 切换 PC 正向接收目标水位，写注册表并立即生效；菜单勾选按当前生效值高亮最近档位（非档位值如 150/600 不再全部未勾选，并列取较小/靠前档位；不改配置/运行值） |
+| 托盘右键 → 退出 | 退出程序；事件循环返回后主线程调用 `tray::shutdown_tray()` 取走并释放唯一持有的托盘对象，触发平台 `Drop`（`NIM_DELETE`/`DestroyWindow`） |
+| 重复启动（第二实例） | 通过命名事件唤醒并聚焦第一实例后退出；`CreateMutexW` 返回 `ERROR_ACCESS_DENIED`（已有高权限实例）同样按已有实例处理；事件使用显式安全描述符 `D:(A;;0x00100002;;;<当前用户SID>)S:(ML;;NW;;;LW)`（当前用户可 `EVENT_MODIFY_STATE\|SYNCHRONIZE` + 低完整性标签 no-write-up），中完整性第二实例也可 `OpenEventW`/`SetEvent` 唤醒高完整性首实例，仅在信号通道不可用（旧版本/事件缺失）时回退 `focus_existing_window` 裸激活；单实例判定在 `logger::init()`/i18n/启动横幅日志之前，重复实例不写/不轮转共享日志；即使绕过互斥体，同一日志目录的 `udp2cal.lock` 独占锁失败时 `logger::init()` 也静默降级为仅 stderr |
 | 启动（点击开始） | 防火墙检查/添加移出 UI 线程（`spawn_offline` + `Task::perform` + `FIREWALL_LOCK` 串行 + `FirewallGate` 代次/端口校验）；pending 期间 Start 禁用、IP/端口输入锁定并显示 applying；仅 `netsh` 子进程有界执行（`NETSH_TIMEOUT=6 s`，超时 kill+wait 并返回 `error.firewall_timeout`；COM 检查/枚举为同步调用无超时），后台等锁用 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`（清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 并可立即重试）；pending 总超时 12 s 提示 `notice.start_timeout`；持锁任务返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期任务最多一次把规则收敛到当前有效端口/回退旧端口；成功仅清瞬时 Info 提示、保留托盘降级告警；失败保留局部错误；瞬时 Error 通过 `NoticeContent::Combined` 合并展示（同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 不覆盖未解决 Error） |
 | `UDP2CAL_AUTOSTART=1` | 无人值守启动直接进入运行态（自动化/测试；值为 `0` 则不启用） |
 | 音频初始化失败/超时 | 状态与代次打包在 `AtomicU64`（高位代次 + 低位状态）：`begin_audio_init` 在 `decode_thread` 锁内清空旧唤醒句柄并递增代次置 `Pending`，`set_audio_state_if_gen` 仅当前代次可写状态；3 s 超时经精确代次 CAS（`fail_audio_if_pending_gen`）只把读到的那个代次 `Pending→DeviceFailed`，不覆盖已 `Ready`；CAS 失败后重读最新状态，更新代次的 `Pending` 交由其自身启动流程判定、不得替它超时；旧解码 worker 不得写状态/唤醒句柄或继续运行；下次 Start 重建 |
