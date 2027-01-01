@@ -863,12 +863,10 @@ fn wait_until_finished(
 
 impl Drop for ReverseSender {
     fn drop(&mut self) {
-        // 未走 stop() 直接丢弃（或 stop 超时后）：至少置取消标志并唤醒，
-        // 让发送线程尽快自行退出。Drop 绝不 join，避免在持锁/UI 路径阻塞。
+        // 未走 stop() 直接丢弃（或 stop 超时后）：置取消标志（反向线程发送循环内
+        // 等待上限约 10 ms，另加 ≤20 ms 发送超时；启动阶段 COM 调用阻塞除外，取消
+        // 标志置位后恢复即自行退出）。Drop 绝不 join，避免在持锁/UI 路径阻塞。
         self.running.store(false, Ordering::Release);
-        if let Some(handle) = self.thread_handle.as_ref() {
-            handle.thread().unpark();
-        }
     }
 }
 
@@ -917,7 +915,6 @@ impl ReverseSender {
     pub fn stop(mut self) {
         self.running.store(false, Ordering::Release);
         if let Some(handle) = self.thread_handle.take() {
-            handle.thread().unpark();
             let finished = wait_until_finished(
                 || handle.is_finished(),
                 Duration::from_millis(STOP_JOIN_TIMEOUT_MS),

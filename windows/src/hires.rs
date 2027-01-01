@@ -61,18 +61,27 @@ impl HiResTimer {
             let Some(remaining) = deadline.checked_duration_since(now) else {
                 return now;
             };
+            if remaining.is_zero() {
+                return now;
+            }
             // `SetWaitableTimerEx` 的 due time 是 100 ns 单位，负数表示相对时间。
             // 向上取整到 100 ns：早醒会让 10 ms 网格重新积累漂移。
             let units =
                 (remaining.as_nanos().saturating_add(99) / 100).min(i64::MAX as u128) as i64;
             let due = -units.max(1);
-            // SAFETY: 句柄由 `new` 创建且在 `self` 生命周期内有效；`ptimerstate`
-            // 指向栈上一个局部 `i64`，调用期间不会被移动；其余参数为 NULL/0。
+            // SAFETY: 句柄由 `new` 创建且在 `self` 生命周期内有效；`lpDueTime`
+            // 指向栈上一个局部 `due`（`i64`），调用期间不会被移动；其余参数为 NULL/0。
             unsafe {
                 if SetWaitableTimerEx(self.handle, &due, 0, None, None, None, 0).is_err() {
                     // 武装失败：退回可被 tick 量化的粗睡，绝不空转
                     std::thread::sleep(remaining.min(Duration::from_millis(WAIT_CAP_MS as u64)));
                     continue;
+                }
+                // 负 due 相对武装调用时刻计时：算完 remaining 后到调用前若被抢占，
+                // 抢占时长会被叠加到截止时间之后。武装成功后立即复查，已到期就返回。
+                let now = Instant::now();
+                if now >= deadline {
+                    return now;
                 }
                 let ms = remaining
                     .as_millis()
@@ -114,6 +123,20 @@ mod tests {
     }
 
     #[test]
+    fn wait_until_now_returns_immediately() {
+        let Some(timer) = HiResTimer::new() else {
+            return;
+        };
+        let start = Instant::now();
+        timer.wait_until(start);
+        assert!(
+            start.elapsed() < Duration::from_millis(2),
+            "deadline == now 必须立即返回，实际 {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn wait_until_never_returns_early() {
         let Some(timer) = HiResTimer::new() else {
             return;
@@ -122,7 +145,7 @@ mod tests {
             let start = Instant::now();
             let woke = timer.wait_until(start + Duration::from_millis(3));
             assert!(
-                woke.duration_since(start) >= Duration::from_millis(2),
+                woke.duration_since(start) >= Duration::from_millis(3),
                 "提前醒来：请求 3 ms，实际 {:?}",
                 woke.duration_since(start)
             );
@@ -138,7 +161,7 @@ mod tests {
         let start = Instant::now();
         let woke = timer.wait_until(start + Duration::from_millis(80));
         assert!(
-            woke.duration_since(start) >= Duration::from_millis(79),
+            woke.duration_since(start) >= Duration::from_millis(80),
             "80 ms 截止时间提前返回，实际 {:?}",
             woke.duration_since(start)
         );

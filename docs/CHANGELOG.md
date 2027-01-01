@@ -7,6 +7,14 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-02 · Windows 端逐文件审计（hires）
+
+- `windows/src/hires.rs`：`wait_until` 在 `checked_duration_since` 后增加 `remaining.is_zero()` 分支，`deadline == now` 时立即返回，不再多武装一次定时器；`SetWaitableTimerEx` 成功返回后立即复查 `Instant::now() >= deadline`，命中则直接返回该时刻，避免算完剩余时长到武装之间被抢占时负 due 相对武装时刻把抢占延迟叠加到截止时间之后（武装失败回退分支不变）；SAFETY 注释旧参数名 `ptimerstate` 更正为 `lpDueTime`（局部 `due`）。
+- `windows/src/capture.rs`：删除 `ReverseSender::stop`/`Drop` 中对反向线程的 `thread().unpark()`（反向线程只经 `HiResTimer::wait_until` 的 `WaitForSingleObject` 与 WASAPI/capture 事件等待，从不 `park`，该调用永不被消费）；`Drop` 注释改为置取消标志后由线程自行退出（发送循环内等待上限约 10 ms，另加 ≤20 ms 发送超时；启动阶段 COM 调用阻塞除外）。
+- 测试：`wait_until_never_returns_early` 阈值 2 ms→3 ms、`wait_until_deadline_beyond_wait_cap_is_not_early` 阈值 79 ms→80 ms（对齐“返回时刻 ≥ deadline”契约），新增 `wait_until_now_returns_immediately`。抢占窗口（改动 2）无确定性单测，仅静态复核。
+- 文档同步：`docs/BUGFIX.md` 新增审计表第 2 行；`docs/LEGAL.md` `windows-rs` 版本 0.62→0.101（与 `windows/Cargo.toml` 一致）。
+- 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets`（0 警告）均通过；`cargo test --offline` 通过（177 单测 + 2 集成，0 失败，含新增 `wait_until_now_returns_immediately`）。
+
 ### 2027-01-02 · Windows 端逐文件审计（power）
 
 - `windows/src/power.rs`：`ProcessPowerGuard::acquire` 成功日志改为三分支——`SetThreadExecutionState` 失败但 EcoQoS 关闭成功时不再误报“已保持系统唤醒并关闭 EcoQoS 降频”，改为提示“已关闭 EcoQoS 降频，但未能保持系统唤醒”；原有两处失败告警保留。
