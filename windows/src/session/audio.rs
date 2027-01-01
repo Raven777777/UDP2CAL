@@ -172,6 +172,9 @@ struct PullOutcome {
 /// 线程启动时构造一次，随后 [`DecodeCtx::run`] 长驻，直到输出流重建彻底失败。
 struct DecodeCtx {
     session: Arc<Session>,
+    /// 本解码线程所属的音频初始化代次：状态写入与循环存活均按它校验，
+    /// 过期 worker 不得覆盖新代次状态或继续持有输出流。
+    audio_gen: u64,
     stats: Arc<audio::AudioStats>,
     aw: audio::AudioWriter,
     dec: decoder::OpusDecoder,
@@ -202,13 +205,16 @@ struct DecodeCtx {
 impl DecodeCtx {
     /// 创建设备与解码器并完成全部初始状态。返回 `None` 时初始化状态已被
     /// 置为对应的失败态（`DecoderFailed` / `DeviceFailed`）。
-    fn new(session: Arc<Session>) -> Option<Self> {
+    ///
+    /// 所有状态写入都带 `audio_gen` 校验：若等待/初始化期间已开启新一代
+    /// Start，旧 worker 的结果不得覆盖新代次状态。
+    fn new(session: Arc<Session>, audio_gen: u64) -> Option<Self> {
         let stats = session.audio_stats().clone();
         let dec = match decoder::OpusDecoder::new() {
             Ok(d) => d,
             Err(e) => {
                 defer_logf!("[Audio] Opus 解码器初始化失败: {e:?}");
-                session.set_audio_state(AudioInitState::DecoderFailed);
+                session.set_audio_state_if_gen(audio_gen, AudioInitState::DecoderFailed);
                 return None;
             }
         };
@@ -216,12 +222,12 @@ impl DecodeCtx {
             Ok(a) => a,
             Err(e) => {
                 defer_logf!("[Audio] 初始化失败: {e}");
-                session.set_audio_state(AudioInitState::DeviceFailed);
+                session.set_audio_state_if_gen(audio_gen, AudioInitState::DeviceFailed);
                 return None;
             }
         };
         aw.set_waker(std::thread::current());
-        session.set_audio_state(AudioInitState::Ready);
+        session.set_audio_state_if_gen(audio_gen, AudioInitState::Ready);
         defer_logf!(
             "[Audio] 就绪：输出设备 {} Hz（解码 48 kHz 单声道 / 10 ms），声卡缓冲 {} ms",
             aw.device_rate,
@@ -253,6 +259,7 @@ impl DecodeCtx {
 
         Some(Self {
             session,
+            audio_gen,
             stats,
             aw,
             dec,
@@ -346,8 +353,17 @@ impl DecodeCtx {
         defer_logf!("[Audio] 输出流失效（设备失效/音频服务重启），尝试重建…");
         let mut rebuilt = None;
         for (attempt, delay_ms) in [0u64, 500, 1500].into_iter().enumerate() {
+            // 每轮尝试前（sleep 前）复核代次：新代次已开启则立即退出，
+            // 不再为新代次重建旧输出流（过期时 `rebuilt` 尚未持有新流）。
+            if !self.session.is_audio_gen_current(self.audio_gen) {
+                return false;
+            }
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
+                // sleep 期间可能已有新代次 Start：唤醒后、打开新流前再复核。
+                if !self.session.is_audio_gen_current(self.audio_gen) {
+                    return false;
+                }
             }
             match audio::start_audio(self.stats.clone()) {
                 Ok(a) => {
@@ -362,6 +378,13 @@ impl DecodeCtx {
         }
         match rebuilt {
             Some(a) => {
+                // 打开新流期间可能已有新代次 Start：过期则丢弃新流并退出，
+                // 不触碰共享抖动缓冲/估计器/状态（新流在 `a` 中，return 时
+                // 随局部变量 drop 释放）。
+                if !self.session.is_audio_gen_current(self.audio_gen) {
+                    drop(a);
+                    return false;
+                }
                 self.aw = a;
                 self.aw.set_playback_active(false);
                 // 重建期间解码线程停止 pull，但网络线程仍在持续入包：
@@ -372,13 +395,15 @@ impl DecodeCtx {
                 self.device_rate = self.aw.device_rate.max(1);
                 // 新流的设备时钟/播放头从 0 重新开始，旧估计器历史必须作废。
                 self.reset_estimators(true);
-                self.session.set_audio_state(AudioInitState::Ready);
+                self.session
+                    .set_audio_state_if_gen(self.audio_gen, AudioInitState::Ready);
                 defer_logf!("[Audio] 输出流已重建（{} Hz）", self.aw.device_rate);
                 true
             }
             None => {
                 defer_logf!("[Audio] 输出流重建失败；请检查音频设备/服务后重新开始");
-                self.session.set_audio_state(AudioInitState::DeviceFailed);
+                self.session
+                    .set_audio_state_if_gen(self.audio_gen, AudioInitState::DeviceFailed);
                 false
             }
         }
@@ -786,6 +811,11 @@ impl DecodeCtx {
     /// 长驻解码循环：等待/重建输出流，拉取并写出 PCM，维护 ASRC 与统计。
     fn run(mut self) {
         loop {
+            // 代次过期（新一代 Start 已开启）立即退出并释放输出流：防止旧
+            // 解码线程与新线程两条输出流按同一播放时间线交替 pull。
+            if !self.session.is_audio_gen_current(self.audio_gen) {
+                return;
+            }
             self.sync_water_target();
             if self.handle_idle() {
                 continue;
@@ -829,7 +859,9 @@ impl DecodeCtx {
 ///   * 等待用 `park`/`unpark`（网络线程与音频回调共同唤醒），
 ///     超时值只是兜底唤醒，不参与播放决策。
 pub(crate) fn init_audio_worker(session: Arc<Session>) {
-    session.set_audio_state(AudioInitState::Pending);
+    // 每次初始化开启新代次并置 Pending：旧 worker 随后的状态写入/句柄写入/
+    // 循环 tick 会因代次不匹配被拒绝或直接退出。
+    let audio_gen = session.begin_audio_init();
     let spawn_session = Arc::clone(&session);
 
     let spawn_result = std::thread::Builder::new()
@@ -840,9 +872,18 @@ pub(crate) fn init_audio_worker(session: Arc<Session>) {
             // 优先注册 MMCSS "Pro Audio" 获取音频调度配额；失败（音频服务被
             // 裁剪/组策略限制）才回退到 THREAD_PRIORITY_HIGHEST。
             let _mmcss = power::boost_current_thread("Audio", "解码线程");
-            spawn_session.set_decode_thread(std::thread::current());
+            // 代次过期（已有更新一代 worker）：不得覆盖唤醒句柄，直接退出。
+            if !spawn_session.set_decode_thread_if_gen(audio_gen, std::thread::current()) {
+                return;
+            }
 
-            if let Some(ctx) = DecodeCtx::new(spawn_session) {
+            if let Some(ctx) = DecodeCtx::new(Arc::clone(&spawn_session), audio_gen) {
+                // 初始化期间可能已有新一代 Start 开启：过期则释放输出流直接
+                // 退出，不得进入 run()（防止两个解码线程/两条输出流并发）。
+                if !spawn_session.is_audio_gen_current(audio_gen) {
+                    drop(ctx);
+                    return;
+                }
                 ctx.run();
             }
         });
@@ -852,7 +893,8 @@ pub(crate) fn init_audio_worker(session: Arc<Session>) {
     // 引擎照常启动 → UI 显示“运行中”但永远没有声音，日志一片空白。
     if let Err(e) = spawn_result {
         logf!("[Audio] 解码线程创建失败: {e}");
-        session.set_audio_state(AudioInitState::DeviceFailed);
+        // 仅当仍是该代次时落失败态，不覆盖之后新开的代次。
+        session.set_audio_state_if_gen(audio_gen, AudioInitState::DeviceFailed);
     }
 }
 
@@ -862,9 +904,11 @@ impl DecodeCtx {
     fn for_test(session: Arc<Session>) -> Self {
         let stats = session.audio_stats().clone();
         let water_target = session.water_target_ms();
+        let audio_gen = session.audio_init_generation();
         let now = Instant::now();
         Self {
             session,
+            audio_gen,
             stats,
             aw: audio::AudioWriter::for_test(48_000),
             dec: decoder::OpusDecoder::new().expect("test decoder"),

@@ -361,6 +361,170 @@ fn fail_audio_if_pending_is_atomic_and_never_overwrites_ready() {
     }
 }
 
+/// 音频初始化代次隔离：旧代次 worker 的状态写入被拒，新代次正常生效。
+#[test]
+fn audio_generation_isolates_stale_worker_state_writes() {
+    let session = Session::for_test();
+    let g1 = session.begin_audio_init();
+    assert_eq!(session.audio_state(), AudioInitState::Pending);
+    assert_eq!(session.audio_init_generation(), g1);
+    assert!(session.is_audio_gen_current(g1));
+
+    let g2 = session.begin_audio_init();
+    assert_ne!(g1, g2);
+    assert_eq!(session.audio_state(), AudioInitState::Pending);
+    assert!(!session.is_audio_gen_current(g1));
+    assert!(session.is_audio_gen_current(g2));
+
+    assert!(!session.set_audio_state_if_gen(g1, AudioInitState::DeviceFailed));
+    assert!(!session.set_audio_state_if_gen(g1, AudioInitState::Ready));
+    assert_eq!(
+        session.audio_state(),
+        AudioInitState::Pending,
+        "旧代次写入不得改变新代次 Pending"
+    );
+
+    assert!(session.set_audio_state_if_gen(g2, AudioInitState::Ready));
+    assert_eq!(session.audio_state(), AudioInitState::Ready);
+    assert_eq!(session.audio_init_generation(), g2);
+    // 旧代次在已 Ready 的新代次上仍无效
+    assert!(!session.set_audio_state_if_gen(g1, AudioInitState::DeviceFailed));
+    assert_eq!(session.audio_state(), AudioInitState::Ready);
+    assert!(!session.fail_audio_if_pending());
+}
+
+/// 旧 worker 超时落失败态后，新一代重新 Pending；旧代次迟到的失败/就绪写入
+/// 都不得覆盖新代次（否则旧 worker 会误报新代次失败或覆盖其就绪状态）。
+#[test]
+fn stale_audio_worker_cannot_overwrite_new_generation() {
+    let session = Session::for_test();
+    let g1 = session.begin_audio_init();
+    assert!(session.fail_audio_if_pending());
+    assert_eq!(session.audio_state(), AudioInitState::DeviceFailed);
+
+    let g2 = session.begin_audio_init();
+    assert_eq!(session.audio_state(), AudioInitState::Pending);
+    assert_eq!(session.audio_init_generation(), g2);
+    assert!(!session.set_audio_state_if_gen(g1, AudioInitState::DeviceFailed));
+    assert!(!session.set_audio_state_if_gen(g1, AudioInitState::Ready));
+    assert_eq!(session.audio_state(), AudioInitState::Pending);
+
+    // 当前代次仍可正常被超时收尾
+    assert!(session.fail_audio_if_pending());
+    assert_eq!(session.audio_state(), AudioInitState::DeviceFailed);
+    assert!(!session.fail_audio_if_pending());
+}
+
+/// 代次精确 CAS：只有“该代次且 Pending”才落入 DeviceFailed；同代次再次
+/// 调用、旧代次（新代次仍 Pending）、或同代次已 Ready 都返回 false 且不改状态。
+#[test]
+fn fail_audio_if_pending_gen_requires_exact_generation_and_pending() {
+    // a) 成功一次后再次调用返回 false，状态保持 DeviceFailed
+    let session = Session::for_test();
+    let g1 = session.begin_audio_init();
+    assert_eq!(
+        session.audio_state_with_gen(),
+        (g1, AudioInitState::Pending)
+    );
+    assert!(session.fail_audio_if_pending_gen(g1));
+    assert_eq!(
+        session.audio_state_with_gen(),
+        (g1, AudioInitState::DeviceFailed)
+    );
+    assert!(!session.fail_audio_if_pending_gen(g1));
+
+    // b) 新代次开启后对旧代次调用不得误杀新代次的 Pending
+    let session = Session::for_test();
+    let g1 = session.begin_audio_init();
+    let g2 = session.begin_audio_init();
+    assert_ne!(g1, g2);
+    assert!(!session.fail_audio_if_pending_gen(g1));
+    assert_eq!(
+        session.audio_state_with_gen(),
+        (g2, AudioInitState::Pending),
+        "旧代次不得把新代次 Pending 落为 DeviceFailed"
+    );
+
+    // c) 同代次已 Ready：返回 false 且保持 Ready
+    let session = Session::for_test();
+    let g1 = session.begin_audio_init();
+    assert!(session.set_audio_state_if_gen(g1, AudioInitState::Ready));
+    assert!(!session.fail_audio_if_pending_gen(g1));
+    assert_eq!(session.audio_state_with_gen(), (g1, AudioInitState::Ready));
+}
+
+/// `begin_audio_init` 在 decode_thread 锁内清空旧唤醒句柄并递增代次：
+/// 新代次开启后槽位为空（空槽位 `wake_decoder` 安全无操作），旧代次 worker
+/// 的晚到写入被拒，新代次写入成功。
+#[test]
+fn begin_audio_init_clears_stale_decode_thread_handle() {
+    let session = Session::for_test();
+    let g1 = session.begin_audio_init();
+    let current = std::thread::current();
+    assert!(session.set_decode_thread_if_gen(g1, current.clone()));
+    assert!(session.decode_thread_is_set());
+
+    let g2 = session.begin_audio_init();
+    assert_ne!(g1, g2);
+    assert!(
+        !session.decode_thread_is_set(),
+        "begin_audio_init 必须清空上一代唤醒句柄"
+    );
+    session.wake_decoder();
+    assert!(
+        !session.set_decode_thread_if_gen(g1, current.clone()),
+        "旧代次 worker 不得在新代次开启后迟写旧句柄"
+    );
+    assert!(!session.decode_thread_is_set());
+
+    assert!(session.set_decode_thread_if_gen(g2, current));
+    assert!(session.decode_thread_is_set());
+}
+
+/// 唤醒线程句柄只允许当前代次写入：旧 worker 不得覆盖新 worker 的句柄。
+#[test]
+fn decode_thread_handle_only_written_by_current_audio_generation() {
+    let session = Session::for_test();
+    let g1 = session.begin_audio_init();
+    let g2 = session.begin_audio_init();
+    assert_ne!(g1, g2);
+
+    let current = std::thread::current();
+    assert!(
+        !session.set_decode_thread_if_gen(g1, current.clone()),
+        "旧代次 worker 不得写入唤醒句柄"
+    );
+    assert!(
+        session
+            .decode_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none(),
+        "旧代次被拒后槽位仍为空"
+    );
+
+    assert!(session.set_decode_thread_if_gen(g2, current.clone()));
+    assert!(!session.set_decode_thread_if_gen(g1, current.clone()));
+
+    // 即使提供一个不同线程的句柄，旧代次也无法覆盖当前代次已写入的句柄
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::spawn(move || {
+        tx.send(std::thread::current()).unwrap();
+    });
+    let other = rx.recv().unwrap();
+    spawned.join().unwrap();
+    assert!(!session.set_decode_thread_if_gen(g1, other));
+    let slot = session
+        .decode_thread
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        slot.as_ref().map(|t| t.id()),
+        Some(current.id()),
+        "旧代次不得覆盖新代次句柄"
+    );
+}
+
 #[test]
 fn reverse_retry_gate_is_stored_per_session_and_generation() {
     let a = Session::for_test();

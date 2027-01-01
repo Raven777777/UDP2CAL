@@ -40,7 +40,7 @@ use crate::config;
 use crate::logf;
 use crate::protocol;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -254,8 +254,12 @@ pub(crate) struct Session {
     /// 只能写入一次——重试后 `wake_decoder()` 会一直唤醒已退出的旧线程，新线程
     /// 只能靠 4 ms 轮询兜底（表现为卡顿与延迟上升）。
     decode_thread: Mutex<Option<Thread>>,
-    /// 音频初始化状态。
-    audio_state: AtomicU8,
+    /// 音频初始化代次 + 状态（单原子 `AtomicU64` 打包：高位代次，低 8 位状态）。
+    ///
+    /// 历史实现只存裸状态：旧解码 worker 在 3 s 超时或新一代 Start 之后仍可
+    /// 写入 `DeviceFailed`/`Ready`，覆盖新代次状态，甚至与新一代解码线程并发
+    /// 持有输出流。打包代次后所有状态写入都可按代次校验（CAS，无锁）。
+    audio_state: AtomicU64,
     audio_stats: Arc<AudioStats>,
 
     // ── 反向发送 ──
@@ -412,6 +416,21 @@ struct ReverseState {
     retry_at: Mutex<Option<(u64, Instant)>>,
 }
 
+/// 音频初始化状态打包：低位 8 位为 [`AudioInitState`] 值（u8），高位为代次。
+const AUDIO_STATE_BITS: u32 = 8;
+const AUDIO_STATE_MASK: u64 = (1 << AUDIO_STATE_BITS) - 1;
+
+fn pack_audio_state(generation: u64, state: AudioInitState) -> u64 {
+    (generation << AUDIO_STATE_BITS) | state as u64
+}
+
+fn unpack_audio_state(packed: u64) -> (u64, AudioInitState) {
+    (
+        packed >> AUDIO_STATE_BITS,
+        AudioInitState::from_u8((packed & AUDIO_STATE_MASK) as u8),
+    )
+}
+
 impl Session {
     /// 从启动配置构造会话。设备身份在这里解析一次并固化。
     pub(crate) fn from_config(cfg: &config::Config) -> Arc<Self> {
@@ -443,7 +462,7 @@ impl Session {
             event_log: Mutex::new(None),
             jitter: Mutex::new(protocol::rtp::JitterBuffer::new()),
             decode_thread: Mutex::new(None),
-            audio_state: AtomicU8::new(AudioInitState::Pending as u8),
+            audio_state: AtomicU64::new(pack_audio_state(0, AudioInitState::Pending)),
             audio_stats: Arc::new(AudioStats::default()),
             reverse: ReverseState {
                 restart: Arc::new(Mutex::new(())),
@@ -527,29 +546,126 @@ impl Session {
         self.water_target_ms.store(ms, Ordering::Release);
     }
 
-    // ── 音频初始化状态 ──
+    // ── 音频初始化状态（代次 + 状态打包） ──
 
+    /// 当前音频初始化状态（供 UI/测试；不关心代次）。
     pub(crate) fn audio_state(&self) -> AudioInitState {
-        AudioInitState::from_u8(self.audio_state.load(Ordering::Acquire))
+        unpack_audio_state(self.audio_state.load(Ordering::Acquire)).1
     }
 
-    pub(crate) fn set_audio_state(&self, state: AudioInitState) {
-        self.audio_state.store(state as u8, Ordering::Release);
+    /// 一次性读取当前 `(代次, 状态)` 快照（同一原子量，不会撕裂）。
+    pub(crate) fn audio_state_with_gen(&self) -> (u64, AudioInitState) {
+        unpack_audio_state(self.audio_state.load(Ordering::Acquire))
     }
 
-    /// 音频初始化 3 s 超时后的原子收尾：仅当状态仍是 `Pending` 时置为
-    /// `DeviceFailed` 并返回 true。若初始化线程已抢先写入 `Ready`（或失败态），
-    /// 返回 false 且不覆盖新状态——无条件 store 会把 `Ready` 改回失败，触发
-    /// EngineError 并在下次 Start 再起一个解码线程，形成两个解码线程。
-    pub(crate) fn fail_audio_if_pending(&self) -> bool {
+    /// 当前音频初始化代次（测试构造 `DecodeCtx` 时对齐当前代次）。
+    #[cfg(test)]
+    pub(crate) fn audio_init_generation(&self) -> u64 {
+        unpack_audio_state(self.audio_state.load(Ordering::Acquire)).0
+    }
+
+    /// 该代次是否仍是当前音频初始化代次。
+    pub(crate) fn is_audio_gen_current(&self, generation: u64) -> bool {
+        unpack_audio_state(self.audio_state.load(Ordering::Acquire)).0 == generation
+    }
+
+    /// 开启一次音频初始化：在 `decode_thread` 锁内清空旧唤醒句柄槽位并
+    /// 递增代次置 `Pending`，返回新代次。
+    ///
+    /// 清槽位与递增代次同在 `decode_thread` 锁内：与
+    /// [`Self::set_decode_thread_if_gen`] 的“锁内校验代次 + 写句柄”互斥，
+    /// 消除旧 worker 在代次检查通过后、新代次开启后才迟写旧句柄压过新
+    /// worker 的窗口；新 worker spawn 失败时槽位保持为空。锁序只有
+    /// `decode_thread` → 原子操作，不嵌套其他锁（`wake_decoder` 同样只取
+    /// 该锁，无锁序倒置）。原子 CAS 循环保证与并发的
+    /// `set_audio_state_if_gen`/`fail_audio_if_pending_gen` 互不撕裂；旧代次
+    /// worker 之后的写入会因代次不匹配被拒绝。
+    pub(crate) fn begin_audio_init(&self) -> u64 {
+        let mut slot = self.decode_thread.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        let mut current = self.audio_state.load(Ordering::Acquire);
+        loop {
+            let (current_gen, _) = unpack_audio_state(current);
+            let next_gen = current_gen.wrapping_add(1);
+            let next = pack_audio_state(next_gen, AudioInitState::Pending);
+            match self.audio_state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next_gen,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// 仅当当前代次等于 `generation` 时写入状态；代次过期返回 false 且不触碰状态。
+    pub(crate) fn set_audio_state_if_gen(&self, generation: u64, state: AudioInitState) -> bool {
+        let mut current = self.audio_state.load(Ordering::Acquire);
+        loop {
+            let (current_gen, _) = unpack_audio_state(current);
+            if current_gen != generation {
+                return false;
+            }
+            let next = pack_audio_state(generation, state);
+            match self.audio_state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// 精确代次 CAS：仅当打包值恰为 `(generation, Pending)` 时以单次
+    /// `compare_exchange` 改为 `(generation, DeviceFailed)` 并返回 true。
+    ///
+    /// 任何不匹配（同代次已 `Ready`/失败，或代次已变——包括更新代次仍
+    /// `Pending`）立即返回 false，不循环重试当前代次：调用方读到 Pending
+    /// 后到 CAS 前若有新一代 `begin_audio_init` 开启，按当前代次重试会把
+    /// 新代次误落为 `DeviceFailed` 并误报超时。
+    pub(crate) fn fail_audio_if_pending_gen(&self, generation: u64) -> bool {
         self.audio_state
             .compare_exchange(
-                AudioInitState::Pending as u8,
-                AudioInitState::DeviceFailed as u8,
+                pack_audio_state(generation, AudioInitState::Pending),
+                pack_audio_state(generation, AudioInitState::DeviceFailed),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .is_ok()
+    }
+
+    /// 便捷包装（仅测试）：读取当前 `(代次, 状态)`，仅当状态为 `Pending` 时
+    /// 对该代次调用 [`Self::fail_audio_if_pending_gen`]。生产路径（超时收尾
+    /// `settle_audio_state`）必须使用带回读代次的精确 CAS，避免读取后新代次
+    /// 开启时误杀。
+    #[cfg(test)]
+    pub(crate) fn fail_audio_if_pending(&self) -> bool {
+        let (generation, state) = self.audio_state_with_gen();
+        state == AudioInitState::Pending && self.fail_audio_if_pending_gen(generation)
+    }
+
+    /// 仅测试：保留当前代次，直接改写状态位（构造任意状态用于状态机测试）。
+    #[cfg(test)]
+    pub(crate) fn set_audio_state(&self, state: AudioInitState) {
+        let mut current = self.audio_state.load(Ordering::Acquire);
+        loop {
+            let (current_gen, _) = unpack_audio_state(current);
+            let next = pack_audio_state(current_gen, state);
+            match self.audio_state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub(crate) fn audio_stats(&self) -> &Arc<AudioStats> {
@@ -573,8 +689,25 @@ impl Session {
         }
     }
 
-    pub(crate) fn set_decode_thread(&self, t: Thread) {
-        *self.decode_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+    /// 仅当前音频初始化代次的 worker 可写入唤醒句柄；过期 worker 不得覆盖
+    /// 新 worker 的句柄。检查与写入同在 `decode_thread` 锁内，两个 worker
+    /// 的写入串行化：后写入者若代次已过期会被拒绝。
+    pub(crate) fn set_decode_thread_if_gen(&self, generation: u64, t: Thread) -> bool {
+        let mut slot = self.decode_thread.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_audio_gen_current(generation) {
+            return false;
+        }
+        *slot = Some(t);
+        true
+    }
+
+    /// 仅测试：当前是否已登记解码线程唤醒句柄。
+    #[cfg(test)]
+    pub(crate) fn decode_thread_is_set(&self) -> bool {
+        self.decode_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     // ── P2P 绑定 ──

@@ -116,19 +116,115 @@ fn parse_ipv4_source(storage: &[u8]) -> Option<SocketAddr> {
     Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
 }
 
+/// 一次出口钉定/解钉调用的结果分类（纯逻辑，便于表测试）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnicastIfOutcome {
+    /// 当前出口已等于期望值，未调用 `setsockopt`。
+    Unchanged,
+    /// 成功钉到新出口。
+    Applied,
+    /// 首次钉定失败且此前无旧钉：状态保持 None，发送走系统路由。
+    ApplyFailedSystemRoute,
+    /// 首次钉定失败但旧钉解钉成功：状态变为 None，发送走系统路由。
+    ApplyFailedUnpinned,
+    /// 首次钉定失败且旧钉解钉也失败：保留旧状态，发送仍钉在旧接口。
+    ApplyFailedStillPinned,
+    /// 成功解钉。
+    Cleared,
+    /// 解钉失败：保留旧状态，发送仍钉在旧接口。
+    ClearFailedStillPinned,
+}
+
+/// 根据已应用出口与期望出口决定 `IP_UNICAST_IF` 设置/解钉序列。
+///
+/// `set` 接收目标出口（`Some(idx)` 钉定、`None` 解钉），返回是否成功。
+/// 返回 `(新状态, 结果)`：
+/// - 期望出口与当前一致：不调用 `set`；
+/// - 钉定失败且当前有旧钉：立即尝试解钉以回到系统路由；解钉失败则保留旧
+///   状态（后续发送仍会走旧接口，调用方需记录日志）；
+/// - 期望无钉且当前有钉：尝试解钉，失败同样保留旧状态。
+fn reconcile_unicast_if(
+    applied: Option<u32>,
+    want: Option<u32>,
+    mut set: impl FnMut(Option<u32>) -> bool,
+) -> (Option<u32>, UnicastIfOutcome) {
+    if applied == want {
+        return (applied, UnicastIfOutcome::Unchanged);
+    }
+    match (applied, want) {
+        (Some(old), Some(idx)) => {
+            if set(Some(idx)) {
+                (Some(idx), UnicastIfOutcome::Applied)
+            } else if set(None) {
+                (None, UnicastIfOutcome::ApplyFailedUnpinned)
+            } else {
+                (Some(old), UnicastIfOutcome::ApplyFailedStillPinned)
+            }
+        }
+        (None, Some(idx)) => {
+            if set(Some(idx)) {
+                (Some(idx), UnicastIfOutcome::Applied)
+            } else {
+                (None, UnicastIfOutcome::ApplyFailedSystemRoute)
+            }
+        }
+        (Some(old), None) => {
+            if set(None) {
+                (None, UnicastIfOutcome::Cleared)
+            } else {
+                (Some(old), UnicastIfOutcome::ClearFailedStillPinned)
+            }
+        }
+        (None, None) => (None, UnicastIfOutcome::Unchanged),
+    }
+}
+
+/// 原始 `setsockopt(IP_UNICAST_IF)`：`Some(idx)` 按网络字节序钉出口，`None` 写 0 解钉。
+fn set_unicast_if_raw(raw: SOCKET, ifindex: Option<u32>) -> bool {
+    let value = ifindex.map(u32::to_be).unwrap_or(0);
+    let rc = unsafe { setsockopt(raw, IPPROTO_IP.0, IP_UNICAST_IF, Some(&value.to_ne_bytes())) };
+    rc == 0
+}
+
+/// 仅真实成功切换/解钉（`Applied`/`Cleared`）才清零失败日志限频 gate。
+///
+/// `Unchanged` 表示期望出口与当前一致、未调用 `setsockopt`，不是成功切换：
+/// 若也清零，多网卡交替请求（失败→Unchanged→失败）会让失败日志突破 1 次/秒。
+fn pin_outcome_resets_log(outcome: UnicastIfOutcome) -> bool {
+    matches!(
+        outcome,
+        UnicastIfOutcome::Applied | UnicastIfOutcome::Cleared
+    )
+}
+
+/// 每秒最多放行一条日志（与 `Session::should_log_control_reject` 同口径）。
+fn should_log_limited(gate: &mut Option<Instant>, now: Instant) -> bool {
+    if gate.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1)) {
+        *gate = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
 /// 发现监听 socket 的薄封装。
 ///
 /// 历史实现直接 `send_to(src)` 由系统路由表选出口：多网卡、虚拟网卡、全局 TUN
 /// 下回复可能被路由到错误的网卡或带错误源地址。这里在接收侧开启 `IP_PKTINFO`
 /// 记录请求到达的网卡索引，回复时用 `IP_UNICAST_IF` 把出口钉回同一网卡，源地址
-/// 由系统从该网卡选择。任何一步失败都回退到原始收发行为，不影响发现可用性。
+/// 由系统从该网卡选择。设置/解钉失败时尽力回退系统路由并限频记录（无法解钉
+/// 时保留旧钉），不影响发现可用性。
 struct DiscoverySocket {
     socket: UdpSocket,
     /// 通过 `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER)` 取得的 `WSARecvMsg`。
     recv_msg: Option<WsaRecvMsgFn>,
     /// 当前已应用的 `IP_UNICAST_IF`（None 表示未指定/已复位）。
     applied_unicast_if: Option<u32>,
-    pin_failed_logged: bool,
+    /// 出口设置/解钉失败日志限频（1 次/秒；仅成功切换/解钉
+    /// `Applied`/`Cleared` 后清零，`Unchanged` 保留原 gate）。
+    pin_fail_log: Option<Instant>,
+    /// 发现回复最终发送失败日志限频（1 次/秒）。
+    send_fail_log: Option<Instant>,
 }
 
 impl DiscoverySocket {
@@ -137,7 +233,8 @@ impl DiscoverySocket {
             socket,
             recv_msg: None,
             applied_unicast_if: None,
-            pin_failed_logged: false,
+            pin_fail_log: None,
+            send_fail_log: None,
         };
         this.enable_pktinfo();
         this
@@ -239,54 +336,104 @@ impl DiscoverySocket {
         Ok((received as usize, src, ifindex))
     }
 
-    /// 设置/复位出口网卡。`IP_UNICAST_IF` 取值按网络字节序。
-    fn apply_unicast_if(&mut self, ifindex: Option<u32>) -> bool {
-        if self.applied_unicast_if == ifindex {
-            return true;
-        }
-        let value = ifindex.map(u32::to_be).unwrap_or(0);
-        let rc = unsafe {
-            setsockopt(
-                self.raw_socket(),
-                IPPROTO_IP.0,
-                IP_UNICAST_IF,
-                Some(&value.to_ne_bytes()),
-            )
-        };
-        if rc != 0 {
-            if !self.pin_failed_logged {
-                self.pin_failed_logged = true;
-                logf!(
-                    "[Discovery] 设置 IP_UNICAST_IF 失败（{}），回退系统路由回复",
-                    wsa_last_error()
-                );
+    /// 将 `IP_UNICAST_IF` 调整到期望出口并维护 `applied_unicast_if`。
+    ///
+    /// 失败回退语义由 [`reconcile_unicast_if`] 决定：钉定失败时尝试解钉旧出口
+    /// 走系统路由；解钉也失败则保留旧状态并限频记录（回复仍会被钉在旧接口）。
+    fn reconcile_unicast_if(&mut self, want: Option<u32>) -> UnicastIfOutcome {
+        let raw = self.raw_socket();
+        let mut errors: Vec<io::Error> = Vec::new();
+        let (new_state, outcome) = reconcile_unicast_if(self.applied_unicast_if, want, |target| {
+            if set_unicast_if_raw(raw, target) {
+                true
+            } else {
+                errors.push(wsa_last_error());
+                false
             }
-            return false;
+        });
+        let old_state = self.applied_unicast_if;
+        self.applied_unicast_if = new_state;
+        let now = Instant::now();
+        let err_text = |idx: usize| {
+            errors
+                .get(idx)
+                .map_or_else(|| "未知错误".to_string(), |e| e.to_string())
+        };
+        if pin_outcome_resets_log(outcome) {
+            // 成功切换/解钉后允许下次失败立即记录；Unchanged 未调用 setsockopt，
+            // 不清零 gate，避免多网卡交替请求时失败日志突破限频。
+            self.pin_fail_log = None;
         }
-        self.applied_unicast_if = ifindex;
-        true
+        match outcome {
+            UnicastIfOutcome::Unchanged | UnicastIfOutcome::Applied | UnicastIfOutcome::Cleared => {
+            }
+            UnicastIfOutcome::ApplyFailedSystemRoute => {
+                if should_log_limited(&mut self.pin_fail_log, now) {
+                    logf!(
+                        "[Discovery] 设置 IP_UNICAST_IF 失败（{}），回退系统路由回复",
+                        err_text(0)
+                    );
+                }
+            }
+            UnicastIfOutcome::ApplyFailedUnpinned => {
+                if should_log_limited(&mut self.pin_fail_log, now) {
+                    logf!(
+                        "[Discovery] 设置 IP_UNICAST_IF 失败（{}），已解钉旧出口并回退系统路由回复",
+                        err_text(0)
+                    );
+                }
+            }
+            UnicastIfOutcome::ApplyFailedStillPinned => {
+                if should_log_limited(&mut self.pin_fail_log, now) {
+                    logf!(
+                        "[Discovery] 设置 IP_UNICAST_IF 失败（{}）且解钉旧出口失败（{}），回复仍经旧接口 {:?} 发送",
+                        err_text(0),
+                        err_text(1),
+                        old_state
+                    );
+                }
+            }
+            UnicastIfOutcome::ClearFailedStillPinned => {
+                if should_log_limited(&mut self.pin_fail_log, now) {
+                    logf!(
+                        "[Discovery] 解钉 IP_UNICAST_IF 失败（{}），回复仍经旧接口 {:?} 发送",
+                        err_text(0),
+                        old_state
+                    );
+                }
+            }
+        }
+        outcome
     }
 
-    /// 发送回复：优先钉在请求到达的网卡上；设置失败或发送失败时回退默认路由。
+    /// 发送回复：优先钉在请求到达的网卡上；设置失败先解钉回系统路由。
+    ///
+    /// 发送因钉死失败时解钉重试一次（走系统路由）；最终发送错误限频记录后
+    /// 仍返回给调用方。
     fn send_to_pinned(
         &mut self,
         buf: &[u8],
         dest: SocketAddr,
         ifindex: Option<u32>,
     ) -> io::Result<usize> {
-        if let Some(idx) = ifindex {
-            self.apply_unicast_if(Some(idx));
-        } else if self.applied_unicast_if.is_some() {
-            self.apply_unicast_if(None);
-        }
-        match self.socket.send_to(buf, dest) {
+        // 期望出口与当前一致时不调用 setsockopt；否则按失败回退规则调整/解钉。
+        self.reconcile_unicast_if(ifindex);
+        let result = match self.socket.send_to(buf, dest) {
             Ok(n) => Ok(n),
-            Err(e) if self.applied_unicast_if.is_some() => {
-                let _ = self.apply_unicast_if(None);
-                self.socket.send_to(buf, dest).or(Err(e))
+            Err(_) if self.applied_unicast_if.is_some() => {
+                // 仍钉在某个接口时发送失败：解钉后走系统路由重试一次。
+                self.reconcile_unicast_if(None);
+                self.socket.send_to(buf, dest)
             }
             Err(e) => Err(e),
+        };
+        if let Err(e) = &result {
+            let now = Instant::now();
+            if should_log_limited(&mut self.send_fail_log, now) {
+                logf!("[Discovery] 向 {dest} 发送发现回复失败：{e}");
+            }
         }
+        result
     }
 }
 
@@ -303,6 +450,7 @@ fn send_discover_reply(
     if let Some(total) =
         protocol::build_control_to(buf, 0, protocol::TYPE_DISCOVER_REPLY, device_id, &payload)
     {
+        // 最终发送失败由 `send_to_pinned` 内部限频记录日志。
         let _ = socket.send_to_pinned(&buf[..total], dest, ifindex);
     }
 }
@@ -464,25 +612,65 @@ fn audio_state_outcome(
     }
 }
 
+/// 精确 CAS 失败后按最新 `(代次, 状态)` 的下一步动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleAfterCas {
+    /// 直接以该结果结束 `settle_audio_state`（`None` 表示继续接收）。
+    Return(Option<&'static str>),
+    /// 最新仍是同代次 `Pending`（精确 CAS 失败后理论上不可达），重试一轮。
+    Retry,
+}
+
+/// 精确代次 CAS 失败后的判定（纯函数，便于单测）。
+///
+/// - 最新是**更新代次**的 `Pending`：新启动刚开始初始化，不得替它判超时，
+///   返回 `None`，由新代次自己的启动流程/超时收尾判定；
+/// - 其余按最新状态判定：`Ready`→`None`，失败态→对应错误 key；
+/// - 同代次 `Pending` 仅作防御性重试（精确 CAS 失败说明打包值已变化）。
+fn settle_after_failed_cas(
+    observed_gen: u64,
+    latest_gen: u64,
+    latest_state: AudioInitState,
+) -> SettleAfterCas {
+    if latest_gen != observed_gen && latest_state == AudioInitState::Pending {
+        return SettleAfterCas::Return(None);
+    }
+    match audio_state_outcome(latest_state) {
+        Ok(()) => SettleAfterCas::Return(None),
+        Err((key, None)) => SettleAfterCas::Return(Some(key)),
+        Err((_, Some(_))) => SettleAfterCas::Retry,
+    }
+}
+
 /// 等待结束后按最新状态决定接收流去留。
 ///
 /// 返回 `Some(key)` 表示应发送 `EngineError`（并结束接收流）；`None` 表示
-/// 音频已就绪，继续接收循环。3 s 仍 `Pending` 时用原子 CAS 落为
-/// `DeviceFailed`：读取与写入之间初始化线程可能已写入 `Ready`，无条件
-/// 覆盖会把就绪状态改回失败——触发 EngineError 且下次 Start 再起一个解码
-/// 线程，形成两个解码线程。CAS 失败说明状态已被改写，按最新状态重新判定
-/// （`Ready` 必须继续运行，不得报错结束）。
+/// 音频已就绪，继续接收循环。3 s 仍 `Pending` 时对**读到的那个代次**用
+/// 精确 CAS（[`Session::fail_audio_if_pending_gen`]）落为 `DeviceFailed`：
+/// 读取与写入之间初始化线程可能已写入 `Ready`，无条件覆盖会把就绪状态改回
+/// 失败——触发 EngineError 且下次 Start 再起一个解码线程，形成两个解码线程；
+/// 也可能已有更新代次开启（仍 `Pending`），按当前代次重试 CAS 会误杀新代次。
+/// CAS 失败说明该代次已非 `Pending` 或代次已变化，重读最新状态判定：`Ready`
+/// 必须继续运行，失败态报对应错误，更新代次的 `Pending` 交给新启动流程，
+/// 不替它超时（返回 `None`）。代次打包进同一原子量，旧代次 worker 的写入
+/// 不会误伤新代次。
 fn settle_audio_state(session: &Session) -> Option<&'static str> {
     loop {
-        match audio_state_outcome(session.audio_state()) {
+        let (generation, state) = session.audio_state_with_gen();
+        match audio_state_outcome(state) {
             Ok(()) => return None,
             Err((key, Some(_))) => {
-                if session.fail_audio_if_pending() {
+                if session.fail_audio_if_pending_gen(generation) {
                     logf!("[Net] 音频初始化超时，已置为 DeviceFailed 以便下次启动重建");
                     return Some(key);
                 }
-                // CAS 失败：初始化线程已写入新状态（Ready/失败/重新 Pending），
-                // 回到循环顶部按最新状态处理，绝不覆盖。
+                // 精确 CAS 失败：该代次状态已被改写（Ready/失败）或已有更新
+                // 代次开启；重读最新状态按规则判定，绝不覆盖。
+                let (latest_gen, latest_state) = session.audio_state_with_gen();
+                match settle_after_failed_cas(generation, latest_gen, latest_state) {
+                    SettleAfterCas::Return(result) => return result,
+                    SettleAfterCas::Retry => continue,
+                }
             }
             Err((key, None)) => return Some(key),
         }
@@ -492,6 +680,18 @@ fn settle_audio_state(session: &Session) -> Option<&'static str> {
 /// 解码线程只在包被接纳或发生空闲重同步时唤醒；被丢弃的 RTP 不唤醒。
 fn should_wake_decoder(accepted: bool, reset: bool) -> bool {
     accepted || reset
+}
+
+/// 统计窗口码率（kbps）：字节数 × 8 / 窗口秒数 / 1000。
+///
+/// 窗口时长为 0 或负（时钟异常）时返回 0，避免除零产生 inf/NaN 污染 UI。
+fn bitrate_kbps(byte_count: u64, elapsed: Duration) -> f32 {
+    let seconds = elapsed.as_secs_f32();
+    if seconds <= 0.0 {
+        0.0
+    } else {
+        byte_count as f32 * 8.0 / seconds / 1000.0
+    }
 }
 
 /// `iced::Subscription::run_with` 要求数据可 `Hash`，但 `Session` 本身不实现
@@ -581,7 +781,12 @@ pub(crate) fn udp_receiver_stream(
                 logf!("[Net] 接收缓冲设置失败（{e}），继续使用系统默认值");
             }
 
-            // 等待音频初始化完成（最多 3 秒；冷启动时音频服务可能较慢）
+            // 等待音频初始化完成（最多 3 秒；冷启动时音频服务可能较慢）。
+            // 状态与代次打包在同一原子量：等待期间若新一代 init_audio_worker
+            // 开启（重新进入 Pending），仍受同一 60×50 ms 有界等待约束；超时
+            // 收尾的 fail_audio_if_pending_gen 只把读到的那个代次的 Pending 落为
+            // DeviceFailed（精确 CAS，不误杀新代次），旧 worker 的迟到写入会因
+            // 代次过期被拒绝。
             let mut retries = 60;
             while session.audio_state() == AudioInitState::Pending && retries > 0 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -611,6 +816,11 @@ pub(crate) fn udp_receiver_stream(
                 if last_liveness.elapsed() >= Duration::from_millis(100) {
                     last_liveness = Instant::now();
                     if session.check_peer_timeout() {
+                        // 超时释放绑定后本窗口已无有效会话：清零字节计数，使紧随
+                        // 其后的 `StatusUpdate` 推送 0 kbps，而不是残留断连前最后
+                        // 半秒的码率（UI 收到 Disconnected 清掉码率后会被非零值
+                        // 写回）。此后窗口内到达的 RTP 因已无绑定会被丢弃，不计字节。
+                        byte_count = 0;
                         // Disconnected 每次断连只发一次（check_peer_timeout 触发
                         // reset_to_ready 后续 tick 直接 false），不能无脑丢：先试
                         // 非阻塞投递，通道真满（UI 落后 ≥64 条）才阻塞等待。
@@ -673,8 +883,7 @@ pub(crate) fn udp_receiver_stream(
                 // 控制包、丢弃 RTP、无绑定等）；否则无 RTP 或仅有丢弃包时 UI
                 // 码率/电平会永久停在旧值。
                 if last_stats.elapsed() > Duration::from_millis(500) {
-                    let elapsed = last_stats.elapsed().as_secs_f32();
-                    let kbps = (byte_count * 8) as f32 / elapsed / 1000.0;
+                    let kbps = bitrate_kbps(byte_count, last_stats.elapsed());
                     let level_db = f32::from_bits(AUDIO_LEVEL_DB.load(Ordering::Relaxed));
                     // 半秒统计窗口结束：窗口字节数无条件归零（没有 RTP 时下个窗口
                     // 从 0 重新累计，DTX 静音也走这里；包计数不需要单独保存，
@@ -750,9 +959,11 @@ fn process_rtp_datagram(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_UDP_DATAGRAM, UdpRecvErrorKind, audio_state_outcome, classify_udp_recv_error,
-        cmsg_data_offset, format_listen_addr, parse_ipv4_source, parse_pktinfo_ifindex,
-        rtp_activity_at, settle_audio_state, should_wake_decoder,
+        MAX_UDP_DATAGRAM, SettleAfterCas, UdpRecvErrorKind, UnicastIfOutcome, audio_state_outcome,
+        bitrate_kbps, classify_udp_recv_error, cmsg_data_offset, format_listen_addr,
+        parse_ipv4_source, parse_pktinfo_ifindex, pin_outcome_resets_log, reconcile_unicast_if,
+        rtp_activity_at, settle_after_failed_cas, settle_audio_state, should_log_limited,
+        should_wake_decoder,
     };
     use crate::session::{AudioInitState, DISCOVERY_GLOBAL_REPLIES_PER_SEC, Session, TokenBucket};
     use std::io;
@@ -863,6 +1074,198 @@ mod tests {
         session.set_audio_state(AudioInitState::DecoderFailed);
         assert_eq!(settle_audio_state(&session), Some("engine.decoder_failed"));
         assert_eq!(session.audio_state(), AudioInitState::DecoderFailed);
+    }
+
+    /// 精确 CAS 失败后的判定：更新代次的 Pending 属于新启动流程，不得替它
+    /// 超时；Ready（同代次或更新代次）继续运行；失败态按最新状态返回 key。
+    #[test]
+    fn settle_after_failed_cas_never_times_out_new_generation_pending() {
+        assert_eq!(
+            settle_after_failed_cas(1, 2, AudioInitState::Pending),
+            SettleAfterCas::Return(None),
+            "更新代次 Pending 不得被旧代次超时收尾误杀"
+        );
+        assert_eq!(
+            settle_after_failed_cas(1, 1, AudioInitState::Ready),
+            SettleAfterCas::Return(None)
+        );
+        assert_eq!(
+            settle_after_failed_cas(1, 2, AudioInitState::Ready),
+            SettleAfterCas::Return(None)
+        );
+        assert_eq!(
+            settle_after_failed_cas(1, 1, AudioInitState::DeviceFailed),
+            SettleAfterCas::Return(Some("engine.device_failed"))
+        );
+        assert_eq!(
+            settle_after_failed_cas(1, 1, AudioInitState::DecoderFailed),
+            SettleAfterCas::Return(Some("engine.decoder_failed"))
+        );
+        assert_eq!(
+            settle_after_failed_cas(1, 2, AudioInitState::DeviceFailed),
+            SettleAfterCas::Return(Some("engine.device_failed"))
+        );
+        // 同代次 Pending 在精确 CAS 失败后理论不可达，仅作防御性重试
+        assert_eq!(
+            settle_after_failed_cas(1, 1, AudioInitState::Pending),
+            SettleAfterCas::Retry
+        );
+    }
+
+    /// 出口钉定/解钉状态机表测试：覆盖 (applied=None/Some(A)) ×
+    /// (want=None/Some(A)/Some(B)) × setter 成功/失败；钉定失败必须先尝试
+    /// 解钉旧出口，解钉失败才保留旧状态。
+    #[test]
+    fn unicast_if_reconcile_fallback_table() {
+        const A: u32 = 7;
+        const B: u32 = 9;
+
+        // 按调用次序决定每次 setsockopt 是否失败，并记录实际设置的出口
+        fn run(
+            applied: Option<u32>,
+            want: Option<u32>,
+            fail_first: bool,
+            fail_second: bool,
+        ) -> (Option<u32>, UnicastIfOutcome, Vec<Option<u32>>) {
+            let mut calls = Vec::new();
+            let mut used_first = false;
+            let (state, outcome) = reconcile_unicast_if(applied, want, |target| {
+                calls.push(target);
+                let fail = if used_first { fail_second } else { fail_first };
+                used_first = true;
+                !fail
+            });
+            (state, outcome, calls)
+        }
+
+        // 期望与当前一致：不调用 setsockopt
+        assert_eq!(
+            run(None, None, false, false),
+            (None, UnicastIfOutcome::Unchanged, vec![])
+        );
+        assert_eq!(
+            run(Some(A), Some(A), false, false),
+            (Some(A), UnicastIfOutcome::Unchanged, vec![])
+        );
+
+        // 无旧钉：钉定成功/失败；失败后状态仍 None，发送走系统路由
+        assert_eq!(
+            run(None, Some(A), false, false),
+            (Some(A), UnicastIfOutcome::Applied, vec![Some(A)])
+        );
+        assert_eq!(
+            run(None, Some(A), true, false),
+            (
+                None,
+                UnicastIfOutcome::ApplyFailedSystemRoute,
+                vec![Some(A)]
+            )
+        );
+
+        // 换接口成功
+        assert_eq!(
+            run(Some(A), Some(B), false, false),
+            (Some(B), UnicastIfOutcome::Applied, vec![Some(B)])
+        );
+
+        // 换接口失败：立即尝试解钉旧出口；解钉成功状态归 None，
+        // 解钉也失败则保留旧钉 A（后续发送仍会经旧接口）
+        assert_eq!(
+            run(Some(A), Some(B), true, false),
+            (
+                None,
+                UnicastIfOutcome::ApplyFailedUnpinned,
+                vec![Some(B), None]
+            )
+        );
+        assert_eq!(
+            run(Some(A), Some(B), true, true),
+            (
+                Some(A),
+                UnicastIfOutcome::ApplyFailedStillPinned,
+                vec![Some(B), None]
+            )
+        );
+
+        // 期望无钉：解钉成功/失败
+        assert_eq!(
+            run(Some(A), None, false, false),
+            (None, UnicastIfOutcome::Cleared, vec![None])
+        );
+        assert_eq!(
+            run(Some(A), None, true, false),
+            (
+                Some(A),
+                UnicastIfOutcome::ClearFailedStillPinned,
+                vec![None]
+            )
+        );
+    }
+
+    #[test]
+    fn limited_log_gate_allows_once_per_second() {
+        let t0 = Instant::now();
+        let mut gate = None;
+        assert!(should_log_limited(&mut gate, t0));
+        assert!(!should_log_limited(
+            &mut gate,
+            t0 + Duration::from_millis(999)
+        ));
+        assert!(should_log_limited(&mut gate, t0 + Duration::from_secs(1)));
+        assert!(!should_log_limited(
+            &mut gate,
+            t0 + Duration::from_millis(1500)
+        ));
+    }
+
+    /// `pin_fail_log` 只在真实成功切换/解钉（Applied/Cleared）后清零；
+    /// Unchanged（未调用 setsockopt）与其他失败结果都保留 gate，避免多网卡
+    /// 交替请求时失败日志突破 1 次/秒限频。
+    #[test]
+    fn pin_outcome_only_resets_log_gate_on_applied_or_cleared() {
+        assert!(!pin_outcome_resets_log(UnicastIfOutcome::Unchanged));
+        assert!(pin_outcome_resets_log(UnicastIfOutcome::Applied));
+        assert!(pin_outcome_resets_log(UnicastIfOutcome::Cleared));
+        assert!(!pin_outcome_resets_log(
+            UnicastIfOutcome::ApplyFailedSystemRoute
+        ));
+        assert!(!pin_outcome_resets_log(
+            UnicastIfOutcome::ApplyFailedUnpinned
+        ));
+        assert!(!pin_outcome_resets_log(
+            UnicastIfOutcome::ApplyFailedStillPinned
+        ));
+        assert!(!pin_outcome_resets_log(
+            UnicastIfOutcome::ClearFailedStillPinned
+        ));
+
+        let t0 = Instant::now();
+        let mut gate = None;
+        assert!(should_log_limited(&mut gate, t0));
+        // Unchanged 不清零：100 ms 后再次失败仍被限频
+        if pin_outcome_resets_log(UnicastIfOutcome::Unchanged) {
+            gate = None;
+        }
+        assert!(!should_log_limited(
+            &mut gate,
+            t0 + Duration::from_millis(100)
+        ));
+        // Applied 清零：允许立即记录下一次失败
+        if pin_outcome_resets_log(UnicastIfOutcome::Applied) {
+            gate = None;
+        }
+        assert!(should_log_limited(
+            &mut gate,
+            t0 + Duration::from_millis(100)
+        ));
+    }
+
+    /// 码率计算：零字节（含对端超时清零后）必须得 0；窗口为 0 不产生 inf/NaN。
+    #[test]
+    fn bitrate_kbps_is_zero_after_timeout_reset_and_for_zero_window() {
+        assert!((bitrate_kbps(12_500, Duration::from_millis(500)) - 200.0).abs() < 1e-3);
+        assert_eq!(bitrate_kbps(0, Duration::from_millis(500)), 0.0);
+        assert_eq!(bitrate_kbps(12_500, Duration::ZERO), 0.0);
     }
 
     #[test]
