@@ -63,6 +63,8 @@ error.auto_start_write = スタートアップのレジストリ値を書き込�
 error.auto_start_delete = スタートアップのレジストリ値を削除できませんでした: {err}
 error.firewall_cmd = ファイアウォールコマンドの実行に失敗しました: {err}
 error.firewall_timeout = ファイアウォール操作が {secs} 秒でタイムアウトしたため終了しました
+error.firewall_lock_timeout = ファイアウォール操作のロック待ちが {secs} 秒でタイムアウトしました。再試行してください
+error.firewall_verify_detail = 完全一致のルールが 1 件だけ存在することを確認できませんでした
 error.firewall_rule_detail = ファイアウォール規則の追加に失敗しました（管理者権限が必要です）: {detail}
 
 menu.expected_latency = 目標遅延

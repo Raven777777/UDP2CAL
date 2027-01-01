@@ -63,6 +63,8 @@ error.auto_start_write = 写入自启注册表失败（可能被杀毒软件拦�
 error.auto_start_delete = 删除自启注册表失败: {err}
 error.firewall_cmd = 防火墙命令执行失败: {err}
 error.firewall_timeout = 防火墙操作超时（{secs} 秒），已终止
+error.firewall_lock_timeout = 等待防火墙操作锁超时（{secs} 秒），请稍后重试
+error.firewall_verify_detail = 复核未确认存在恰好一条完全匹配规则
 error.firewall_rule_detail = 防火墙规则添加失败（需要管理员权限）: {detail}
 
 menu.expected_latency = 预期延迟

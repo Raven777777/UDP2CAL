@@ -63,6 +63,8 @@ error.auto_start_write = Failed to write the startup registry value (possibly bl
 error.auto_start_delete = Failed to delete the startup registry value: {err}
 error.firewall_cmd = Failed to run the firewall command: {err}
 error.firewall_timeout = Firewall operation timed out after {secs}s; the process was terminated
+error.firewall_lock_timeout = Timed out waiting for the firewall operation lock after {secs}s. Please try again
+error.firewall_verify_detail = Verification did not confirm exactly one fully matching rule
 error.firewall_rule_detail = Failed to add the firewall rule (administrator required): {detail}
 
 menu.expected_latency = Expected latency

@@ -318,7 +318,10 @@ fn run_startup_firewall(
         }
         logf!("[Firewall] 启动规则任务等待防火墙锁超时（端口 {port}）");
         let secs = FIREWALL_LOCK_WAIT.as_secs().to_string();
-        return Some(Err(i18n::tf("error.firewall_timeout", &[("secs", &secs)])));
+        return Some(Err(i18n::tf(
+            "error.firewall_lock_timeout",
+            &[("secs", &secs)],
+        )));
     };
     if !gate.is_current(generation, expected_port) {
         logf!("[Firewall] 启动规则任务持锁后已过期（端口 {port}），跳过");
