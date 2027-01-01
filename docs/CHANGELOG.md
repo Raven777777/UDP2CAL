@@ -7,6 +7,18 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-02 · Windows 端逐文件审计（audio）
+
+- `windows/src/audio.rs`：输出流初始化与回收有界化——`AUDIO_INIT_TIMEOUT = 2500 ms`：`build_stream` 接收 `timeout: Option<Duration>` 并把 `Some(remaining)` 传给 `build_output_stream`，`udp2cal-audio` 初始化线程对 `[BufferSize::Fixed, BufferSize::Default]` 两次尝试共用同一 2.5 s 预算（记录 `started`，每轮以 `AUDIO_INIT_TIMEOUT.saturating_sub(started.elapsed())` 为剩余；剩余为 0 直接以初始化超时失败），外层 `recv_timeout` 复用同一常量；每次尝试构建前与 `stream.play()` 前检查 `cancel`，已取消直接返回（不发送 Ok/Err、不 play，已构建流自然 drop）；`Drop for AudioWriter` 改用 `join_thread_bounded(handle, AUDIO_INIT_TIMEOUT, AUDIO_JOIN_POLL=5 ms)`（轮询 `is_finished`，超时 drop detach 并经 `defer_logf!` 记录 `[Audio] 旧输出流线程未在有界等待内退出，已分离`），不再无界 `join`；重建路径旧 `AudioWriter` 置旧 cancel 不影响新线程。
+- `windows/src/audio.rs`：设备时钟采样改为“本批写入后累计帧 ↔ 写入后时刻”成对口径——新增 `post_write_clock_ns(playback_ns, need_frames, device_rate)`（`need_frames as u128 * 1_000_000_000 / device_rate.max(1) as u128` 整数换算并饱和到 u64），回调发布 `(total, post_write_clock_ns(clock_ns_value, need_frames, device_rate))`；更新 `device_clock_frames`/`device_clock_ns`/`device_clock_sample`/`device_latency_us` 注释。
+- `windows/src/audio.rs`：`Ring::len()` 读取顺序改为 `tail1 → head → pending(flush_to) → tail2`（`tail1 != tail2` 重读），`apply_pending_flush()` 改为 load target → 经 `flushed_tail` 推进 tail（单调不拉回）→ `clear_flush_flag` CAS 清 `FLUSH_NONE`（期间生产者投递新请求时 CAS 失败保留新请求，不覆盖）；新增确定性单测覆盖中间态水位与新请求不被吞。
+- `windows/src/audio.rs`：`read_clock_sample` 在字段 Relaxed 读取之后、第二次 `seq.load(SeqCst)` 之前加 `fence(Ordering::Acquire)`（标准 seqlock 读侧，防 ARM64 弱内存序把字段读重排到校验之后）。
+- `windows/src/audio.rs`：VB-Cable 设备枚举 panic 隔离——新增 `catch_device_panic`（`catch_unwind` + `AssertUnwindSafe`）、`find_vb_cable_device_inner`/`find_vb_cable_device_guarded`（panic → None，解码线程经 `defer_logf!` 记录后回退默认设备）；`detect_vb_cable`（UI 线程）panic 经 `logf!` 记录并返回 false；`start_audio` 开头设备查找/配置选择整体包一层 `catch_device_panic`，默认设备或配置 panic 映射为 `Err("音频设备枚举异常")` 并 `defer_logf!` 记录，不再击穿调用方线程。
+- `windows/src/audio.rs`：注释漂移修正——`device_latency_us` 标明本批写入后口径、`device_clock_*` 标明本批写入后帧+写入后时刻、`StreamShared` 字段数改为 10、启动流前注释改为 `played_frames` 每回调按 `need_frames` 前移（欠载静音同样计入播放头）、`write()` 注明返回值当前调用方未使用、模块头改为常规水位只靠比率且满环 `push_latest` 丢旧与阶跃吸收属防御/会话层机制；`push_latest`/`dropped`/`flush_on_full` 注明为防御路径（`DECODE_LIMIT_MS` 门控下正常播放不可达，正常统计应为 0）。
+- 测试：`windows/src/audio.rs` 新增 7 项——`join_thread_bounded_joins_parked_thread_after_unpark`、`join_thread_bounded_times_out_without_blocking`、`len_reads_post_flush_watermark_before_flag_cleared`、`apply_flush_does_not_swallow_newer_request`、`post_write_clock_ns_adds_batch_duration_and_saturates`、`clock_sample_post_write_slope_stays_constant_with_variable_batches`（恒定 48 kHz、首块 1920 后 480/960 交替，新口径斜率精确 48 kHz、旧口径明显偏离）、`catch_device_panic_returns_some_and_isolates_panics`。
+- 文档同步：`docs/ARCHITECTURE.md` 回调线程归属改为 `cpal_wasapi_out`（`udp2cal-audio` 仅构建/持有流后 park、有界回收），写入后时钟采样/初始化与 panic 隔离行、flush 顺序与满环防御说明、并发原语表；`docs/PERF_PROFILE.md` 补充线程归属说明；`docs/FEATURES.md` 同步 VB-Cable 检测回退、10 ms 缓冲回退与初始化有界等待；`docs/BUGFIX.md` 追加审计表第 10 行并更新验证数字与未覆盖项。
+- 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets` 通过、`cargo clippy --offline --all-targets` 0 警告；`cargo test --offline` 通过（233 单测 + 2 集成，0 失败，连续 2 次一致；含新增 7 项 audio 单测）。`protocol` 未改，`cargo test --offline` 132 单测通过。真实 WASAPI 初始化/驱动挂起取消窗口、`Drop` 真实流线程超时分离、VB-Cable 真实枚举 panic 与 ARM64 弱内存序未在单测中实跑（VB-Cable 枚举仍为同步无超时，驱动/音频服务挂起时仍可能阻塞），仅静态复核 + 有界 join/flush 顺序/写入后时钟斜率/panic 隔离单测覆盖。
+
 ### 2027-01-02 · Windows 端逐文件审计（firewall）
 
 - `windows/src/firewall.rs`：移除 `program=`/`service=` 参数的内嵌双引号（改 `program=C:\My App\app.exe` 形式，由 `Command::args` 按 MSVC 规则自动加引号），修复含空格路径（`C:\Program Files\...`、含空格用户名）添加与回滚必被 netsh 判值无效的问题。

@@ -75,6 +75,7 @@ taskkill /IM udp2cal.exe /F              # 结束应用，samply 随之处理 ET
   网络抖动 / 时钟对齐 / 缓冲策略，不在算力（与 pktmon 实测 p99 14.7 ms、
   水位富余的结论一致，见 LATENCY_CALIBRATION.md）。
 - WASAPI 事件驱动正常，无轮询空转。
+- cpal 输出回调运行在 `cpal_wasapi_out` 线程；`udp2cal-audio` 线程只负责构建并持有输出流，就绪后 park（取消时 drop 流），不参与回调。
 
 ---
 
