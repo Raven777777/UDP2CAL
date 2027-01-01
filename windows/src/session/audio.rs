@@ -9,9 +9,9 @@ use crate::diag::{
     AUDIO_LEVEL_DB, DRIFT_ADJUST_BITS, DecodeSnapshot, FEC_FRAMES, LATENCY_MS, StepEvent,
     has_pending_step_event, publish_decode_snapshot, publish_step_event,
 };
-use crate::logf;
 use crate::power;
 use crate::protocol;
+use crate::{defer_logf, logf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -207,7 +207,7 @@ impl DecodeCtx {
         let dec = match decoder::OpusDecoder::new() {
             Ok(d) => d,
             Err(e) => {
-                logf!("[Audio] Opus 解码器初始化失败: {e:?}");
+                defer_logf!("[Audio] Opus 解码器初始化失败: {e:?}");
                 session.set_audio_state(AudioInitState::DecoderFailed);
                 return None;
             }
@@ -215,14 +215,14 @@ impl DecodeCtx {
         let aw = match audio::start_audio(stats.clone()) {
             Ok(a) => a,
             Err(e) => {
-                logf!("[Audio] 初始化失败: {e}");
+                defer_logf!("[Audio] 初始化失败: {e}");
                 session.set_audio_state(AudioInitState::DeviceFailed);
                 return None;
             }
         };
         aw.set_waker(std::thread::current());
         session.set_audio_state(AudioInitState::Ready);
-        logf!(
+        defer_logf!(
             "[Audio] 就绪：输出设备 {} Hz（解码 48 kHz 单声道 / 10 ms），声卡缓冲 {} ms",
             aw.device_rate,
             aw.device_latency_ms()
@@ -343,7 +343,7 @@ impl DecodeCtx {
         if !self.aw.failed() {
             return true;
         }
-        logf!("[Audio] 输出流失效（设备失效/音频服务重启），尝试重建…");
+        defer_logf!("[Audio] 输出流失效（设备失效/音频服务重启），尝试重建…");
         let mut rebuilt = None;
         for (attempt, delay_ms) in [0u64, 500, 1500].into_iter().enumerate() {
             if delay_ms > 0 {
@@ -356,7 +356,7 @@ impl DecodeCtx {
                     break;
                 }
                 Err(e) => {
-                    logf!("[Audio] 重建失败（第 {} 次）: {e}", attempt + 1);
+                    defer_logf!("[Audio] 重建失败（第 {} 次）: {e}", attempt + 1);
                 }
             }
         }
@@ -373,11 +373,11 @@ impl DecodeCtx {
                 // 新流的设备时钟/播放头从 0 重新开始，旧估计器历史必须作废。
                 self.reset_estimators(true);
                 self.session.set_audio_state(AudioInitState::Ready);
-                logf!("[Audio] 输出流已重建（{} Hz）", self.aw.device_rate);
+                defer_logf!("[Audio] 输出流已重建（{} Hz）", self.aw.device_rate);
                 true
             }
             None => {
-                logf!("[Audio] 输出流重建失败；请检查音频设备/服务后重新开始");
+                defer_logf!("[Audio] 输出流重建失败；请检查音频设备/服务后重新开始");
                 self.session.set_audio_state(AudioInitState::DeviceFailed);
                 false
             }

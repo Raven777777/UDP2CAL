@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::w;
 
-use crate::logf;
+use crate::{defer_logf, logf};
 
 /// 进程级电源守卫：保持系统唤醒 + 关闭 EcoQoS 执行速度节流。
 ///
@@ -125,13 +125,13 @@ impl MmcssGuard {
         // SAFETY: 任务名由 w! 生成静态 NUL 结尾 UTF-16；task_index 可写。
         match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) } {
             Ok(handle) => {
-                logf!("[{label}] 已注册 MMCSS Pro Audio（task index {task_index}）");
+                defer_logf!("[{label}] 已注册 MMCSS Pro Audio（task index {task_index}）");
                 Self {
                     handle: Some(handle),
                 }
             }
             Err(e) => {
-                logf!("[{label}] MMCSS 注册失败（{e}），回退到 THREAD_PRIORITY_HIGHEST");
+                defer_logf!("[{label}] MMCSS 注册失败（{e}），回退到 THREAD_PRIORITY_HIGHEST");
                 Self { handle: None }
             }
         }
@@ -159,7 +159,7 @@ pub(crate) fn boost_current_thread(label: &str, role: &str) -> MmcssGuard {
         // SAFETY: GetCurrentThread 返回伪句柄，不转移所有权、无需关闭。
         unsafe {
             if let Err(e) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) {
-                logf!("[{label}] {role}提权失败（{e}），继续用默认优先级");
+                defer_logf!("[{label}] {role}提权失败（{e}），继续用默认优先级");
             }
         }
     }

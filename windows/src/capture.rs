@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 use audiopus::{Application, Bitrate, Channels, SampleRate};
 
 use crate::hires::HiResTimer;
-use crate::logf;
 use crate::power::boost_current_thread;
 use crate::protocol;
 use crate::protocol::resampler::Resampler;
 use crate::protocol::rtp;
+use crate::{defer_logf, logf};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -411,7 +411,7 @@ impl CaptureState {
             self.last_device_check = Instant::now();
             let current = default_render_device_id();
             if endpoint_switch_detected(self.device_id.as_deref(), current.as_deref()) {
-                logf!(
+                defer_logf!(
                     "[Reverse] 默认播放端点已切换（{:?} → {:?}），重建环回捕获",
                     self.device_id,
                     current
@@ -438,12 +438,12 @@ impl CaptureState {
                     self.capture = Some(c);
                     self.device_id = device_id;
                     self.read_errors = 0;
-                    logf!("[Reverse] 环回捕获已就绪（{} Hz）", rate);
+                    defer_logf!("[Reverse] 环回捕获已就绪（{} Hz）", rate);
                 }
                 None => {
                     if self.last_capture_fail_log.elapsed() >= Duration::from_secs(5) {
                         self.last_capture_fail_log = Instant::now();
-                        logf!("[Reverse] 环回捕获初始化失败，500 ms 后重试");
+                        defer_logf!("[Reverse] 环回捕获初始化失败，500 ms 后重试");
                     }
                 }
             }
@@ -495,13 +495,13 @@ impl CaptureState {
             ReadOutcome::Error(code) => {
                 self.read_errors = self.read_errors.saturating_add(1);
                 if self.read_errors == 1 || self.read_errors.is_multiple_of(50) {
-                    logf!(
+                    defer_logf!(
                         "[Reverse] 环回 GetBuffer 失败（hr=0x{code:08X}，连续 {} 次）",
                         self.read_errors
                     );
                 }
                 if self.read_errors >= 3 {
-                    logf!("[Reverse] 环回端点连续失败，重建采集客户端");
+                    defer_logf!("[Reverse] 环回端点连续失败，重建采集客户端");
                     self.capture = None;
                     self.resampler = None;
                     self.read_errors = 0;
@@ -733,7 +733,7 @@ impl FrameSender {
                 Err(e) => {
                     let n = stats.encode_errors.fetch_add(1, Ordering::Relaxed);
                     if n < 3 {
-                        logf!("[Reverse] 编码失败: {e:?}");
+                        defer_logf!("[Reverse] 编码失败: {e:?}");
                     }
                     0
                 }
@@ -791,12 +791,12 @@ impl FrameSender {
                                     e.kind(),
                                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                                 ) {
-                                    logf!(
+                                    defer_logf!(
                                         "[Reverse] 发送超时（{} ms），已计入发送错误（后续同类错误不再打印）",
                                         SEND_TIMEOUT_MS
                                     );
                                 } else {
-                                    logf!("[Reverse] 发送失败（后续同类错误不再打印）: {e}");
+                                    defer_logf!("[Reverse] 发送失败（后续同类错误不再打印）: {e}");
                                 }
                             }
                         }
@@ -944,7 +944,7 @@ impl ReverseSender {
     ) {
         let stats = &shared.stats;
         let _alive_guard = AliveGuard(alive);
-        logf!("[Reverse] 启动反向音频 → {} (ssrc={:#010x})", target, ssrc);
+        defer_logf!("[Reverse] 启动反向音频 → {} (ssrc={:#010x})", target, ssrc);
 
         // SAFETY: 无指针参数；HRESULT 成功（含 S_FALSE）时本线程的 COM 初始化
         // 计数 +1，与下面 ComGuard 里唯一一次 CoUninitialize 严格配对。
@@ -958,7 +958,7 @@ impl ReverseSender {
         ) {
             Ok(e) => e,
             Err(err) => {
-                logf!("[Reverse] Opus 编码器创建失败: {err:?}");
+                defer_logf!("[Reverse] Opus 编码器创建失败: {err:?}");
                 return;
             }
         };
@@ -971,12 +971,12 @@ impl ReverseSender {
         // 体现在端到端延迟上（目标水位只算抖动缓冲 + 播放缓冲）。启动打一次
         // 就够，值是编码器参数的函数，不随码率变。
         match encoder.lookahead() {
-            Ok(samples) => logf!(
+            Ok(samples) => defer_logf!(
                 "[Reverse] Opus lookahead={} 样本（≈{}ms）：这部分延迟不受水位控制",
                 samples,
                 samples / OPUS_SAMPLE_RATE_PER_MS
             ),
-            Err(e) => logf!("[Reverse] 读取 Opus lookahead 失败: {e:?}"),
+            Err(e) => defer_logf!("[Reverse] 读取 Opus lookahead 失败: {e:?}"),
         }
 
         let send_sock = match open_reverse_socket(target) {
@@ -1032,8 +1032,8 @@ impl ReverseSender {
         // 呈锯齿、阶跃吸收被动触发。拿不到高精度定时器就退回原行为（功能不变）。
         let hi_timer = HiResTimer::new();
         match hi_timer.as_ref() {
-            Some(_) => logf!("[Reverse] 发送节拍使用高精度定时器"),
-            None => logf!("[Reverse] 高精度定时器不可用，发送节拍退回毫秒级等待"),
+            Some(_) => defer_logf!("[Reverse] 发送节拍使用高精度定时器"),
+            None => defer_logf!("[Reverse] 高精度定时器不可用，发送节拍退回毫秒级等待"),
         }
 
         let mut cfg_check_at = Instant::now();
@@ -1067,7 +1067,7 @@ impl ReverseSender {
             sender.send_frames(&mut pcm_buf, &mut next_send_at, &mut ctx, stats);
         }
 
-        logf!("[Reverse] 反向音频线程退出");
+        defer_logf!("[Reverse] 反向音频线程退出");
     }
 }
 
@@ -1079,7 +1079,7 @@ fn open_reverse_socket(target: SocketAddr) -> Option<UdpSocket> {
     let send_sock = match bind_reverse_socket(target) {
         Ok(s) => s,
         Err(e) => {
-            logf!("[Reverse] UDP socket 创建失败: {e}");
+            defer_logf!("[Reverse] UDP socket 创建失败: {e}");
             return None;
         }
     };
@@ -1088,7 +1088,7 @@ fn open_reverse_socket(target: SocketAddr) -> Option<UdpSocket> {
     // 既避免拖垮 10 ms 发送节拍，也保证 stop() 的 join 有界（10 + 20 ms）。
     // 超时按发送失败计数，下一帧继续。
     if let Err(e) = send_sock.set_write_timeout(Some(Duration::from_millis(SEND_TIMEOUT_MS))) {
-        logf!("[Reverse] 发送超时设置失败（{e}），继续使用阻塞发送");
+        defer_logf!("[Reverse] 发送超时设置失败（{e}），继续使用阻塞发送");
     }
 
     // ── DSCP EF 标记（A2）──
@@ -1096,8 +1096,8 @@ fn open_reverse_socket(target: SocketAddr) -> Option<UdpSocket> {
     // 失败不影响功能：仅告警，继续用默认优先级发送。
     if target.is_ipv4() {
         match socket2::SockRef::from(&send_sock).set_tos_v4(DSCP_EF_TOS) {
-            Ok(()) => logf!("[Reverse] 发送套接字已标记 DSCP EF（TOS=0xB8）"),
-            Err(e) => logf!(
+            Ok(()) => defer_logf!("[Reverse] 发送套接字已标记 DSCP EF（TOS=0xB8）"),
+            Err(e) => defer_logf!(
                 "[Reverse] DSCP 标记失败（{e}）：需管理员权限或 DisableUserTOSSetting=0；音频仍可正常发送"
             ),
         }
@@ -1111,7 +1111,7 @@ fn open_reverse_socket(target: SocketAddr) -> Option<UdpSocket> {
     // 不会引入排队延迟（发送线程仍是每 10 ms 一包）。
     const SEND_BUFFER_BYTES: usize = 1 << 20;
     if let Err(e) = socket2::SockRef::from(&send_sock).set_send_buffer_size(SEND_BUFFER_BYTES) {
-        logf!("[Reverse] 发送缓冲设置失败（{e}），继续使用系统默认值");
+        defer_logf!("[Reverse] 发送缓冲设置失败（{e}），继续使用系统默认值");
     }
 
     Some(send_sock)
@@ -1708,7 +1708,7 @@ impl LoopbackCapture {
             Some(c) => c,
             None if event.raw().is_some() => {
                 // 个别驱动不接受带 EVENTCALLBACK 的 Initialize：退回超时轮询
-                logf!("[Reverse] 环回端点不支持事件回调初始化，改用 10 ms 超时轮询");
+                defer_logf!("[Reverse] 环回端点不支持事件回调初始化，改用 10 ms 超时轮询");
                 event.clear();
                 unsafe { activate_loopback_client(device, fmt_ptr, dur, false) }?
             }
@@ -1723,7 +1723,7 @@ impl LoopbackCapture {
             // 只清事件句柄继续用该 client，Start() 必返回
             // AUDCLNT_E_EVENTHANDLE_NOT_SET，每 500 ms 重建都会失败。
             // 必须释放该 client，换一个不含 EVENTCALLBACK 的新 client 重新 Initialize。
-            logf!(
+            defer_logf!(
                 "[Reverse] 环回端点 SetEventHandle 失败（hr=0x{:08X}），改用 10 ms 超时轮询",
                 e.code().0
             );
@@ -1736,7 +1736,7 @@ impl LoopbackCapture {
         let format = match format {
             Some(f) => f,
             None => {
-                logf!("[Reverse] 设备混音格式不受支持（需 f32/i16/i32）");
+                defer_logf!("[Reverse] 设备混音格式不受支持（需 f32/i16/i32）");
                 return None;
             }
         };
@@ -1744,7 +1744,7 @@ impl LoopbackCapture {
         let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
             Ok(c) => c,
             Err(e) => {
-                logf!(
+                defer_logf!(
                     "[Reverse] GetService(IAudioCaptureClient) 失败: {}",
                     e.code().0
                 );
@@ -1753,10 +1753,10 @@ impl LoopbackCapture {
         };
         // SAFETY: client 已初始化并注册事件句柄（或轮询模式）。
         if let Err(e) = unsafe { client.Start() } {
-            logf!("[Reverse] IAudioClient::Start 失败: {}", e.code().0);
+            defer_logf!("[Reverse] IAudioClient::Start 失败: {}", e.code().0);
             return None;
         }
-        logf!(
+        defer_logf!(
             "[Reverse] WASAPI 环回已启动（{} 声道 / {:?} / {} Hz / {})",
             format.channels,
             format.kind,

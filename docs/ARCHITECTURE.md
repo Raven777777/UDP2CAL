@@ -50,7 +50,7 @@ udp2cal/
 │  │  ├─ firewall.rs   # 防火墙规则（COM 校验、增删失败回滚与复核）
 │  │  ├─ power.rs      # 电源守卫（SetThreadExecutionState/EcoQoS）+ MMCSS 线程注册
 │  │  ├─ hires.rs      # 高精度可等待定时器（反向发送节拍）
-│  │  ├─ logger.rs     # 日志文件 + 轮转 + panic hook
+│  │  ├─ logger.rs     # 日志文件 + 延迟队列 + 轮转/实例独占锁 + panic hook
 │  │  └─ protocol.rs   # 协议重新导出
 │  ├─ Cargo.toml
 │  ├─ lang/         # 内嵌语言文件（en-US / zh-CN / ja-JP .lang），build.rs 自动扫描
@@ -250,7 +250,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 双击托盘图标 | 恢复并置顶主窗口 |
 | 托盘右键 → 预期延迟 → 80/120/160/200/300 ms | 切换 PC 正向接收目标水位，写注册表并立即生效 |
 | 托盘右键 → 退出 | 退出程序 |
-| 重复启动（第二实例） | 通过命名事件唤醒并聚焦第一实例后退出；`CreateMutexW` 返回 `ERROR_ACCESS_DENIED`（已有高权限实例）同样按已有实例处理；单实例判定在 `logger::init()`/i18n/启动横幅日志之前，重复实例不写/不轮转共享日志 |
+| 重复启动（第二实例） | 通过命名事件唤醒并聚焦第一实例后退出；`CreateMutexW` 返回 `ERROR_ACCESS_DENIED`（已有高权限实例）同样按已有实例处理；单实例判定在 `logger::init()`/i18n/启动横幅日志之前，重复实例不写/不轮转共享日志；即使绕过互斥体，同一日志目录的 `udp2cal.lock` 独占锁失败时 `logger::init()` 也静默降级为仅 stderr |
 | 启动（点击开始） | 防火墙检查/添加移出 UI 线程（`spawn_offline` + `Task::perform` + `FIREWALL_LOCK` 串行 + `FirewallGate` 代次/端口校验）；pending 期间 Start 禁用、IP/端口输入锁定并显示 applying；`netsh` 有界执行（`NETSH_TIMEOUT=6 s`，超时 kill+wait 并返回 `error.firewall_timeout`），后台等锁用 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`（清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 并可立即重试）；pending 总超时 12 s 提示 `notice.start_timeout`；持锁任务返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期任务最多一次把规则收敛到当前有效端口/回退旧端口；成功仅清瞬时 Info 提示、保留托盘降级告警；失败保留局部错误；瞬时 Error 通过 `NoticeContent::Combined` 合并展示（同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 不覆盖未解决 Error） |
 | `UDP2CAL_AUTOSTART=1` | 无人值守启动直接进入运行态（自动化/测试；值为 `0` 则不启用） |
 | 音频初始化失败/超时 | 3 s 超时经 `Pending→DeviceFailed` 原子 CAS（`fail_audio_if_pending`），不覆盖已 `Ready`；下次 Start 重建 |
@@ -263,13 +263,37 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 %LOCALAPPDATA%\UDP2CAL\udp2cal.log
 ```
 
+（`LOCALAPPDATA` 缺失时回退到 `%TEMP%\UDP2CAL\udp2cal.log`；同目录下的
+`udp2cal.lock` 是进程级独占锁文件，只用于防止多实例/跨会话并发写共享日志，
+不参与轮转，也不会被删除）
+
 - **Release 构建不写任何日志文件**：`logger::ENABLED = cfg!(debug_assertions)`，
-  release 下 `init()` 连目录都不创建（不 `metadata` / 不轮转 / 不 open），`logf!`
-  宏在编译期短路，日志相关 Disk I/O 恒为 0。需要现场证据时用
-  `cargo build` 出的 debug 二进制，或在 `windows/` 下 `cargo run`。
+  release 下 `init()` 连目录都不创建（不 `metadata` / 不轮转 / 不 open），`logf!`/
+  `defer_logf!` 宏在编译期短路（实参不求值），日志相关 Disk I/O 恒为 0。需要现场
+  证据时用 `cargo build` 出的 debug 二进制，或在 `windows/` 下 `cargo run`。
 - 历史日志不会被 release 清理（不删不移）：升级后 `%LOCALAPPDATA%\UDP2CAL\`
   下的旧文件保留原样，需要时手动删除
-- 单文件上限 2 MiB，超限后轮转为 `udp2cal.1.log`（只保留一轮）
+- **目录独占**：`logger::init()` 幂等（已初始化直接返回），并在任何 metadata/rename/
+  open 之前以 `share_mode(0)` 独占打开/创建 `<日志目录>\udp2cal.lock` 且长期持有；
+  打不开（其他进程/会话已占用）则不初始化文件日志，静默降级为仅 stderr，绝不
+  rename/截断/追加共享日志
+- **线程约定**：非实时线程用 `logf!`（全局锁内同步写文件）；实时线程**发送线程与解码
+  线程调用链**必须用 `defer_logf!`（`capture.rs` 26 处 + `power.rs` MMCSS 3 处 +
+  `session/audio.rs` 解码线程 7 处）——仅把带时间戳的行放入固定容量 64 的延迟队列
+  （`try_lock`，抢锁失败或队列满时丢弃并计数，绝不阻塞、不碰文件），由 UI 线程在
+  `Message::StatusUpdate` 中调用 `logger::flush_deferred()` 在锁外逐行落盘；丢弃计数 > 0
+  时追加 `[Logger] 延迟日志队列溢出，丢弃 N 条`
+- 单文件上限 2 MiB，超限后轮转为 `udp2cal.1.log`（只保留一轮）：`LogFile.file` 为
+  `Option<File>` 显式建模句柄有效性。rename 失败时主文件句柄仍有效，退回原地截断并
+  告警（按截断实际结果输出“轮转失败，已原地截断日志”或“轮转失败且原地截断也失败，
+  日志仍会增长”，状态变化才打印一次；截断成功即使换追加句柄失败也保留原主文件句柄
+  继续追加并视为截断成功，截断打开也失败时保留 `bytes`、2 MiB 上限不再成立）；rename
+  成功后**旧句柄立即丢弃（`file = None`）**，不再持有备份句柄，随后重开新主文件：
+  成功则 `file = Some`、`bytes = 0`；失败则 `ReopenFailed`（`file = None`、`bytes`
+  保留原值），此后**每次写入都先尝试恢复，失败即丢弃本行**，绝不写备份文件，告警同样
+  节流
+- panic hook 落盘用 `try_lock`（同线程重入不死锁）；锁中毒仍取回数据写入，短暂争用
+  有界重试约 50 ms，超时放弃文件写入但仍输出 stderr
 - 记录：启动版本、防火墙结果、托盘降级、音频初始化、P2P 绑定/SSRC/反向端口变化、
   反向编码配置变更、发送错误计数、每 30 s 一次的音频统计（块数/重采样/丢样/欠载、
   总延迟与比率微调、水位分解（抖动 + 解码+声卡）、比率与反馈/前馈量）

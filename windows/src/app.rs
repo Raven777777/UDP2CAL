@@ -1377,6 +1377,8 @@ impl AppState {
                 if !self.is_running {
                     return Task::none();
                 }
+                // 实时线程（反向发送线程）的延迟日志只入队，由 UI 线程在此落盘
+                crate::logger::flush_deferred();
                 // 解码线程重建输出流失败会置 DeviceFailed；此时必须停表并提示，
                 // 不能维持“运行中”假象（played/设备时钟已冻结，永远无声）。
                 if self.session.audio_state() == session::AudioInitState::DeviceFailed {
