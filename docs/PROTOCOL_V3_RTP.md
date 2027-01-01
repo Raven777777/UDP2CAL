@@ -363,7 +363,7 @@ CONNECT 负载固定 15 字节：
 - Android 每次发送完整 15 字节 CONNECT；不再有“首包只发 2 字节”的 v2 行为。
 - 连接期间每 1 秒发送一次 CONNECT，作为保活和参数同步。
 - 同一设备、同一 `forward_ssrc` 的周期 CONNECT 不重置 Windows 抖动缓冲；参数未变化的 1 Hz 保活**不消耗**变更限流令牌。
-- **参数变更限流**：仅对真正改变绑定/反向配置（`reverse_port`、Opus 参数等）的 CONNECT 扣令牌（突发 4、稳定 2 次/秒）；超限时**整包丢弃**——不回复 ACK、不刷新 `last_connect` 保活、不修改状态/时间线/编码器配置。因配置变化需要重启反向发送器时走合并队列（同一绑定代号下最新请求覆盖旧请求，过期任务按 `generation`/`restart_epoch` 丢弃，不触碰当前发送器）；仅 `worker_active` 为真时 `pending` 才算在途重启，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活识别（`reverse_restart_orphan_for`）并重新调度，不再永久压制死线程检测或配置更新。
+- **参数变更限流**：仅对真正改变绑定/反向配置（`reverse_port`、Opus 参数等）的 CONNECT 扣令牌（突发 4、稳定 2 次/秒）；超限时**整包丢弃**——不回复 ACK、不刷新 `last_connect` 保活、不修改状态/时间线/编码器配置。因配置变化需要重启反向发送器时走合并队列（最新请求覆盖（含换代后的新请求），过期任务按 `generation`/`restart_epoch` 丢弃，不触碰当前发送器；单次处理异常被隔离并恢复队列状态）；仅 `worker_active` 为真时 `pending` 才算在途重启，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活识别（`reverse_restart_orphan_for`）并重新调度，不再永久压制死线程检测或配置更新。
 - 源地址必须为单播且端口非零（见 §3.3）；非单播源（含未指定/广播/组播及 IPv4-mapped）一律丢弃，不进入绑定状态机。
 - `forward_ssrc` 变化表示新会话：Windows 必须重置正向抖动缓冲/解码器，并更新绑定。
 - Busy 状态下，同一 `device_id` 的 CONNECT 只有在源 IP 与源端口均与当前绑定完全一致时才可刷新/更新会话；v3 不提供认证端点迁移。来源端点变化时丢弃该 CONNECT，不更新绑定或保活；旧绑定超时释放后才可从新端点重新连接。
@@ -431,7 +431,7 @@ ACK 负载固定 10 字节：
 6. 消息负载长度符合该类型要求；
 7. 需要绑定的消息，`device_id` 与当前绑定一致。
 
-任何一步失败：丢弃并计数；不得把控制包误送进 RTP 解析器。
+任何一步失败：丢弃控制包，不得把控制包误送进 RTP 解析器。**计数现状**：协议不强制、当前两端也均未实现独立的控制包丢弃计数器——Windows 仅在解复用阶段无法归类的数据报（含控制版本非 3、控制长度越界）计入复用层 `RTP_RX_DROPPED`，`parse_control` 失败与未知消息类型/未运行静默丢弃，会话层拒绝（源地址非法、负载长度/参数非法、端点迁移、令牌桶限流）按每秒最多一条的限频日志记录（`should_log_control_reject`）；Android 在 ACK 接收循环对解析/校验失败静默丢弃、不计数。
 
 ### 5.8 控制包示例
 
@@ -1485,8 +1485,8 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" /v DisableUser
 | RTP 长度 <13 或 >1287 | 丢弃，计数 |
 | Opus 负载 >1275 | 丢弃，计数；降低码率/冗余 |
 | Opus 解码失败 | 丢弃该包；播放头到期后 PLC |
-| 控制版本不是 3 | 丢弃，计数 |
-| 控制包长度/`payload_len` 不一致 | 丢弃，计数 |
+| 控制版本不是 3 | 丢弃；Windows 归入解复用层 `RTP_RX_DROPPED`（无独立控制计数），Android 静默丢弃 |
+| 控制包长度/`payload_len` 不一致 | 丢弃；Windows 解复用长度越界计入 `RTP_RX_DROPPED`、`parse_control` 失败静默丢弃，Android 静默丢弃（均无独立控制计数） |
 | 控制类型 0 | 丢弃；RTP 不走控制类型 |
 | 未知控制类型 5–255 | 忽略，不报错 |
 | CONNECT 负载不是 15 字节 | 丢弃，不绑定 |

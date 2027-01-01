@@ -1323,7 +1323,8 @@ async fn keepalive_during_in_progress_restart_does_not_reenqueue_or_set_retry() 
     assert_eq!(session.p2p().generation, 5, "保活不得换代");
 }
 
-/// 只有 pending 存在同代号/更晚请求或自身是死线程重试时才保留重试窗口。
+/// 只要队列里还有任何更新请求（同代号/换代）或自身是死线程重试，就保留
+/// 重试窗口；只有无 pending 且非死线程重试时才清除。
 #[test]
 fn worker_only_clears_retry_when_still_latest_request() {
     let session = Session::for_test();
@@ -1524,4 +1525,288 @@ async fn reverse_spawn_failure_leaves_orphan_pending_for_keepalive_reschedule() 
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// 仅测试：构造不启动真实 WASAPI 的 ReverseSender。`sleep` 为 Some 时后台
+/// 线程故意忽略取消标志一段时间，用于证明 fallback 路径不会同步 stop/join。
+fn fake_reverse_sender(
+    sleep: Option<Duration>,
+) -> (capture::ReverseSender, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let running = Arc::new(AtomicBool::new(true));
+    let alive = Arc::new(AtomicBool::new(true));
+    let handle = sleep.map(|delay| {
+        let running = Arc::clone(&running);
+        let alive = Arc::clone(&alive);
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            running.store(false, Ordering::Release);
+            alive.store(false, Ordering::Release);
+        })
+    });
+    (
+        capture::ReverseSender::from_test_parts(Arc::clone(&running), Arc::clone(&alive), handle),
+        running,
+        alive,
+    )
+}
+
+/// worker 单次重启处理 panic 后，active/worker_active 必须归零且队列可继续处理请求。
+#[test]
+fn reverse_restart_worker_panic_recovers_queue_state() {
+    let session = Session::for_test();
+    let src: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    session.set_running(true);
+    session.with_p2p(|st| {
+        *st = P2pState {
+            state: DEVICE_BUSY,
+            device_id: [7u8; protocol::DEVICE_ID_SIZE],
+            addr: Some(src),
+            forward_ssrc: 0x1111_2222,
+            reverse_ssrc: 0x5678,
+            reverse_port: 50001,
+            last_connect: Some(Instant::now()),
+            generation: 5,
+            reverse_config: Some(capture::OpusReverseConfig::default()),
+        };
+    });
+    let req = ReverseRequest {
+        generation: 5,
+        src,
+        reverse_port: 50001,
+        ssrc: 0x5678,
+        sender_dead: false,
+        seq: 0,
+    };
+    let wait_idle = |ctx: &str| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let idle = {
+                let q = session
+                    .reverse
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                !q.worker_active && q.active.is_none() && q.pending.is_none()
+            };
+            if idle {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{ctx}: 队列未在 2 s 内恢复空闲");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    session
+        .force_restart_worker_panic
+        .store(true, Ordering::Relaxed);
+    session.schedule_reverse_restart(req);
+    wait_idle("注入 panic 后");
+    assert!(
+        !session.force_restart_worker_panic.load(Ordering::Relaxed),
+        "注入标志必须按次消费"
+    );
+    let epoch_after_panic = session.reverse.restart_epoch.load(Ordering::Acquire);
+    assert!(
+        epoch_after_panic >= 2,
+        "panic 后仍须完成 active/epoch 收尾（实际 epoch={epoch_after_panic}）"
+    );
+
+    // 再入队一次正常请求：必须被队列接受并处理完成，证明队列未卡死。
+    session.schedule_reverse_restart(req);
+    wait_idle("恢复后正常请求");
+    assert!(
+        session.reverse.restart_epoch.load(Ordering::Acquire) > epoch_after_panic,
+        "恢复后的请求必须被 worker 取走处理"
+    );
+    assert_eq!(session.p2p().generation, 5);
+}
+
+/// `is_generation_current` 在同一 p2p 临界区内同时读取 running 与绑定状态：
+/// 停止置 running=false 后，即使绑定尚未清理也必须返回 false。
+#[test]
+fn is_generation_current_requires_running_and_matching_generation() {
+    let session = Session::for_test();
+    session.set_running(true);
+    session.with_p2p(|st| {
+        *st = P2pState {
+            state: DEVICE_BUSY,
+            generation: 42,
+            ..P2pState::default()
+        };
+    });
+    assert!(session.is_generation_current(42));
+    assert!(!session.is_generation_current(41), "代号不匹配必须为 false");
+
+    session.set_running(false);
+    assert!(session.p2p().is_busy(), "绑定尚未清空");
+    assert!(
+        !session.is_generation_current(42),
+        "已停止（running=false）时即使绑定仍匹配也必须为 false"
+    );
+}
+
+/// 后台 join 线程创建失败时，wait=false 的停止路径不得在调用线程同步
+/// `stop()`（最长 2.5 s）；必须立即置取消标志、清空槽位并返回。
+#[test]
+fn stop_reverse_sender_spawn_failure_cancels_immediately_without_join() {
+    let session = Session::for_test();
+    let (sender, running, _alive) = fake_reverse_sender(Some(Duration::from_millis(400)));
+    *session
+        .reverse
+        .sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(InstalledSender {
+        sender,
+        generation: 4,
+    });
+    session
+        .force_sender_join_spawn_fail
+        .store(true, Ordering::Relaxed);
+
+    let started = Instant::now();
+    session.stop_reverse_sender(5);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "join 线程创建失败时不得同步 stop/join（耗时 {:?}）",
+        started.elapsed()
+    );
+    assert!(
+        !running.load(Ordering::Acquire),
+        "fallback drop 必须置取消标志"
+    );
+    assert!(
+        session
+            .reverse
+            .sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none(),
+        "槽位必须已取空，不再被视作活跃发送器"
+    );
+}
+
+/// `spawn_stop_after_restart` 的进程内兜底：restart 锁空闲时按阈值取出旧
+/// 发送器并 drop（非阻塞取消）；锁仍被持有时不动槽位，留待下次 restart。
+#[test]
+fn stop_after_restart_fallback_respects_restart_lock_and_threshold() {
+    let session = Session::for_test();
+    let (sender, running, _alive) = fake_reverse_sender(Some(Duration::from_millis(400)));
+    *session
+        .reverse
+        .sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(InstalledSender {
+        sender,
+        generation: 4,
+    });
+    session
+        .reverse
+        .stop_before_generation
+        .store(5, Ordering::Release);
+
+    assert!(session.try_stop_after_restart());
+    assert!(!running.load(Ordering::Acquire));
+    assert!(
+        session
+            .reverse
+            .sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    );
+
+    let (sender, running, _alive) = fake_reverse_sender(None);
+    *session
+        .reverse
+        .sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(InstalledSender {
+        sender,
+        generation: 4,
+    });
+    let serial = session
+        .reverse
+        .restart
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(
+        !session.try_stop_after_restart(),
+        "restart 持锁时不得取走槽位，留待下次 restart"
+    );
+    assert!(running.load(Ordering::Acquire), "不得取消槽位里的旧发送器");
+    assert!(
+        session
+            .reverse
+            .sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    );
+    drop(serial);
+}
+
+/// 有在途重启（active 匹配当前绑定）且发送线程仍存活时，保活不得清除
+/// 重试窗口；重启收尾后才允许清除。
+#[tokio::test]
+async fn keepalive_in_flight_restart_preserves_retry_window_until_cleared() {
+    let peer_id = [7u8; protocol::DEVICE_ID_SIZE];
+    let server = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let client = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let src = client.local_addr().unwrap();
+    let (session, cfg) = reverse_keepalive_session(peer_id, src, 5);
+    let (sender, _running, _alive) = fake_reverse_sender(None);
+    *session
+        .reverse
+        .sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(InstalledSender {
+        sender,
+        generation: 5,
+    });
+    let now = Instant::now();
+    session.set_reverse_retry_at(5, now);
+    {
+        let mut q = session
+            .reverse
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.worker_active = true;
+        q.active = Some(ReverseRequest {
+            generation: 5,
+            src,
+            reverse_port: 50001,
+            ssrc: 0x5678,
+            sender_dead: false,
+            seq: 1,
+        });
+    }
+
+    let (hdr, payload) = connect_parts(peer_id, &cfg);
+    session.handle_control(&hdr, &payload, &src, &server).await;
+    let ack = recv_ack(&client, "在途重启中的保活").await;
+    assert_eq!(ack.reverse_ssrc, 0x5678);
+    assert_eq!(
+        session.reverse_retry_at_for(5),
+        Some(now),
+        "有在途重启时保活不得清除重试窗口"
+    );
+
+    {
+        let mut q = session
+            .reverse
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.worker_active = false;
+        q.active = None;
+    }
+    let (hdr, payload) = connect_parts(peer_id, &cfg);
+    session.handle_control(&hdr, &payload, &src, &server).await;
+    let _ = recv_ack(&client, "重启收尾后的保活").await;
+    assert_eq!(
+        session.reverse_retry_at_for(5),
+        None,
+        "无在途重启且发送线程存活时应清除重试窗口"
+    );
 }

@@ -912,6 +912,23 @@ impl Drop for ReverseSender {
     }
 }
 
+#[cfg(test)]
+impl ReverseSender {
+    /// 仅测试：用给定标志与线程句柄构造发送器（不启动真实 WASAPI），
+    /// 供会话层验证后台 stop/join 线程创建失败时的非阻塞取消路径。
+    pub(crate) fn from_test_parts(
+        running: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+        thread_handle: Option<std::thread::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            running,
+            alive,
+            thread_handle,
+        }
+    }
+}
+
 impl ReverseSender {
     /// `ssrc` 由控制面生成并写入 CONNECT_ACK；本函数不自行生成。
     pub fn start(target: SocketAddr, ssrc: u32, shared: Arc<ReverseShared>) -> Self {

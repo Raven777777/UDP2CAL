@@ -29,8 +29,10 @@
 //!
 //! 实践上绝大多数路径只取一把锁：需要多步时先拿快照、放锁、再操作。
 //! 唯一有意的嵌套是 `reverse.restart → reverse.sender` /
-//! `reverse.restart → reverse.detached`（以及 take 之后在 `restart` 保护下、
-//! **槽位锁已释放**时执行 `ReverseSender::stop()` 的 join）。
+//! `reverse.restart → reverse.detached` / `reverse.restart → p2p`
+//! （`restart_reverse_sender` 持锁复核当前绑定；均按 1 → 4 的小号先拿顺序，
+//! 无反向获取路径，不构成环），以及 take 之后在 `restart` 保护下、
+//! **槽位锁已释放**时执行 `ReverseSender::stop()` 的 join。
 //! 任何路径都不允许在持有 `reverse.sender` 时 join：发送线程启动可能要几百
 //! 毫秒，而 keepalive 的 `reverse_sender_alive()` 与 UI 线程都要读这个槽位。
 
@@ -288,6 +290,12 @@ pub(crate) struct Session {
     /// 单元测试注入：模拟反向重启工作线程创建失败（极端资源耗尽路径）。
     #[cfg(test)]
     force_reverse_spawn_fail: AtomicBool,
+    /// 单元测试注入：模拟反向重启处理线程内 panic（验证队列状态恢复）。
+    #[cfg(test)]
+    force_restart_worker_panic: AtomicBool,
+    /// 单元测试注入：模拟停止/后台 join 线程创建失败（验证非阻塞取消 fallback）。
+    #[cfg(test)]
+    force_sender_join_spawn_fail: AtomicBool,
 }
 
 /// 一次反向发送器重启请求：携带提交时的绑定代号与完整目标参数。
@@ -484,6 +492,10 @@ impl Session {
             disable_reverse_capture: AtomicBool::new(false),
             #[cfg(test)]
             force_reverse_spawn_fail: AtomicBool::new(false),
+            #[cfg(test)]
+            force_restart_worker_panic: AtomicBool::new(false),
+            #[cfg(test)]
+            force_sender_join_spawn_fail: AtomicBool::new(false),
         }
     }
 
@@ -756,8 +768,11 @@ impl Session {
     }
 
     /// 当前绑定仍是指定代号且会话仍在运行。
+    ///
+    /// `running` 与 `p2p` 在同一 `p2p` 临界区内读取：若先读原子再拿锁，
+    /// 停止/复位可在两次读取之间发生，使旧代次的提交检查误通过。
     fn is_generation_current(&self, generation: u64) -> bool {
-        self.running() && self.with_p2p(|st| st.is_busy() && st.generation == generation)
+        self.with_p2p(|st| self.running() && st.is_busy() && st.generation == generation)
     }
 
     /// 同一设备 CONNECT 参数变更令牌桶（必须在 `p2p` 临界区内调用）。
@@ -813,13 +828,16 @@ impl Session {
 
     /// 反向发送线程是否仍存活。槽位为 `Some` 不代表线程还在跑：
     /// 环回初始化失败、编码器创建失败、线程 panic 都会让线程退出而槽位不动。
+    ///
+    /// 锁中毒恢复：槽位里只有 `Option<InstalledSender>`，取回内部值继续判断，
+    /// 与其它锁一致（若因中毒直接返回 false 会把仍有存活发送线程误判为死亡）。
     fn reverse_sender_alive(&self) -> bool {
-        self.reverse
+        let slot = self
+            .reverse
             .sender
             .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|s| s.sender.is_alive()))
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().map(|s| s.sender.is_alive()).unwrap_or(false)
     }
 
     /// 本次绑定应使用的反向 SSRC。
@@ -928,18 +946,18 @@ impl Session {
                 .is_some_and(|r| reverse_request_matches(r, generation, src, reverse_port, ssrc))
     }
 
-    /// worker 完成重启后能否清除重试窗口：仅当本次不是死线程重试、且自己
-    /// 仍是最新请求（没有更晚的 pending，也没有同代号 pending）时才清除。
-    /// 否则会清掉重启期间保活为同代号新请求设置的 2 s 重试窗口，随后立刻
-    /// 消费同代号请求做二次 stop+start（二次断音），新线程秒退时还破坏最小
-    /// 重试间隔形成 1 Hz 抖动。
+    /// worker 完成重启后能否清除重试窗口：仅当本次不是死线程重试且队列里
+    /// 没有更新请求（`pending` 为空）时才清除。调度序号在队列锁内单调递增，
+    /// worker 取走本次请求后新入队的任何 `pending` 都比当前 `req` 更新（无论
+    /// 同代号还是换代），必须保留它对应的重试窗口，否则会清掉重启期间保活
+    /// 新设的 2 s 限制，随后立刻消费新请求做二次 stop+start（二次断音），新
+    /// 线程秒退时还破坏最小重试间隔形成 1 Hz 抖动。
     fn should_clear_reverse_retry(&self, req: ReverseRequest) -> bool {
         if req.sender_dead {
             return false;
         }
         let q = self.reverse.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.pending
-            .is_none_or(|pending| pending.seq <= req.seq && pending.generation != req.generation)
+        q.pending.is_none()
     }
 
     /// 合并队列的工作循环：当前任务完成后立刻取走期间到来的最新请求。
@@ -959,7 +977,19 @@ impl Session {
                     }
                 }
             };
-            let outcome = self.restart_reverse_sender(req);
+            // 单次重启处理 panic（例如发送器启动/停止内部展开）不能卡死队列：
+            // 捕获后按 Stale 走统一的 active/epoch 收尾，保证 worker_active 与
+            // active 归零、后续重启/保活仍可调度；锁中毒由各 lock 的
+            // unwrap_or_else(into_inner) 恢复。
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.restart_reverse_sender(req)
+            })) {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    logf!("[Reverse] 重启处理异常，恢复队列状态");
+                    RestartOutcome::Stale
+                }
+            };
             // 安装/停止完成后才清除 active：保活若在重启期间读到空槽位，
             // 只要 active 仍在就会抑制 sender_dead 误判。epoch 在锁内递增，
             // 让跨过收尾瞬间的槽位快照也被识别为“重启刚切换过”而保守抑制。
@@ -1020,6 +1050,15 @@ impl Session {
             .restart
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // 测试注入：持 restart 锁后、改动槽位前 panic，验证 worker 捕获后
+        // 队列 active/worker_active 归零且可继续处理后续请求。
+        #[cfg(test)]
+        if self
+            .force_restart_worker_panic
+            .swap(false, Ordering::Relaxed)
+        {
+            panic!("induced reverse restart worker panic");
+        }
         let plan = plan_reverse_restart(self.running(), &self.p2p(), req);
         if plan == ReversePlan::Ignore {
             return RestartOutcome::Stale;
@@ -1045,7 +1084,7 @@ impl Session {
         // start() 返回后仍需复核（启动期间可能发生停止/新会话）。过期时丢弃刚
         // 启动的线程，由随后排队的有效请求重新安装。
         if plan_reverse_restart(self.running(), &self.p2p(), req) != plan {
-            spawn_sender_join(sender, &self.reverse.detached);
+            self.spawn_sender_join_async(sender, &self.reverse.detached);
             return RestartOutcome::Stale;
         }
         *self
@@ -1091,8 +1130,9 @@ impl Session {
     /// 代号更高，不会被误杀；旧 restart 即使越过检查点把旧代号的发送器装进
     /// 槽位，也会在这里被精确回收。join 在锁外完成，不阻塞后续 restart。
     fn spawn_stop_after_restart(&self) {
-        // 线程创建失败（极端资源耗尽）重试一次；仍失败则留日志，由下一次
-        // restart 同步停止。不能静默丢失这次停止意图。
+        // 线程创建失败（极端资源耗尽）重试一次；仍失败则走进程内兜底：
+        // restart 锁空闲时立即取出阈值以下的旧发送器并 drop（非阻塞取消）；
+        // 仍被 restart 持锁时只能留日志，等下一次 restart 同步停止。
         let mut last_err = None;
         for _ in 0..2 {
             let restart = Arc::clone(&self.reverse.restart);
@@ -1122,8 +1162,39 @@ impl Session {
             }
         }
         if let Some(e) = last_err {
-            logf!("[Reverse] 延迟停止线程连续创建失败（{e}），留待下次 restart 同步停止");
+            if self.try_stop_after_restart() {
+                logf!(
+                    "[Reverse] 延迟停止线程连续创建失败（{e}），已直接取出旧发送器取消（不 join）"
+                );
+            } else {
+                logf!(
+                    "[Reverse] 延迟停止线程连续创建失败（{e}），restart 仍持锁：极端资源耗尽下旧发送器将延迟到下次 restart 同步停止"
+                );
+            }
         }
+    }
+
+    /// 延迟停止线程创建失败的兜底：restart 锁此刻空闲则在同一锁保护下
+    /// 取出阈值以下的旧发送器并 drop（Drop 只置取消标志并 detach 句柄，
+    /// 不 join、不阻塞调用线程）；锁仍被占用返回 false，留待下次 restart。
+    fn try_stop_after_restart(&self) -> bool {
+        let serial = match self.reverse.restart.try_lock() {
+            Ok(serial) => serial,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let stop_generation = self.reverse.stop_before_generation.load(Ordering::Acquire);
+        let old = take_installed_sender(
+            &mut self
+                .reverse
+                .sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(stop_generation),
+        );
+        drop(serial);
+        drop(old);
+        true
     }
 
     /// 等待此前异步 stop 的旧发送线程退出（最多 2.5 s，对齐 `start_audio`）。
@@ -1196,7 +1267,27 @@ impl Session {
             return;
         }
         // 后台 join，并登记句柄供 restart 同步等待（见 `wait_detached_reverse_senders`）。
-        spawn_sender_join(old, &self.reverse.detached);
+        // 后台线程创建失败时绝不退回同步 join：直接 drop 置取消标志
+        // （ReverseSender::Drop 不 join），调用线程（UI/接收路径）立即返回。
+        self.spawn_sender_join_async(old, &self.reverse.detached);
+    }
+
+    /// 测试注入包装：后台 join 线程创建失败时直接取消旧发送器（drop），
+    /// 绝不在调用线程同步 `stop()`。
+    fn spawn_sender_join_async(
+        &self,
+        old: capture::ReverseSender,
+        detached: &Mutex<Vec<std::thread::JoinHandle<()>>>,
+    ) {
+        #[cfg(test)]
+        if self.force_sender_join_spawn_fail.load(Ordering::Relaxed) {
+            logf!(
+                "[Reverse] 停止线程创建失败（induced reverse-stop spawn failure），直接取消旧发送器（不 join）"
+            );
+            drop(old);
+            return;
+        }
+        spawn_sender_join(old, detached);
     }
 
     fn reverse_retry_at_for(&self, generation: u64) -> Option<Instant> {
@@ -1450,8 +1541,9 @@ impl Session {
                 }),
                 set_retry: need_restart && sender_dead,
                 // 只在线程活过一个完整 CONNECT 周期后清除限流，避免“刚重启就退出”
-                // 的线程把 1 Hz 重试重新放开。
-                clear_retry: !need_restart && !sender_dead && sender_alive,
+                // 的线程把 1 Hz 重试重新放开；有在途重启时也不得清除（保留它
+                // 可能设置的重试窗口）。
+                clear_retry: !need_restart && !sender_dead && sender_alive && !restart_pending,
             })
         });
 
@@ -1498,12 +1590,14 @@ impl Session {
             logf!("[P2P] forward_ssrc 变化 → 新会话，已重置抖动缓冲");
         }
 
-        if outcome.set_retry {
-            self.set_reverse_retry_at(outcome.generation, now);
-        }
+        // 先入队再设重试窗口：避免 worker 在“设窗口后、入队前”处理旧请求收尾
+        // 时把刚设置的新窗口误清（新请求尚未进入队列可见）。
         if let Some(req) = outcome.reverse_request {
             // 合并队列 + 串行锁；不再每次 CONNECT 一个 spawn_blocking。
             self.schedule_reverse_restart(req);
+        }
+        if outcome.set_retry {
+            self.set_reverse_retry_at(outcome.generation, now);
         } else if outcome.clear_retry {
             self.clear_reverse_retry_for(outcome.generation);
         }
@@ -1550,8 +1644,11 @@ fn reverse_target(src: &SocketAddr, port: u16) -> SocketAddr {
 ///
 /// `restart` 的同步路径在安装新线程前等待这些句柄，保证旧采集线程（可能
 /// 仍卡在 WASAPI 初始化）不会与新线程并存。登记与 `stop()` 调用都在
-/// `reverse.restart` 之外，不会形成新的锁序。线程创建失败时退回同步 join，
-/// 否则 `ReverseSender` 被裸 drop 会连取消标志都无法置位。
+/// `reverse.restart` 之外，不会形成新的锁序。
+///
+/// 线程创建失败时**不得**退回同步 join（`stop()` 最长阻塞 2.5 s）：直接
+/// drop `ReverseSender`，其 `Drop` 只置取消标志并 detach 线程句柄（不 join），
+/// 发送线程会在 ≤ 约 10 ms 发送循环内或卡住的初始化返回后自行退出。
 fn spawn_sender_join(
     old: capture::ReverseSender,
     detached: &Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -1572,11 +1669,12 @@ fn spawn_sender_join(
             .unwrap_or_else(|e| e.into_inner())
             .push(handle),
         Err(e) => {
-            logf!("[Reverse] 停止线程创建失败（{e}），退回同步等待发送线程退出");
+            logf!(
+                "[Reverse] 停止线程创建失败（{e}），直接取消旧发送器（Drop 置取消标志并分离句柄，不 join）"
+            );
+            // 显式取出并 drop 触发 ReverseSender::Drop；后台线程未创建，锁无竞争。
             let sender = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(sender) = sender {
-                sender.stop();
-            }
+            drop(sender);
         }
     }
 }
