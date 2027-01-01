@@ -1281,7 +1281,7 @@ wait ≥ 1 ms   → sleep/delay(wait)
 0 < wait < 1 ms → yield
 ```
 
-`next_slot_after_send` 不能按“完成时刻是否超过半帧”重锚：正常编码+发送耗时 6 ms 仍在 10 ms 节拍内，按半帧重锚会把周期永久拉成 10 ms + 耗时。只有完成时刻跨过整周期（`completed > slot + gap`）才重锚到 `completed + gap`，否则保持原 10 ms 网格。
+`next_slot_after_send` 不能按“完成时刻是否超过半帧”重锚：正常编码+发送耗时 6 ms 仍在 10 ms 节拍内，按半帧重锚会把周期永久拉成 10 ms + 耗时。只有完成时刻跨过整周期（`completed > slot + gap`）才重锚到 `completed + gap`，否则保持原 10 ms 网格。开始发送本身已迟到超过半帧时，下一槽位不能退回原 `slot + gap`：Windows 反向发送以 `next_slot_after_send_with_start(slot, gap, started, completed)` 从本次实际发送（`completed.max(started)`）起重锚 `+gap`，开始准时才保持上面的“仅完成跨整周期重锚”语义。
 采集侧的 `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` 不直接改已入队的帧：由 `PendingDiscontinuities` 记录待兑现帧数，在新段首包（或静音段）按帧边界兑现为 `M=1`，避免把 marker 打在旧段尾帧或漏掉静音段。
 
 重锚阈值是**半帧**而不是"落后 4 帧"：发送循环本身是 10 ms 周期，一次卡顿
@@ -1319,6 +1319,8 @@ wait ≥ 1 ms   → sleep/delay(wait)
 - 累积 480 个立体声帧（10 ms）后编码；不得用 20 ms 或更大帧。DTX 静音包（1–2 字节）同样按正常帧发送并占号。
 - 发送队列上限 2 帧（当前时隙 + 下一时隙）；卡顿造成的超额积压丢弃最旧帧并计
   `dropped_samples`，不推进时间戳/序号，也不连发。
+- 开始发送迟到超过半帧时下一槽位从本次实际发送时刻重锚（`completed.max(started) + gap`）；已到点的帧立即返回不等待，无 `sleep(5ms)` 兜底；无高精度定时器且无采集时按精确剩余时长睡眠。
+- DTX/静音后恢复发送的首个真实包置 `M=1`：编码 `Ok(0)` 或显式 `SILENT` 缓冲跳过编码且队列为空时记待兑现，仅成功发出 `len > 0` 的包后清除（发送失败保留）；编码失败/超限不置位，1–2 字节 DTX 静音包按正常包发送并占号。
 - RTP 头发送目标为 CONNECT 的 `reverse_port`；源 socket 为临时端口。
 - SSRC 使用控制面生成并写入 ACK 的 `reverse_ssrc`。
 - 反向 Opus 配置来自 CONNECT；只在配置变化时应用，避免每秒重置编码器。
@@ -1350,7 +1352,7 @@ wait ≥ 1 ms   → sleep/delay(wait)
 
 - 编码/发送失败不改变 SSRC，不重置时间戳；
 - DTX 未发包时时间戳仍按 10 ms 推进；恢复发送时 `M=1`，序号从最后一个真正发出的包继续。
-  （Android 编码器若输出 1–2 字节 DTX 包并实际发送，则这些包正常占号。）
+  （Android 编码器若输出 1–2 字节 DTX 包并实际发送，则这些包正常占号；Windows 反向发送同样仅把 `Ok(0)` 或静音跳过视为未发包，1–2 字节 DTX 静音包按正常 RTP 包发送并占号。）
 - 发送端必须记录 `wait/read/encode/send` 四段耗时、帧数与装配缓冲峰值（Windows
   反向发送已写入 30 s 摘要）；若装配缓冲持续增长，说明采集/发送节拍不匹配，必须
   在源头限界并让时间戳保留真实缺口，而不是把积压伪装成均匀到包；

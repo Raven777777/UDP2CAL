@@ -1,12 +1,14 @@
 // WASAPI 环回捕获 → Opus（10 ms）→ RTP → UDP
 //
 // v3 发送端规则（规范第八节）：
-//   * 采集 → 编码 → 立即发送，应用层只允许 ≤40 ms 的组帧缓冲，
-//     丢弃时时间戳必须跟随真实媒体跳变（接收端据此 PLC/重同步）；
+//   * 采集 → 编码 → 立即发送；发送队列上限 2 帧（当前时隙 + 下一时隙，§8.3），
+//     超额积压丢弃最旧帧并计丢样，不推进时间戳/序号、不连发；40 ms 仅是单次
+//     读入重采样缓冲的截断上限（丢的是真实媒体，按缺口补偿时间戳）；
 //   * 固定 10 ms 帧，时间戳每帧 +480（采样数）；序列号只对**真正发出的包** +1
 //     （DTX / 发送失败不占序号，RFC 3550）；
 //   * SSRC 由控制面生成并随 CONNECT_ACK 下发，本模块只使用；
-//   * 反向 Opus 配置来自 CONNECT，**只在变化时**应用（每秒重配会重置编码器状态）。
+//   * 反向 Opus 配置来自 CONNECT，**只在变化时**应用（避免无谓重配的瞬时毛刺；
+//     协议 §8.4：并非每个 `OPUS_SET_*` 都会重置编码器状态）。
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,10 +45,12 @@ const FRAME_MONO: usize = rtp::FRAME_SAMPLES as usize;
 const OPUS_SAMPLE_RATE_PER_MS: u32 = rtp::OPUS_SAMPLE_RATE / 1000;
 /// 立体声交错样本数（一帧）
 const FRAME_INTERLEAVED: usize = FRAME_MONO * 2;
-/// 组帧缓冲硬上限：4 帧（40 ms）。超出的旧数据直接丢弃，绝不无限积压。
+/// 单次读入重采样缓冲 `resampled` 的截断上限：4 帧（40 ms）。超出部分作为
+/// 真实媒体丢弃并按缺口补偿时间戳；发送队列上限另见 `PCM_MAX_QUEUED_FRAMES`。
 const MAX_FRAME_BACKLOG: usize = FRAME_INTERLEAVED * 4;
-/// 发送侧允许的流水线深度（帧）：当前时隙 1 帧 + 下一时隙 1 帧。
-/// 超过它的帧是迟到积压，10 ms 节拍永远追不上，必须在入队时丢弃。
+/// 发送队列上限（帧，§8.3）：当前时隙 1 帧 + 下一时隙 1 帧。
+/// 超过它的帧是迟到积压，10 ms 节拍永远追不上，必须丢弃最旧帧（计丢样，
+/// 不推进时间戳/序号）。
 const PCM_MAX_QUEUED_FRAMES: usize = 2;
 // 端点空闲时**不再**由发送端合成静音：接收端在本机用静音维持
 // AudioTrack，RTP 只在有真实媒体时发送。这样端点失效不会被静音掩盖。
@@ -142,8 +146,10 @@ pub struct ReverseStats {
     pub read_us: AtomicU64,
     pub encode_us: AtomicU64,
     pub send_us: AtomicU64,
-    /// 实际组帧数（用于把耗时累加换算成均值）
+    /// 实际组帧数（`encode/send_us` 按帧均值的分母）
     pub frames: AtomicU64,
+    /// 发送循环迭代数（`wait_us/read_us` 按循环均值的分母；静音期也计入）
+    pub loops: AtomicU64,
     /// 组帧缓冲峰值（交错样本数；2 样本 = 1 个 48 kHz 帧）
     pub max_backlog: AtomicU64,
     /// 节拍迟到量（微秒）：实际发送时刻 − 计划发送时刻。
@@ -178,6 +184,7 @@ impl Default for ReverseStats {
             encode_us: AtomicU64::new(0),
             send_us: AtomicU64::new(0),
             frames: AtomicU64::new(0),
+            loops: AtomicU64::new(0),
             max_backlog: AtomicU64::new(0),
             late_us: AtomicU64::new(0),
             // 哨兵：`fetch_min` 的初始值必须大于任何真实样本
@@ -204,6 +211,8 @@ pub struct ReverseSnapshot {
     pub encode_us: u64,
     pub send_us: u64,
     pub frames: u64,
+    /// 窗口内发送循环迭代数（wait/read 均值分母；静音期也计数）
+    pub loops: u64,
     pub max_backlog: u64,
     pub late_us: u64,
     /// 窗口内最小迟到量（无样本时为 0）
@@ -215,9 +224,14 @@ pub struct ReverseSnapshot {
 }
 
 impl ReverseSnapshot {
-    /// 每帧平均耗时（微秒）：`packets == 0` 时按 1 帧算，避免除零
+    /// 每帧平均耗时（微秒）：`frames == 0` 时按 1 帧算，避免除零
     pub fn avg_us(&self, sum: u64) -> f64 {
         sum as f64 / self.frames.max(1) as f64
+    }
+
+    /// 每循环平均耗时（微秒，wait/read 口径）：`loops == 0` 时按 1 循环算，避免除零
+    pub fn avg_loop_us(&self, sum: u64) -> f64 {
+        sum as f64 / self.loops.max(1) as f64
     }
 
     /// 节拍迟到均值（微秒）
@@ -245,6 +259,7 @@ impl ReverseStats {
             encode_us: self.encode_us.swap(0, Ordering::Relaxed),
             send_us: self.send_us.swap(0, Ordering::Relaxed),
             frames: self.frames.swap(0, Ordering::Relaxed),
+            loops: self.loops.swap(0, Ordering::Relaxed),
             max_backlog: self.max_backlog.swap(0, Ordering::Relaxed),
             late_us: self.late_us.swap(0, Ordering::Relaxed),
             late_min_us: self.late_min_us.swap(u64::MAX, Ordering::Relaxed),
@@ -488,6 +503,15 @@ impl CaptureState {
                     .queue(pcm_buf.len().div_ceil(FRAME_INTERLEAVED));
                 false
             }
+            ReadOutcome::Silent => {
+                self.read_errors = 0;
+                // 静音缓冲跳过编码（§4.2/§8.3）：队列已空时标 DTX 间隙，
+                // 静音结束后的首个真实包置 M=1；静音前已排队的旧帧不误置。
+                if pcm_buf.is_empty() {
+                    sender.dtx_gap_pending = true;
+                }
+                false
+            }
             ReadOutcome::Empty => {
                 self.read_errors = 0;
                 false
@@ -567,6 +591,10 @@ impl CaptureState {
     /// 有帧在等发送窗口时用**高精度定时器**睡到下一个发送时刻；
     /// 没有待发帧（端点空闲）时才等 WASAPI 事件——空闲路径上的等待
     /// 精度无关紧要，没必要唤醒系统定时器。
+    ///
+    /// 帧已到点（`next_send_at <= now`）立即返回，不引入任何兜底睡眠；
+    /// 无高精度定时器且无采集事件时按精确剩余时长睡眠（不再有 5 ms 下限，
+    /// 与 §8.3 删除 `sleep(5ms)` 兜底一致）。
     fn wait_for_data(
         &self,
         has_frame: bool,
@@ -574,33 +602,28 @@ impl CaptureState {
         hi_timer: Option<&HiResTimer>,
         stats: &ReverseStats,
     ) {
-        let wait_ms = if has_frame {
-            let now = Instant::now();
-            if next_send_at > now {
-                (next_send_at - now)
-                    .as_millis()
-                    .clamp(1, WAIT_TIMEOUT_MS as u128) as u32
-            } else {
-                0
-            }
-        } else {
-            WAIT_TIMEOUT_MS
-        };
-        let t_wait = Instant::now();
-        match (has_frame, hi_timer) {
-            (true, Some(timer)) if next_send_at > t_wait => {
+        let now = Instant::now();
+        let t_wait = now;
+        if has_frame {
+            if next_send_at <= now {
+                // 已到点：无需等待（无论有无 capture/timer）
+            } else if let Some(timer) = hi_timer {
+                // wait_until 对已过期 deadline 立即返回
                 timer.wait_until(next_send_at);
+            } else if let Some(c) = self.capture.as_ref() {
+                let wait_ms = (next_send_at - now)
+                    .as_millis()
+                    .clamp(1, WAIT_TIMEOUT_MS as u128) as u32;
+                let _ = c.wait(wait_ms);
+            } else {
+                let remaining =
+                    (next_send_at - now).min(Duration::from_millis(WAIT_TIMEOUT_MS as u64));
+                std::thread::sleep(remaining);
             }
-            _ => {
-                // 已到点（无需等待）或没有高精度定时器：退回事件等待。
-                // 事件是否触发只影响延迟；发送仍按 10 ms 网格整形。
-                let _ = if let Some(c) = self.capture.as_ref() {
-                    c.wait(wait_ms)
-                } else {
-                    std::thread::sleep(Duration::from_millis(wait_ms.max(5) as u64));
-                    false
-                };
-            }
+        } else if let Some(c) = self.capture.as_ref() {
+            let _ = c.wait(WAIT_TIMEOUT_MS);
+        } else {
+            std::thread::sleep(Duration::from_millis(WAIT_TIMEOUT_MS as u64));
         }
         stats
             .wait_us
@@ -615,8 +638,15 @@ struct FrameSender {
     first_packet: bool,
     /// 采集侧报告数据不连续（AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY）后，
     /// 下一个真正发出的包要置 M=1（重基准语义），随后清除。
-    /// 由不连续边界兑现或 DTX/编码失败顺延而来。
+    /// 编码失败/DTX 空帧不消耗该标志，顺延到下一个真实包。
     mark_discontinuity: bool,
+    /// DTX/静音间隙待兑付（§4.6/§8.5）：出现 `Ok(0)` 空帧或静音路径跳过编码
+    /// 后置位，下一个真正发出的真实包置 M=1；编码错误与超限不置位。
+    /// 仅在成功发送 `len > 0` 的包后清除（发送失败保留给下一个真实包）。
+    dtx_gap_pending: bool,
+    /// 最近一次发送失败的 `ErrorKind`：仅在首错或种类变化时打印，
+    /// 成功发送后复位（恢复后再次出错重新打印首条）。
+    last_send_error_kind: Option<std::io::ErrorKind>,
     /// 不连续事件的帧边界队列：旧帧发完后，新段首帧才兑现 M=1。
     pending_discontinuities: PendingDiscontinuities,
     last_sent: Option<Instant>,
@@ -631,6 +661,8 @@ impl FrameSender {
             timestamp: random_u32(),
             first_packet: true,
             mark_discontinuity: false,
+            dtx_gap_pending: false,
+            last_send_error_kind: None,
             pending_discontinuities: PendingDiscontinuities::default(),
             last_sent: None,
             last_sent_ts: None,
@@ -638,31 +670,18 @@ impl FrameSender {
         }
     }
 
-    /// 积压保护：40 ms 硬上限 + 流水线深度裁剪，并同步时间戳补偿。
+    /// 积压保护（§8.3）：发送队列上限 2 帧，超额丢弃最旧帧并计丢样；
+    /// 不推进时间戳/序号、不连发（待兑现补偿仍按既有队列语义随边界处理）。
     fn trim_backlog(&mut self, pcm_buf: &mut Vec<i16>, stats: &ReverseStats) {
-        // 积压保护：超过 40 ms 只保留最新部分（发送端不得积压）
-        if pcm_buf.len() > MAX_FRAME_BACKLOG {
-            let excess = pcm_buf.len() - MAX_FRAME_BACKLOG;
-            pcm_buf.drain(..excess);
-            stats
-                .dropped_samples
-                .fetch_add(excess as u64, Ordering::Relaxed);
-            // 同上：时间戳跟随真实媒体前进，接收端才能在缺口处 PLC。
-            // 推进量取整到整帧，保持 480 网格（见 `frame_grid_advance`）。
-            self.timestamp = self.timestamp.wrapping_add(frame_grid_advance(excess));
-            self.pending_ts_advances
-                .after_drain(excess, &mut self.timestamp);
-            self.pending_discontinuities.after_drain(excess);
-        }
-        // 只保留最近 40 ms 的统计峰值；超限时旧数据已经丢掉
+        // 先记录修剪前的真实峰值（交错样本数）
         stats
             .max_backlog
             .fetch_max(pcm_buf.len() as u64, Ordering::Relaxed);
 
         // 高精度定时器路径不消费 WASAPI 事件：一次读到 2 个周期或线程被
         // 抢占后，组帧缓冲会多出整帧。发送严格 1 帧/10 ms，超过流水线
-        // 深度的积压永远等不到节拍，只会永久抬高发送端延迟（40 ms 上限
-        // 只截不断）。丢弃最旧的超额帧，保留最新 1-2 帧；时间戳/序号不动。
+        // 深度的积压永远等不到节拍，只会永久抬高发送端延迟。
+        // 丢弃最旧的超额帧，保留最新 1-2 帧；不推进时间戳/序号。
         let excess = backlog_trim(pcm_buf.len(), PCM_MAX_QUEUED_FRAMES);
         if excess > 0 {
             pcm_buf.drain(..excess);
@@ -685,12 +704,14 @@ impl FrameSender {
     ) {
         // 只发到点的帧：节拍整形。槽位落后超过半个帧就重锚（见 `advance_slot`），
         // 绝不用连续突发把落后的时间补回来——那正是水位锯齿的来源。
-        // 每轮最多发一帧：下一槽位在发送完成后推进（`next_slot_after_send`），
-        // 只有完成时刻跨过整个周期才重锚，避免同一轮立即连发第二帧。
+        // 每轮最多发一帧：下一槽位在发送完成后推进（`next_slot_after_send_with_start`），
+        // 开始发送已迟到超过半帧时从本次实际发送（completed.max(started)）重锚，
+        // 否则仅当完成时刻跨过整个周期才重锚，避免同一轮立即连发第二帧。
         if pcm_buf.len() >= FRAME_INTERLEAVED && Instant::now() >= *next_send_at {
             let slot = *next_send_at;
-            let now = Instant::now();
-            if slot_is_late(slot, ctx.frame_gap, now) {
+            let started = Instant::now();
+            let start_late = slot_is_late(slot, ctx.frame_gap, started);
+            if start_late {
                 // 网格已被撕开（空闲期无声、线程被抢占、设备重开）：这一帧的
                 // "迟到量"描述的是停顿多久，不是网格多准，混进迟到统计会把
                 // 均值带偏（实测一次 8 s 无声间隔 → 均值 0.3 ms 变 4.2 ms）。
@@ -698,7 +719,7 @@ impl FrameSender {
                 stats.reanchors.fetch_add(1, Ordering::Relaxed);
             } else {
                 // 节拍迟到量：这是判断“网格是否真的准时”的唯一直接证据
-                let late_us = now.duration_since(slot).as_micros() as u64;
+                let late_us = started.duration_since(slot).as_micros() as u64;
                 stats.late_us.fetch_add(late_us, Ordering::Relaxed);
                 stats.late_min_us.fetch_min(late_us, Ordering::Relaxed);
                 stats.late_max_us.fetch_max(late_us, Ordering::Relaxed);
@@ -722,6 +743,7 @@ impl FrameSender {
             // `len == 0` 表示这一帧不产出负载（DTX 空帧 / 编码失败 / 超限）。
             // 时间戳仍按媒体时间前进，但**序列号不占号**：序号只属于真正
             // 发到网络上的包。接收端 PLC/静音同样不推进序号，两边一致。
+            let encoded_ok = encoded.as_ref().ok().copied();
             let len = match encoded {
                 Ok(n) if n > 0 && n <= rtp::OPUS_MAX_PAYLOAD => n,
                 Ok(n) if n > rtp::OPUS_MAX_PAYLOAD => {
@@ -738,6 +760,9 @@ impl FrameSender {
                     0
                 }
             };
+            // DTX/静音间隙：仅 Ok(0) 空帧置位；编码错误与超限不置位，
+            // 1–2 字节 DTX 静音包是正常负载（n > 0）也不置位（§4.2/§8.5）。
+            self.dtx_gap_pending = dtx_gap_after_encoded(encoded_ok, self.dtx_gap_pending);
 
             // 时间戳每帧推进 480（含 DTX / 丢帧）
             self.timestamp = self.timestamp.wrapping_add(rtp::FRAME_SAMPLES);
@@ -756,7 +781,12 @@ impl FrameSender {
                     .unwrap_or(u64::MAX);
                 let gap_jump = is_resync_gap(gap_ms, ts_gap_ms);
                 let discontinuity = std::mem::take(&mut self.mark_discontinuity);
-                let marker = should_set_marker(self.first_packet, discontinuity, gap_jump);
+                let marker = should_set_marker(
+                    self.first_packet,
+                    discontinuity,
+                    gap_jump,
+                    self.dtx_gap_pending,
+                );
                 if !self.first_packet && gap_jump {
                     // 发送中断会让接收端重同步（flush + 重建解码器），必须计数备查
                     stats.gaps.fetch_add(1, Ordering::Relaxed);
@@ -778,26 +808,24 @@ impl FrameSender {
                         Ok(_) => {
                             stats.packets.fetch_add(1, Ordering::Relaxed);
                             stats.bytes.fetch_add(total as u64, Ordering::Relaxed);
-                            self.last_sent = Some(Instant::now());
-                            self.last_sent_ts = Some(ts_start);
-                            self.first_packet = false;
-                            // 只有真正发出的包才消耗一个序号
-                            self.seq = self.seq.wrapping_add(1);
+                            self.note_packet_sent(ts_start);
                         }
                         Err(e) => {
+                            let kind = e.kind();
                             let n = stats.send_errors.fetch_add(1, Ordering::Relaxed);
-                            if n == 0 {
+                            if should_log_send_error(n == 0, self.last_send_error_kind, kind) {
                                 if matches!(
-                                    e.kind(),
+                                    kind,
                                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                                 ) {
                                     defer_logf!(
-                                        "[Reverse] 发送超时（{} ms），已计入发送错误（后续同类错误不再打印）",
+                                        "[Reverse] 发送超时（{} ms），已计入发送错误（同类错误不重复打印）",
                                         SEND_TIMEOUT_MS
                                     );
                                 } else {
-                                    defer_logf!("[Reverse] 发送失败（后续同类错误不再打印）: {e}");
+                                    defer_logf!("[Reverse] 发送失败（同类错误不重复打印）: {e}");
                                 }
+                                self.last_send_error_kind = Some(kind);
                             }
                         }
                     }
@@ -807,11 +835,25 @@ impl FrameSender {
             // 队首旧帧后面的静默间隔，下一帧（新数据）才落在缺口之后。
             self.pending_ts_advances
                 .after_frame_sent(&mut self.timestamp);
-            // 槽位在发送完成后推进：完成时刻越过下一槽位（编码或 send_to
-            // 耗时跨过整个周期）时按完成时刻重锚，下一轮不得立刻再发一帧；
-            // 半周期内的正常耗时仍保持原 10 ms 网格。
-            *next_send_at = next_slot_after_send(slot, ctx.frame_gap, Instant::now());
+            // 槽位在发送完成后推进：开始发送迟到超过半帧时从本次实际发送
+            // 重锚（completed.max(started) + gap）；否则完成时刻越过下一槽位
+            // （编码或 send_to 耗时跨过整个周期）才按完成时刻重锚，半周期内的
+            // 正常耗时仍保持原 10 ms 网格；下一轮不得立刻再发一帧。
+            *next_send_at =
+                next_slot_after_send_with_start(slot, ctx.frame_gap, started, Instant::now());
         }
+    }
+
+    /// 真正发包成功后的状态推进：只有发出的包消耗一个序号，清除 DTX 间隙
+    /// 与发送错误种类记录（恢复后再出错会重新打印首条）。
+    fn note_packet_sent(&mut self, ts_start: u32) {
+        self.last_sent = Some(Instant::now());
+        self.last_sent_ts = Some(ts_start);
+        self.first_packet = false;
+        self.dtx_gap_pending = false;
+        self.last_send_error_kind = None;
+        // 只有真正发出的包才消耗一个序号
+        self.seq = self.seq.wrapping_add(1);
     }
 }
 
@@ -987,6 +1029,7 @@ impl ReverseSender {
         // 环回采集客户端可重建：设备失效（AUDCLNT_E_DEVICE_INVALIDATED）、
         // 音频服务重启、端点切换后，旧客户端可能永远返回错误。不能把它当成
         // “端点空闲”而一直发合成静音，否则重连前手机永远听不到声音。
+        let (loopback, resampled, mut pcm_buf) = preallocated_loop_buffers();
         let mut capture_state = CaptureState {
             capture: None,
             // 端点混音率不是 48 kHz 时先归一再组帧（编码器固定 48 kHz）。
@@ -997,10 +1040,9 @@ impl ReverseSender {
             last_device_check: Instant::now(),
             last_capture_fail_log: Instant::now() - Duration::from_secs(10),
             read_errors: 0,
-            loopback: Vec::with_capacity(2_048),
-            resampled: Vec::with_capacity(2_048),
+            loopback,
+            resampled,
         };
-        let mut pcm_buf: Vec<i16> = Vec::with_capacity(MAX_FRAME_BACKLOG);
         let mut frame = vec![0i16; FRAME_INTERLEAVED];
         let mut payload = [0u8; rtp::OPUS_MAX_PAYLOAD];
         let mut packet = [0u8; rtp::RTP_MAX_PACKET];
@@ -1056,6 +1098,7 @@ impl ReverseSender {
             }
 
             let has_frame = pcm_buf.len() >= FRAME_INTERLEAVED;
+            stats.loops.fetch_add(1, Ordering::Relaxed);
             capture_state.wait_for_data(has_frame, next_send_at, hi_timer.as_ref(), stats);
             capture_state.read_and_resample(&mut sender, &mut pcm_buf, &mut last_frame_at, stats);
             if !running.load(Ordering::Acquire) {
@@ -1069,6 +1112,25 @@ impl ReverseSender {
 
         defer_logf!("[Reverse] 反向音频线程退出");
     }
+}
+
+/// 热路径缓冲预分配容量（样本/元素数）。
+/// * `loopback` 需容纳高设备率立体声一帧：192 kHz × 2ch × 40 ms = 15360；
+/// * `resampled` 至少覆盖单次读入 48 kHz 立体声 40 ms（3840）；
+/// * `pcm_buf` 最多“已有 2 帧队列 + 单次追加 4 帧截断上限”= 5760，
+///   避免发送线程在热路径扩容。
+const LOOPBACK_PREALLOC_SAMPLES: usize = MAX_FRAME_BACKLOG * 4;
+const RESAMPLED_PREALLOC_SAMPLES: usize = MAX_FRAME_BACKLOG;
+const PCM_BUF_PREALLOC_SAMPLES: usize =
+    MAX_FRAME_BACKLOG + PCM_MAX_QUEUED_FRAMES * FRAME_INTERLEAVED;
+
+/// 预分配发送循环的三个热路径缓冲；`clear`/`drain` 保留容量，循环内不缩容。
+fn preallocated_loop_buffers() -> (Vec<f32>, Vec<f32>, Vec<i16>) {
+    (
+        Vec::with_capacity(LOOPBACK_PREALLOC_SAMPLES),
+        Vec::with_capacity(RESAMPLED_PREALLOC_SAMPLES),
+        Vec::with_capacity(PCM_BUF_PREALLOC_SAMPLES),
+    )
 }
 
 /// 创建反向发送套接字，并完成超时、DSCP EF 与发送缓冲设置。
@@ -1142,7 +1204,7 @@ fn bind_reverse_socket(target: SocketAddr) -> std::io::Result<UdpSocket> {
 /// 为什么必须重锚：`[Pacer]` 实测发现只靠“落后 4 帧才重置”是不行的。
 /// 线程启动时初始槽位、一次卡顿、一次设备重开，都会把槽位永久推到一个
 /// 固定偏移上（实测稳定 15.8 ms ≈ 一个系统 tick）：发送循环本身是 10 ms
-/// 周期的，偏移一旦形成就**永久不变**，永远到不了 40 ms 的重置阈值。
+/// 周期的，偏移一旦形成就**永久不变**，永远到不了旧的 40 ms 重置阈值。
 /// 后果不只是指标难看——槽位一直过期时，`while now >= slot` 会把积压
 /// 的帧连发出去，而这正是 10 ms 网格本要消灭的突发。
 ///
@@ -1177,14 +1239,60 @@ fn next_slot_after_send(slot: Instant, gap: Duration, completed: Instant) -> Ins
     }
 }
 
+/// 带开始时刻的下一槽位：开始发送已迟到超过半帧时，网格相位从**本次实际
+/// 发送**（`completed.max(started)`）起重新留满一个周期，而不是退回原槽位
+/// `slot + gap`（start 迟到 6 ms、completed 迟到 7 ms 时 `slot + gap` 仅剩
+/// 3 ms，下一帧会很快连发/突发）；开始准时（started 不晚于 `slot + gap/2`）
+/// 时保持 [`next_slot_after_send`] 语义：正常编码+发送耗时 6 ms 仍守原 10 ms
+/// 网格，只有 completed 跨过整周期才重锚到 `completed + gap`。
+fn next_slot_after_send_with_start(
+    slot: Instant,
+    gap: Duration,
+    started: Instant,
+    completed: Instant,
+) -> Instant {
+    if slot_is_late(slot, gap, started) {
+        // started 已迟到 → advance_slot 必然走重锚分支，返回 max + gap
+        advance_slot(slot, gap, completed.max(started))
+    } else {
+        next_slot_after_send(slot, gap, completed)
+    }
+}
+
 /// 两次发送之间是否构成需要重同步的大断档（墙钟或媒体时间戳任一超过阈值）。
 fn is_resync_gap(gap_ms: u128, ts_gap_ms: u64) -> bool {
     gap_ms > rtp::RESYNC_GAP_MS as u128 || ts_gap_ms > rtp::RESYNC_GAP_MS as u64
 }
 
-/// RTP marker 位：会话首包 / 采集不连续后的首包 / 时间戳大断档。
-fn should_set_marker(first_packet: bool, discontinuity: bool, gap_jump: bool) -> bool {
-    first_packet || discontinuity || gap_jump
+/// RTP marker 位：会话首包 / 采集不连续后的首包 / 时间戳大断档 /
+/// DTX/静音间隙后的首个真实包（§4.6）。
+fn should_set_marker(
+    first_packet: bool,
+    discontinuity: bool,
+    gap_jump: bool,
+    after_dtx_gap: bool,
+) -> bool {
+    first_packet || discontinuity || gap_jump || after_dtx_gap
+}
+
+/// 编码结果对 `dtx_gap_pending` 的影响：仅 `Ok(0)`（无负载空帧）置位；
+/// 编码错误（`None`）与超限/1–2 字节 DTX 静音包（`Some(n > 0)`）不置位。
+/// 既有 pending 在未成功发出真实包前保持不变（发送失败也保留）。
+fn dtx_gap_after_encoded(encoded_ok_len: Option<usize>, pending: bool) -> bool {
+    match encoded_ok_len {
+        Some(0) => true,
+        _ => pending,
+    }
+}
+
+/// 发送错误是否应打印：首错（`first`）或 `ErrorKind` 与上次不同才打印；
+/// 成功后 `prev` 复位 `None`，再次出错重新打印首条。
+fn should_log_send_error(
+    first: bool,
+    prev: Option<std::io::ErrorKind>,
+    kind: std::io::ErrorKind,
+) -> bool {
+    first || prev != Some(kind)
 }
 
 /// 返回 `pcm_buf` 需要从队首丢弃的交错样本数，使队列不超过 `max_frames` 帧。
@@ -1608,6 +1716,8 @@ enum ReadOutcome {
     Data,
     /// 拿到真实样本，但 WASAPI 报告与上一段不连续（DATA_DISCONTINUITY）
     DataDiscontinuity,
+    /// 拿到显式静音缓冲（SILENT / 空指针）：不产生媒体，直接跳过编码
+    Silent,
     /// 没有真实媒体（SILENT / 零帧），但 WASAPI 报告不连续：
     /// 不连续标志优先于静音，静音段的边界同样要记录。
     SilentDiscontinuity,
@@ -1617,9 +1727,11 @@ enum ReadOutcome {
     Error(i32),
 }
 
-/// 无真实媒体（零帧 / SILENT / 空指针）分支的读取结果。
+/// 零帧（`frames == 0`）分支的读取结果。
 /// `DATA_DISCONTINUITY` 必须在判 `SILENT` 之前处理，否则
 /// `SILENT | DATA_DISCONTINUITY` 会把边界标志吞掉。
+/// （`frames > 0` 且带 `SILENT`/空指针的显式静音缓冲由 `read_stereo`
+/// 直接返回 `ReadOutcome::Silent`/`SilentDiscontinuity`，与“无新数据”区分。）
 fn no_media_outcome(flags: u32) -> ReadOutcome {
     if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY != 0 {
         ReadOutcome::SilentDiscontinuity
@@ -1834,7 +1946,11 @@ impl LoopbackCapture {
             // 必须优先记录（no_media_outcome），静音段同样是新段边界。
             if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data_ptr.is_null() {
                 let _ = self.capture.ReleaseBuffer(frames);
-                return no_media_outcome(flags);
+                return if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY != 0 {
+                    ReadOutcome::SilentDiscontinuity
+                } else {
+                    ReadOutcome::Silent
+                };
             }
 
             let channels = self.format.channels;
@@ -2194,7 +2310,7 @@ mod tests {
         );
 
         // 模拟连续发送时隙：每轮先到 1 帧，裁剪到流水线深度，再发出 1 帧。
-        // 卡顿攒下的积压必须收敛到 1 帧流水线，而不是停在 40 ms 上限。
+        // 卡顿攒下的积压必须收敛到 2 帧流水线，而不是停在旧 40 ms 上限。
         let mut queued = FRAME_INTERLEAVED * 4;
         for _ in 0..4 {
             queued += FRAME_INTERLEAVED;
@@ -2369,6 +2485,290 @@ mod tests {
     }
 
     #[test]
+    fn reverse_stats_loop_and_frame_averages_use_separate_denominators() {
+        let shared = ReverseShared::new();
+        shared.stats.frames.fetch_add(4, Ordering::Relaxed);
+        shared.stats.loops.fetch_add(10, Ordering::Relaxed);
+        shared.stats.wait_us.fetch_add(1_000, Ordering::Relaxed);
+        shared.stats.read_us.fetch_add(2_000, Ordering::Relaxed);
+        shared.stats.encode_us.fetch_add(1_000, Ordering::Relaxed);
+        shared.stats.send_us.fetch_add(500, Ordering::Relaxed);
+        let snap = shared.take_stats();
+        assert_eq!(snap.frames, 4);
+        assert_eq!(snap.loops, 10);
+        // wait/read 按循环迭代数均分
+        assert!((snap.avg_loop_us(snap.wait_us) - 100.0).abs() < 1e-9);
+        assert!((snap.avg_loop_us(snap.read_us) - 200.0).abs() < 1e-9);
+        // encode/send 仍按实际组帧数均分
+        assert!((snap.avg_us(snap.encode_us) - 250.0).abs() < 1e-9);
+        assert!((snap.avg_us(snap.send_us) - 125.0).abs() < 1e-9);
+        // 零点分母按 1 算，避免除零
+        let zero = ReverseSnapshot::default();
+        assert_eq!(zero.avg_us(123), 123.0);
+        assert_eq!(zero.avg_loop_us(456), 456.0);
+        // take_stats 同时清零新字段
+        let after = shared.take_stats();
+        assert_eq!(after.loops, 0);
+        assert_eq!(after.frames, 0);
+    }
+
+    #[test]
+    fn next_slot_after_send_with_start_reanchors_from_late_start() {
+        let t0 = Instant::now();
+        // start 迟到 6 ms、completed 迟到 7 ms：必须从 completed 重锚到 +gap，
+        // 而不是退回原网格 slot+gap（只剩 3 ms 会迅速连发）。
+        let started = t0 + Duration::from_millis(6);
+        let completed = t0 + Duration::from_millis(7);
+        let next = next_slot_after_send_with_start(t0, GAP, started, completed);
+        assert_eq!(next, completed + GAP);
+        assert_ne!(next, t0 + GAP);
+        assert!(next >= started + GAP, "从本次实际发送起重新留满一个周期");
+        // start 准时、仅编码+发送耗时 6 ms：仍守原 10 ms 网格
+        assert_eq!(
+            next_slot_after_send_with_start(
+                t0,
+                GAP,
+                t0 + Duration::from_micros(500),
+                t0 + Duration::from_millis(6)
+            ),
+            t0 + GAP
+        );
+        assert_eq!(
+            next_slot_after_send_with_start(t0, GAP, t0, completed),
+            t0 + GAP
+        );
+        // start 迟到且 completed 跨过整周期：仍按完成时刻重锚
+        let crossed = t0 + Duration::from_millis(25);
+        assert_eq!(
+            next_slot_after_send_with_start(t0, GAP, started, crossed),
+            crossed + GAP
+        );
+        // start 迟到、completed 与 started 同刻：按 started+gap
+        assert_eq!(
+            next_slot_after_send_with_start(t0, GAP, started, started),
+            started + GAP
+        );
+    }
+
+    #[test]
+    fn trim_backlog_keeps_two_frames_and_does_not_advance_timestamp() {
+        let mut sender = FrameSender::new();
+        sender.timestamp = 10_000;
+        sender.seq = 4321;
+        let stats = ReverseStats::default();
+        let frames = 6;
+        let mut pcm_buf: Vec<i16> = (0..frames * FRAME_INTERLEAVED).map(|i| i as i16).collect();
+        let len_before = pcm_buf.len();
+        sender.trim_backlog(&mut pcm_buf, &stats);
+        assert_eq!(pcm_buf.len(), PCM_MAX_QUEUED_FRAMES * FRAME_INTERLEAVED);
+        // 峰值记录修剪前真实值
+        assert_eq!(stats.max_backlog.load(Ordering::Relaxed), len_before as u64);
+        let dropped = stats.dropped_samples.load(Ordering::Relaxed);
+        assert_eq!(dropped, (len_before - pcm_buf.len()) as u64);
+        // 丢弃本身不推进时间戳/序号，保留最新帧
+        assert_eq!(sender.timestamp, 10_000);
+        assert_eq!(sender.seq, 4321);
+        assert_eq!(pcm_buf[0], dropped as i16);
+        assert!(!sender.dtx_gap_pending);
+    }
+
+    #[test]
+    fn trim_backlog_respects_pending_compensation_boundaries() {
+        let mut sender = FrameSender::new();
+        sender.timestamp = 1_000;
+        // 既有补偿挂在“2 帧旧数据之后”
+        sender
+            .pending_ts_advances
+            .queue(2, rtp::FRAME_SAMPLES, &mut sender.timestamp);
+        sender.pending_discontinuities.queue(2);
+        let stats = ReverseStats::default();
+        let mut pcm_buf = vec![0i16; 5 * FRAME_INTERLEAVED];
+        sender.trim_backlog(&mut pcm_buf, &stats);
+        assert_eq!(pcm_buf.len(), 2 * FRAME_INTERLEAVED);
+        assert_eq!(
+            stats.dropped_samples.load(Ordering::Relaxed),
+            (3 * FRAME_INTERLEAVED) as u64
+        );
+        // 丢弃 3 帧跨过原 2 帧边界：既有补偿按 PendingTsAdvances 语义立即兑现，
+        // 而不是由丢弃本身额外推进时间戳。
+        assert_eq!(sender.timestamp, 1_000 + rtp::FRAME_SAMPLES);
+        // 不连续边界随丢弃前移到 0：下一帧即新段首帧（M=1）
+        assert_eq!(sender.pending_discontinuities.entries.front(), Some(&0));
+        // 队列裁剪到 2 帧上限，不存在同轮多发；发送节拍由 next_send_at 单独管理
+        assert!(pcm_buf.len() <= PCM_MAX_QUEUED_FRAMES * FRAME_INTERLEAVED);
+    }
+
+    #[test]
+    fn dtx_gap_marks_next_real_packet_and_only_sent_packets_consume_seq() {
+        // 仅 Ok(0) 置位；编码错误/超限/1–2 字节 DTX 包均不置位
+        assert!(dtx_gap_after_encoded(Some(0), false));
+        assert!(!dtx_gap_after_encoded(Some(1), false));
+        assert!(!dtx_gap_after_encoded(Some(2), false));
+        assert!(!dtx_gap_after_encoded(Some(rtp::OPUS_MAX_PAYLOAD), false));
+        assert!(!dtx_gap_after_encoded(
+            Some(rtp::OPUS_MAX_PAYLOAD + 1),
+            false
+        ));
+        assert!(!dtx_gap_after_encoded(None, false), "编码错误不置位");
+        // 已有间隙在真实包成功发出前保持
+        assert!(dtx_gap_after_encoded(None, true));
+        assert!(dtx_gap_after_encoded(Some(3), true));
+
+        // 连续 Ok(0) 空帧（间隔 <200ms、非 resync gap）后首个真实包 M=1，
+        // 期间不占序号，真实包只 +1
+        let mut sender = FrameSender::new();
+        sender.first_packet = false;
+        sender.seq = 0x1234;
+        for _ in 0..3 {
+            sender.dtx_gap_pending = dtx_gap_after_encoded(Some(0), sender.dtx_gap_pending);
+        }
+        assert!(sender.dtx_gap_pending);
+        let gap_jump = is_resync_gap(20, 20);
+        assert!(!gap_jump);
+        let marker =
+            should_set_marker(sender.first_packet, false, gap_jump, sender.dtx_gap_pending);
+        assert!(marker, "DTX 间隙后首个真实包必须置 M=1");
+        assert_eq!(sender.seq, 0x1234, "Ok(0) 空帧不占号");
+        sender.note_packet_sent(1_000);
+        assert_eq!(sender.seq, 0x1235, "真实包成功后序号只 +1");
+        assert!(!sender.dtx_gap_pending);
+        assert!(!should_set_marker(
+            sender.first_packet,
+            false,
+            false,
+            sender.dtx_gap_pending
+        ));
+
+        // 发送失败（不调用 note_packet_sent）保留间隙，下一个真实包仍置 M=1
+        let mut failed = FrameSender::new();
+        failed.first_packet = false;
+        failed.dtx_gap_pending = true;
+        assert!(should_set_marker(
+            failed.first_packet,
+            false,
+            false,
+            failed.dtx_gap_pending
+        ));
+        assert!(failed.dtx_gap_pending);
+        failed.note_packet_sent(2_000);
+        assert!(!failed.dtx_gap_pending);
+    }
+
+    #[test]
+    fn send_error_log_kind_change_and_success_reset() {
+        use std::io::ErrorKind;
+        assert!(should_log_send_error(true, None, ErrorKind::TimedOut));
+        assert!(!should_log_send_error(
+            false,
+            Some(ErrorKind::TimedOut),
+            ErrorKind::TimedOut
+        ));
+        assert!(should_log_send_error(
+            false,
+            Some(ErrorKind::TimedOut),
+            ErrorKind::ConnectionReset
+        ));
+        // 成功发送复位 None：之后再次出错重新打印首条
+        assert!(should_log_send_error(false, None, ErrorKind::TimedOut));
+
+        let mut sender = FrameSender::new();
+        sender.last_send_error_kind = Some(ErrorKind::WouldBlock);
+        sender.note_packet_sent(1);
+        assert_eq!(sender.last_send_error_kind, None);
+    }
+
+    fn test_capture_state() -> CaptureState {
+        let now = Instant::now();
+        CaptureState {
+            capture: None,
+            resampler: None,
+            last_capture_attempt: None,
+            device_id: None,
+            last_device_check: now,
+            last_capture_fail_log: now,
+            read_errors: 0,
+            loopback: Vec::new(),
+            resampled: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn wait_for_data_returns_immediately_when_frame_due() {
+        let state = test_capture_state();
+        let stats = ReverseStats::default();
+        let now = Instant::now();
+        let start = Instant::now();
+        state.wait_for_data(true, now - Duration::from_millis(1), None, &stats);
+        assert!(
+            start.elapsed() < Duration::from_millis(2),
+            "已到期帧不得等待：{:?}",
+            start.elapsed()
+        );
+        assert!(stats.wait_us.load(Ordering::Relaxed) < 2_000);
+    }
+
+    #[test]
+    fn wait_for_data_sleeps_exact_remaining_without_five_ms_floor() {
+        let state = test_capture_state();
+        let stats = ReverseStats::default();
+        let start = Instant::now();
+        state.wait_for_data(true, start + Duration::from_millis(3), None, &stats);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(2),
+            "应睡到接近剩余时长：{elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "不得回退 5 ms 下限（旧实现必 ≥5 ms）：{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_data_idle_without_capture_waits_timeout() {
+        let state = test_capture_state();
+        let stats = ReverseStats::default();
+        let start = Instant::now();
+        state.wait_for_data(false, start, None, &stats);
+        let elapsed = start.elapsed();
+        let timeout = Duration::from_millis(WAIT_TIMEOUT_MS as u64);
+        assert!(elapsed >= timeout - Duration::from_millis(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(40), "{elapsed:?}");
+        assert!(stats.wait_us.load(Ordering::Relaxed) >= 8_000);
+    }
+
+    #[test]
+    fn preallocated_loop_buffers_cover_hot_path_without_realloc() {
+        let (mut loopback, mut resampled, mut pcm_buf) = preallocated_loop_buffers();
+        assert!(loopback.capacity() >= MAX_FRAME_BACKLOG * 4);
+        assert!(resampled.capacity() >= MAX_FRAME_BACKLOG);
+        assert!(
+            pcm_buf.capacity() >= MAX_FRAME_BACKLOG + PCM_MAX_QUEUED_FRAMES * FRAME_INTERLEAVED
+        );
+
+        let cap = loopback.capacity();
+        loopback.extend((0..MAX_FRAME_BACKLOG * 4).map(|_| 0.0f32));
+        assert_eq!(
+            loopback.capacity(),
+            cap,
+            "192 kHz 立体声 40 ms 量级不应扩容"
+        );
+        loopback.clear();
+        assert_eq!(loopback.capacity(), cap, "clear 不得缩容");
+
+        let cap = resampled.capacity();
+        resampled.extend((0..MAX_FRAME_BACKLOG).map(|_| 0.0f32));
+        assert_eq!(resampled.capacity(), cap);
+
+        let cap = pcm_buf.capacity();
+        pcm_buf.extend((0..PCM_MAX_QUEUED_FRAMES * FRAME_INTERLEAVED).map(|_| 0i16));
+        pcm_buf.extend((0..MAX_FRAME_BACKLOG).map(|_| 0i16));
+        assert_eq!(pcm_buf.capacity(), cap, "已有 2 帧 + 追加 4 帧不应扩容");
+        pcm_buf.drain(..FRAME_INTERLEAVED);
+        assert_eq!(pcm_buf.capacity(), cap, "drain 不得缩容");
+    }
+
+    #[test]
     fn slow_send_reanchors_next_slot_after_completion() {
         // 模拟 encode/send_to 耗时 25 ms > 10 ms 间隔：下一槽位必须从完成时刻重锚
         let t0 = Instant::now();
@@ -2508,10 +2908,20 @@ mod tests {
 
     #[test]
     fn marker_is_set_for_discontinuity_and_long_gaps() {
-        assert!(should_set_marker(true, false, false), "会话首包");
-        assert!(should_set_marker(false, true, false), "采集不连续后的首包");
-        assert!(should_set_marker(false, false, true), "时间戳大断档");
-        assert!(!should_set_marker(false, false, false), "连续正常包不置 M");
+        assert!(should_set_marker(true, false, false, false), "会话首包");
+        assert!(
+            should_set_marker(false, true, false, false),
+            "采集不连续后的首包"
+        );
+        assert!(should_set_marker(false, false, true, false), "时间戳大断档");
+        assert!(
+            should_set_marker(false, false, false, true),
+            "DTX/静音间隙后的首个真实包"
+        );
+        assert!(
+            !should_set_marker(false, false, false, false),
+            "连续正常包不置 M"
+        );
         // 大断档判据：墙钟或媒体时间戳任一超过阈值
         assert!(!is_resync_gap(200, 200));
         assert!(is_resync_gap(201, 0));

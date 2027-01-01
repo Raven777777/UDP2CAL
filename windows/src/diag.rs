@@ -396,8 +396,10 @@ pub(crate) fn log_periodic_stats(session: &Session) {
     // 反向链路统计由 UI 线程汇总：发送线程内**不得**做文件 I/O，
     // 否则一次慢写盘就会打断 RTP（实测每 30 s 一次破音）
     let r = session.take_reverse_stats();
+    // wait/read 每次发送循环都累加（含静音期），按循环数均分；encode/send
+    // 只在真正组帧编码时发生，仍按帧数均分。
     logf!(
-        "[Reverse] 30s: 包={} 字节={} 编码错误={} 超限={} 丢样={} 发送错误={} 发送中断={} 帧={} 均值us(wait/read/encode/send)={:.0}/{:.0}/{:.0}/{:.0} 积压峰值={}ms",
+        "[Reverse] 30s: 包={} 字节={} 编码错误={} 超限={} 丢样={} 发送错误={} 发送中断={} 帧={} 均值us(wait/read按循环,encode/send按帧)={:.0}/{:.0}/{:.0}/{:.0} 积压峰值={}ms",
         r.packets,
         r.bytes,
         r.encode_errors,
@@ -406,8 +408,8 @@ pub(crate) fn log_periodic_stats(session: &Session) {
         r.send_errors,
         r.gaps,
         r.frames,
-        r.avg_us(r.wait_us),
-        r.avg_us(r.read_us),
+        r.avg_loop_us(r.wait_us),
+        r.avg_loop_us(r.read_us),
         r.avg_us(r.encode_us),
         r.avg_us(r.send_us),
         r.max_backlog / 2 * 10 / 480

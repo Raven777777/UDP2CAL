@@ -131,7 +131,7 @@ v1.4.0 及之前的 `Udp2CalProtocol.kt` 是 `protocol/rtp.rs` + `protocol/proto
 | UI（Windows） | iced 0.14（tiny-skia 软件渲染，禁用 wgpu） | 固定窗口、深色卡片、实时电平；单行状态栏按连接状态切换；提示以固定与统计卡同高的非交互浮层覆盖统计卡区域，不占基础布局 |
 | 网络 | Kotlin Coroutines / Rust tokio | 控制包与正向 RTP **共用一个 socket**，靠首字节解复用；Windows 防火墙覆盖专用/公用网络，仅对本地子网放行 |
 | 采集（Android） | `AudioRecord` 48 kHz 单声道 | `READ_BLOCKING` 累积到整帧再编码；语音模式决定音源与 AEC（创建时定型） |
-| 采集（Windows） | WASAPI Loopback，事件驱动 | 10 ms 组帧 + 1 帧节拍整形；发送队列上限 2 帧，超额丢最旧，不做无界积压 |
+| 采集（Windows） | WASAPI Loopback，事件驱动 | 10 ms 组帧 + 1 帧节拍整形；发送队列上限 2 帧，超额丢最旧（不推进时间戳/序号，不做无界积压）；单次读入重采样缓冲 40 ms 截断 |
 | 编码 | libopus 1.6.1（JNI / audiopus，双端同一份 `opus-src`） | Deep PLC；DRED 不启用（接收端无解析/恢复路径）；负载上限 1275 字节，超限丢帧不截断 |
 | 时钟 | 三个时间参考 | RTP 媒体时间、接收端 QPC/`Instant`、声卡设备进度（Windows `IAudioClock::GetPosition`，Android 播放头）；映射规则见协议 7.9/7.10 |
 | 输出（Windows） | cpal 0.18 / WASAPI | 无锁 SPSC 环（341 ms）+ 显式 10 ms 设备缓冲 + 事件驱动回调 |
@@ -461,7 +461,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | `udp2cal-decode` | 按播放头拉取、解码/PLC、FEC 前瞻与 trim 解码（锁外）、两级漂移校正、重采样、写环；仅在 `ring_ms < DECODE_LIMIT_MS` 时生产；`underrun` 仅在 `playback_active` 计数；输出缓冲只给 480 样本 | 网络 IO、用定时器当节拍 |
 | `cpal_wasapi_out`（cpal 回调线程） | pop PCM、补静音、发布 `played_frames` 与**写入后** `device_latency`、seqlock 发布**写入后**设备时钟采样（帧与时刻均加本批）、unpark | 加锁、分配、调用 Opus、写日志 |
 | `udp2cal-audio` | 仅构建并持有 cpal 输出流，就绪后 park（取消置位后 drop 流）；`AudioWriter::drop` 最多等 2.5 s 后分离，流构建把剩余预算交给 cpal 激活超时 | 处理回调（回调在 `cpal_wasapi_out`）、无界 join |
-| `reverse-capture` | WASAPI 环回（事件驱动，`SetEventHandle` 失败用无 EVENTCALLBACK 重建回退轮询）→ 10 ms 组帧 → 1 帧节拍整形（`advance_slot` + `next_slot_after_send`；队列上限 2 帧，超额丢最旧）→ `PendingDiscontinuities` 兑现 `M=1` → Opus → RTP | 无界应用层积压、等待 ACK |
+| `reverse-capture` | WASAPI 环回（事件驱动，`SetEventHandle` 失败用无 EVENTCALLBACK 重建回退轮询）→ 10 ms 组帧 → 1 帧节拍整形（`advance_slot` + `next_slot_after_send_with_start`：开始迟到即从实际发送重锚；队列上限 2 帧，超额丢最旧、不推进时间戳/序号）→ `PendingDiscontinuities` / `dtx_gap_pending` 兑现 `M=1` → Opus → RTP；等待已到期立即返回，无高精度定时器/采集时按精确剩余时长睡眠（无 5 ms 兜底） | 无界应用层积压、等待 ACK |
 | 发现监听线程（`start_broadcast_listener`，绑定 `0.0.0.0:44043`） | 仅应答 `DISCOVER_REQ`（先校验再按源/全局限流，单播回复） | 触碰音频路径、周期广播 |
 | `reverse-stop` / restart worker | `ReverseSender::stop()` 2.5 s 有界等待后分离；`RestartQueue` 合并最新重启请求并按代号校验；仅 `worker_active` 为真时 `pending` 才算在途，孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 重新调度 | 阻塞 UI 线程、触碰过期代号发送器、死线程检测/配置更新被永久压制 |
 
@@ -485,8 +485,11 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 重同步阈值按样本精确比较 | `RESYNC_GAP_SAMPLES = 9600`，`gap_samples > 9600` | 200.02 ms（9601）不被向下取整漏判；非整帧走相位分支，对齐的 10080 样本走 `M=1` 分支 |
 | flush 只投递请求 | `audio.rs::Ring::request_flush` / `apply_pending_flush` | `tail` 归消费者所有；生产者直接写会让 `len()` 回绕成 `usize::MAX`，解码线程永久停产（静默死锁）。消费者落地顺序为**先推进 `tail` 再 CAS 清 `flush_to`**（期间生产者投递的新请求不被覆盖）；`len()` 在读取 `flush_to` 之后复核 `tail`，避免看到中间态旧水位 |
 | 设备枚举 panic 隔离与有界初始化/回收 | `audio.rs::catch_device_panic` / `find_vb_cable_device_guarded` / `join_thread_bounded` | cpal 0.18 设备枚举/配置查询内部有 `expect`/`unwrap`：`detect_vb_cable`（UI 线程）与 `start_audio`（解码线程）各自捕获 panic 并按无 VB-Cable/回退默认设备或返回 `Err("音频设备枚举异常")`；输出流构建每次尝试把 2.5 s 剩余预算交给 `build_output_stream(timeout)`，取消后不再 `play`/不回报；`AudioWriter::drop` 最多 2.5 s 轮询 `is_finished` 后分离（不无界 join） |
-| 1 帧节拍整形 | `capture.rs`：开始发送按半帧重锚（`advance_slot`），发送完成后仅当 `completed > slot + gap` 才重锚（`next_slot_after_send`）；队列上限 2 帧，超额丢最旧 | 环回事件成簇交货，直接发会让接收端水位呈锯齿；按完成时刻半帧重锚会把正常耗时 6 ms 的发送周期永久拉长，所以只用完成时刻防跨周期 |
-| 采集不连续性兑现 | `capture.rs::PendingDiscontinuities` | `DATA_DISCONTINUITY` 提前于帧边界到达时不能直接置 marker；按帧计数在新段首包（含静音段后）兑现为 `M=1` |
+| 1 帧节拍整形 | `capture.rs`：开始发送按半帧重锚（`advance_slot`）；发送完成后由 `next_slot_after_send_with_start` 决定：开始已迟到（> 半帧）时从本次实际发送（`completed.max(started)`）起重锚 `+gap`，开始准时则仅当 `completed > slot + gap` 才重锚（`next_slot_after_send`）；队列上限 2 帧，超额丢最旧且不推进时间戳/序号 | 环回事件成簇交货，直接发会让接收端水位呈锯齿；按完成时刻半帧重锚会把正常耗时 6 ms 的发送周期永久拉长，所以开始准时只用完成时刻防跨周期；开始迟到 > 半帧若仍退回原 `slot + gap` 会让下一帧很快连发（突发） |
+| 采集不连续与 DTX/静音兑现 | `capture.rs::PendingDiscontinuities` / `FrameSender.dtx_gap_pending` | `DATA_DISCONTINUITY` 提前于帧边界到达时不能直接置 marker；按帧计数在新段首包（含静音段后）兑现为 `M=1`。编码 `Ok(0)` 或显式 `SILENT` 缓冲跳过编码且队列为空时置 `dtx_gap_pending`，下一真实包置 `M=1`；编码错误/超限/1–2 字节 DTX 包不置位；仅成功发出 `len > 0` 包后清除，发送失败保留 |
+| 反向分段耗时与统计口径 | `capture.rs::ReverseStats.loops` / `ReverseSnapshot::avg_loop_us` / `avg_us` | `wait_us`/`read_us` 每个发送循环累加（含静音期），按 `loops` 均分；`encode_us`/`send_us` 仅在组帧编码/发送时累加，按 `frames` 均分；`[Reverse] 30s` 日志分列两套口径 |
+| 发送错误日志种类可见 | `capture.rs::should_log_send_error` + `last_send_error_kind` | 首错或 `ErrorKind` 变化经 `defer_logf!` 打印（不阻塞发送线程）；成功发送复位 `None`，恢复后再错重新打印首条 |
+| 发送循环等待无 5 ms 兜底 | `capture.rs::CaptureState::wait_for_data` | 待发帧到点立即返回（无论有无 capture/timer）；有高精度定时器用 `wait_until`；无定时器/采集时按精确剩余时长睡眠（上限 `WAIT_TIMEOUT_MS`）；空闲无采集睡 `WAIT_TIMEOUT_MS`；热路径缓冲按 48k/192k 40 ms 与 2+4 帧上界预分配 |
 | 节拍等待用高精度定时器 | `hires.rs::HiResTimer`（`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`） | Windows 默认定时器分辨率 15.6 ms，会把 10 ms 网格量化成 15.6 ms 的稳定偏移（实测 avg 迟到 15.8 ms）。不调 `timeBeginPeriod`：那是进程级全局状态 |
 | 重锚帧不计入迟到统计 | `capture.rs::ReverseStats.reanchors` | 迟到量描述"网格多准"，不是"停顿多久"：一次 8 s 无声间隔曾把窗口均值从 0.3 ms 拉到 4.2 ms |
 | PCM 环满丢最旧（防御路径） | `audio.rs::Ring::push_latest` + 既有 flush 通道 | 只丢新样本等于把满载延迟永久保留；丢掉未播的旧数据才能把水位压回目标（`满丢旧数据=` 计数）。当前解码线程受 `DECODE_LIMIT_MS` 门控，正常播放水位不会逼近 341 ms 环容量，该路径与 `dropped`/`满丢旧数据` 计数属防御/会话层机制，正常统计应为 0 |
