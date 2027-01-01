@@ -89,22 +89,30 @@ pub(crate) enum FirewallOutcome {
 /// 先删后加（会互相删掉刚写的规则）。只锁后台线程，UI 线程绝不持锁。
 static FIREWALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 后台防火墙任务与 UI 之间共享的“当前生效/待生效端口 + 代次”。
+/// 后台防火墙任务与 UI 之间共享的“当前生效/待生效端口 + 已提交端口 + 代次”。
 ///
 /// 启动防火墙任务捕获的是启动瞬间的端口/代次；若用户随后改用新端口启动，
 /// 旧任务必须在前置检查与持锁后再次核对，否则管理员权限下旧任务晚到会把
 /// 规则删回旧端口，阻断新端口。UI 结果应用同样按代次丢弃过期结果。
+///
+/// `port` 是任务当前目标（pending 期间为新端口），`committed_port` 只由
+/// 配置提交点（`finish_start` / `PortChangeFailed` 回退）更新，初始化即
+/// 启动有效端口；过期任务收敛以已提交端口为准，避免把规则停在已被放弃的
+/// pending 端口上。
 #[derive(Debug)]
 struct FirewallGate {
     generation: AtomicU64,
     port: AtomicU32,
+    committed_port: AtomicU32,
 }
 
 impl FirewallGate {
     fn new(port: u16) -> Self {
+        let port = u32::from(port);
         Self {
             generation: AtomicU64::new(0),
-            port: AtomicU32::new(u32::from(port)),
+            port: AtomicU32::new(port),
+            committed_port: AtomicU32::new(port),
         }
     }
 
@@ -131,6 +139,15 @@ impl FirewallGate {
 
     fn set_port(&self, port: u32) {
         self.port.store(port, Ordering::SeqCst);
+    }
+
+    fn committed_port(&self) -> u32 {
+        self.committed_port.load(Ordering::SeqCst)
+    }
+
+    /// 仅在配置提交点更新：过期任务收敛以它为目标，而非未提交的 pending 端口。
+    fn commit_port(&self, port: u32) {
+        self.committed_port.store(port, Ordering::SeqCst);
     }
 
     /// 超时/取消时推进代次，让尚未执行或在途的旧任务结果失效。
@@ -178,8 +195,8 @@ fn lock_firewall_until(deadline: Instant) -> Option<std::sync::MutexGuard<'stati
     lock_until(&FIREWALL_LOCK, deadline, FIREWALL_LOCK_POLL)
 }
 
-/// 持锁调用返回后的目标判定（纯函数）：仍为当前目标 / 需收敛到当前有效端口 /
-/// 当前有效端口不可用。
+/// 持锁调用返回后的目标判定（纯函数）：仍为当前目标 / 需收敛到已提交端口 /
+/// 已提交端口不可用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StaleCorrection {
     Current,
@@ -190,6 +207,7 @@ enum StaleCorrection {
 fn stale_correction(
     gate_generation: u64,
     gate_port: u32,
+    committed_port: u32,
     expected_generation: u64,
     expected_port: u32,
 ) -> StaleCorrection {
@@ -201,9 +219,11 @@ fn stale_correction(
     ) {
         return StaleCorrection::Current;
     }
-    match u16::try_from(gate_port) {
+    // 任务已过期：gate_port 可能仍是未提交的 pending 端口（随后可能被
+    // Busy/超时放弃），收敛必须以已提交端口为目标。
+    match u16::try_from(committed_port) {
         Ok(port) if port != 0 => StaleCorrection::ApplyPort(port),
-        _ => StaleCorrection::Unavailable(gate_port),
+        _ => StaleCorrection::Unavailable(committed_port),
     }
 }
 
@@ -216,9 +236,9 @@ fn converge_rule_to_port(port: u16) {
 }
 
 /// 防火墙调用完成、释放锁前复核目标：若期间超时/新启动推进了代次或改了
-/// 目标端口，本任务刚写入的防火墙规则必须收敛到当前有效端口，否则旧规则
+/// 目标端口，本任务刚写入的防火墙规则必须收敛到已提交端口，否则旧规则
 /// 会被留在错误端口而结果又被丢弃（防火墙副作用无人回滚）。最多纠正一次；
-/// 当前有效端口不可用时回退恢复 `fallback_port`（若提供）并记录明确错误。
+/// 已提交端口不可用时回退恢复 `fallback_port`（若提供）并记录明确错误。
 fn reconcile_stale_firewall(
     gate: &FirewallGate,
     generation: u64,
@@ -226,23 +246,30 @@ fn reconcile_stale_firewall(
     fallback_port: Option<u16>,
 ) {
     let (current_generation, current_port) = gate.snapshot();
-    match stale_correction(current_generation, current_port, generation, expected_port) {
+    let committed_port = gate.committed_port();
+    match stale_correction(
+        current_generation,
+        current_port,
+        committed_port,
+        generation,
+        expected_port,
+    ) {
         StaleCorrection::Current => {}
         StaleCorrection::ApplyPort(port) => {
             logf!(
-                "[Firewall] 任务已过期（目标端口 {expected_port}），将规则收敛到当前有效端口 {port}"
+                "[Firewall] 任务已过期（目标端口 {expected_port}），将规则收敛到已提交端口 {port}"
             );
             converge_rule_to_port(port);
         }
         StaleCorrection::Unavailable(port) => match fallback_port {
             Some(fallback) => {
                 logf!(
-                    "[Firewall] 任务已过期且当前有效端口无效（{port}），回退恢复端口 {fallback} 规则"
+                    "[Firewall] 任务已过期且已提交端口无效（{port}），回退恢复端口 {fallback} 规则"
                 );
                 converge_rule_to_port(fallback);
             }
             None => {
-                logf!("[Firewall] 任务已过期且当前有效端口无效（{port}），无法收敛防火墙规则");
+                logf!("[Firewall] 任务已过期且已提交端口无效（{port}），无法收敛防火墙规则");
             }
         },
     }
@@ -292,8 +319,8 @@ fn run_firewall_attempt(
         }
     };
     // 持锁期间任务可能已超时/被新启动取代：结果仍按过期丢弃，但刚产生的
-    // 防火墙副作用必须在释放锁前收敛到当前有效端口；端口不可用时回退恢复
-    // 原端口规则。
+    // 防火墙副作用必须在释放锁前收敛到已提交端口；已提交端口不可用时回退
+    // 恢复原端口规则。
     let fallback_port = u16::try_from(old_port).ok().filter(|p| *p != 0);
     reconcile_stale_firewall(&gate, generation, expected_port, fallback_port);
     drop(_guard);
@@ -549,6 +576,23 @@ fn clear_notice_template_key(slot: &mut Option<Notice>, key: &str) {
     };
 }
 
+/// 点击「启动」时的输入校验类提示 key：合法启动只清这些条目，
+/// 其它未解决 Error（配置保存失败、自启失败、防火墙失败等）必须保留。
+const VALIDATION_NOTICE_KEYS: [&str; 5] = [
+    "notice.ip_empty",
+    "notice.ip_invalid",
+    "notice.port_invalid",
+    "notice.port_zero",
+    "notice.port_reserved",
+];
+
+/// 合法启动取代旧的输入校验类提示；其它未解决 Error 原样保留。
+fn clear_validation_notices(slot: &mut Option<Notice>) {
+    for key in VALIDATION_NOTICE_KEYS {
+        clear_notice_template_key(slot, key);
+    }
+}
+
 /// 持续告警按来源拆分：托盘降级永不被启动成功清除；启动时防火墙失败可由
 /// 后续成功启动（本次无防火墙错误）覆盖清除。
 #[derive(Debug, Clone, Default)]
@@ -630,6 +674,9 @@ fn synced_address_inputs(ip: &str, port: u32) -> (String, String, bool) {
 }
 
 /// 只清 Info 级瞬时提示，Error（如自启保存失败、配置保存失败）必须保留。
+///
+/// 当前生产仅写入 `Error`，因此对现有提示为空操作；`Info` 为保留级别，
+/// 样式与合并路径保留，后续需要瞬时状态提示时启用。
 fn clear_info_slot(notice: &mut Option<Notice>) {
     if notice
         .as_ref()
@@ -648,8 +695,13 @@ pub(crate) struct StatusInfo {
 /// 提示行的语义级别。
 /// 历史实现靠中文子串（"失败/无效/不能/断开/不是合法"）猜测配色，
 /// 任何文案调整都会让颜色错位；改为在写入处显式声明。
+///
+/// 当前生产仅写入 `Error`；`Info` 为保留级别（样式、合并与
+/// `clear_info_notice` 清理路径保留），`clear_info_notice` 仅清 Info，
+/// 对 Error 为空操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoticeLevel {
+    /// 保留级别：当前生产不写入，仅测试/后续瞬时状态使用
     Info,
     Error,
 }
@@ -668,7 +720,9 @@ pub(crate) struct AppState {
     pub(crate) last_bitrate: f32,
     pub(crate) last_level_db: f32,
     /// 瞬时提示（输入校验 / 本次操作失败 / 局部设置错误）。
-    /// 启动成功只清非 Error 级提示；pending 的应用状态由 `pending_start` 派生。
+    /// 启动成功只清非 Error 级提示；pending 期间后台静默应用防火墙规则，
+    /// view 仅从 `pending_start` 派生 Start 禁用/灰显与地址只读框，
+    /// 有局部 Error 时才显示提示浮层。
     pub(crate) notice: Option<Notice>,
     /// 持续告警（托盘降级、启动时防火墙失败），按来源独立存取。
     persistent_notices: PersistentNotices,
@@ -879,6 +933,10 @@ pub(crate) fn run() -> Result<(), iced::Error> {
     })
     .run();
 
+    // 事件循环已结束（无论正常退出还是出错）：实时线程经延迟队列入队的
+    // 日志在这里最后落盘一次，不依赖下一次 StatusUpdate。
+    logger::flush_deferred();
+
     // 事件循环已结束：在主线程显式释放唯一持有的托盘对象，触发平台 Drop
     // （NIM_DELETE/DestroyWindow）；无论正常退出还是出错都执行。
     tray::shutdown_tray();
@@ -918,7 +976,10 @@ impl AppState {
         }
     }
 
-    /// 配置保存成功后清理瞬时提示：只清掉非 Error 级提示。
+    /// 配置保存成功后清理瞬时提示：只清掉 Info 级提示。
+    ///
+    /// 当前生产仅写入 `Error`，因此对现有提示为空操作；`Info` 为保留级别
+    /// （样式与合并路径保留），`clear_info_notice` 仅清 Info、对 Error 为空操作。
     ///
     /// 防火墙规则添加失败、自启保存失败等 Error 提示不能因为一次成功的
     /// 配置保存或启动成功就消失：入站仍被拦截/设置仍可能未持久化，而
@@ -950,10 +1011,12 @@ impl AppState {
     /// 防火墙任务成功（或同端口失败但允许继续）后真正提交配置并进入运行态。
     ///
     /// 提示合并规则：
-    /// - 保存成功 + 无防火墙错误：仅清 Info 级瞬时提示（保留 pending 期间
-    ///   自启保存失败等 Error 提示；持续告警保留）；
+    /// - 保存成功 + 无防火墙错误：仅清 Info 级提示（当前生产不写 Info，实际
+    ///   为空操作；保留 pending 期间自启保存失败等 Error 提示；持续告警保留）；
     /// - 保存成功 + 同端口防火墙失败：展示带管理员重试指引的防火墙提示；
-    /// - 保存失败 + 防火墙错误：合并展示两者，避免防火墙错误只进日志；
+    /// - 保存失败 + 防火墙错误：合并展示两条独立模板 Error（防火墙 + 配置
+    ///   保存失败），避免防火墙错误只进日志，且后续保存成功可定向清除
+    ///   `notice.config_save_failed` 而保留防火墙错误；
     /// - 保存失败 + 无防火墙错误：保留 `persist_config` 写入的提示。
     ///
     /// 本次无防火墙错误说明防火墙规则已可用：清除旧的启动防火墙告警
@@ -971,6 +1034,7 @@ impl AppState {
         let saved = self.persist_config();
         self.session.set_listen_port(port as u32);
         self.firewall_gate.set_port(port as u32);
+        self.firewall_gate.commit_port(port as u32);
 
         // 上次音频初始化失败过则重试一次（例如用户刚装好 VB-Cable）
         if matches!(
@@ -1014,16 +1078,29 @@ impl AppState {
                 self.clear_info_notice();
             }
             (Err(save_err), Some(err)) => {
-                // 即将写入的组合告警已包含本次保存失败：移除 persist_config
-                // 刚写入的单项 config_save_failed，避免同一错误重复展示；
-                // 其它无关本地 Error 保留并合并。
+                // 先移除 persist_config 刚写入的单项 config_save_failed，再按
+                // 合并语义依次写入两条独立模板 Error（防火墙失败 + 配置保存
+                // 失败）：后续 persist_config 成功只定向清 config_save_failed，
+                // 防火墙错误仍会保留，不会残留不可清除的组合文案。
                 clear_notice_template_key(&mut self.notice, "notice.config_save_failed");
                 set_notice(
                     &mut self.notice,
                     Notice::template(
-                        "notice.firewall_and_config_save_failed",
+                        "notice.firewall_failed",
                         NoticeLevel::Error,
-                        &[("firewall", err), ("save_err", save_err)],
+                        &[
+                            ("port", port.to_string()),
+                            ("old_port", old_port.to_string()),
+                            ("err", err),
+                        ],
+                    ),
+                );
+                set_notice(
+                    &mut self.notice,
+                    Notice::template(
+                        "notice.config_save_failed",
+                        NoticeLevel::Error,
+                        &[("err", save_err)],
                     ),
                 );
             }
@@ -1039,8 +1116,11 @@ impl AppState {
     /// 回到停止态：复位会话与所有随运行态变化的界面字段。
     ///
     /// `disable_reverse` 保留 ToggleRunning 的额外副作用；提示行由调用方
-    /// 按各自语义处理（停止时只清 Info 提示、引擎错误时写入错误文本）。
+    /// 按各自语义处理（停止时只清 Info 提示、引擎错误时合并不覆盖写入错误文本）。
     fn reset_to_stopped(&mut self, disable_reverse: bool) {
+        // 停止路径及时落盘实时线程经延迟队列入队的日志（如反向发送线程
+        // 退出日志），不依赖后续是否还有 StatusUpdate。
+        logger::flush_deferred();
         self.session.set_running(false);
         if disable_reverse {
             self.session.set_reverse_enabled(false);
@@ -1113,7 +1193,9 @@ impl AppState {
                 self.reverse_enabled = enabled;
                 self.session.set_reverse_enabled(enabled);
                 self.config.set_reverse_enabled(enabled);
-                let _ = self.persist_config();
+                if self.persist_config().is_ok() {
+                    self.clear_info_notice();
+                }
                 Task::none()
             }
             Message::SetWaterTarget(ms) => {
@@ -1212,7 +1294,8 @@ impl AppState {
                     return Task::none();
                 };
                 // 仅清 Info 级提示；pending 期间自启保存失败等 Error 保留
-                // （Pending 应用状态由 pending_start 派生，已随手清除）。
+                // （pending_start 已清除；view 仅从 pending_start 派生 Start
+                // 禁用/灰显与地址只读框，有局部 Error 时才显示提示浮层）。
                 self.clear_info_notice();
                 match outcome {
                     FirewallOutcome::Busy => {
@@ -1253,6 +1336,8 @@ impl AppState {
                         // 失败后仍使用原端口：统一回写 ip_input/port_input/port_valid
                         self.sync_address_inputs(&ip, old_port);
                         self.firewall_gate.set_port(old_port);
+                        // 回退到原已提交端口（显式保持 committed_port 与有效端口一致）
+                        self.firewall_gate.commit_port(old_port);
                         // 合并保留 pending 期间未解决的本地 Error，不静默覆盖
                         set_notice(&mut self.notice, notice);
                         Task::none()
@@ -1306,30 +1391,31 @@ impl AppState {
                 let port: u16 = match self.port_input.parse() {
                     Ok(p) => p,
                     Err(_) => {
-                        self.notice = Some(Notice::template(
-                            "notice.port_invalid",
-                            NoticeLevel::Error,
-                            &[],
-                        ));
+                        set_notice(
+                            &mut self.notice,
+                            Notice::template("notice.port_invalid", NoticeLevel::Error, &[]),
+                        );
                         return Task::none();
                     }
                 };
                 if port == 0 {
-                    self.notice = Some(Notice::template(
-                        "notice.port_zero",
-                        NoticeLevel::Error,
-                        &[],
-                    ));
+                    set_notice(
+                        &mut self.notice,
+                        Notice::template("notice.port_zero", NoticeLevel::Error, &[]),
+                    );
                     return Task::none();
                 }
                 // 44043 是常驻发现服务的绑定端口：监听它必定冲突，
                 // 而且坏端口一旦落盘，之后每次启动都会失败。
                 if port == protocol::DISCOVER_PORT {
-                    self.notice = Some(Notice::template(
-                        "notice.port_reserved",
-                        NoticeLevel::Error,
-                        &[("port", port.to_string())],
-                    ));
+                    set_notice(
+                        &mut self.notice,
+                        Notice::template(
+                            "notice.port_reserved",
+                            NoticeLevel::Error,
+                            &[("port", port.to_string())],
+                        ),
+                    );
                     return Task::none();
                 }
                 // 监听地址必须是本机地址；空/非法值会让 bind 直接失败。
@@ -1337,24 +1423,30 @@ impl AppState {
                 // localhost（忽略大小写）与合法多段主机名。
                 let raw_ip = self.ip_input.trim();
                 if raw_ip.is_empty() {
-                    self.notice =
-                        Some(Notice::template("notice.ip_empty", NoticeLevel::Error, &[]));
+                    set_notice(
+                        &mut self.notice,
+                        Notice::template("notice.ip_empty", NoticeLevel::Error, &[]),
+                    );
                     return Task::none();
                 }
                 let Some(ip) = config::normalize_listen_ip(raw_ip) else {
-                    self.notice = Some(Notice::template(
-                        "notice.ip_invalid",
-                        NoticeLevel::Error,
-                        &[("ip", raw_ip.to_string())],
-                    ));
+                    set_notice(
+                        &mut self.notice,
+                        Notice::template(
+                            "notice.ip_invalid",
+                            NoticeLevel::Error,
+                            &[("ip", raw_ip.to_string())],
+                        ),
+                    );
                     return Task::none();
                 };
 
                 // 端口变化必须先落实防火墙规则，再提交配置/启动监听。
                 // netsh/COM 放到后台线程执行，避免普通权限/规则不匹配时
                 // 冻结 UI 数秒；完成前进入 pending 中间态并用代次防过期覆盖。
-                // pending 的“正在应用”文案由 view 从 pending_start 派生，
-                // 不占用通用 notice 槽，避免被设置切换的 clear_info_notice 清掉。
+                // pending 期间后台静默应用防火墙规则；view 仅从 pending_start
+                // 派生 Start 禁用/灰显与地址只读框，不占用通用 notice 槽，
+                // 有局部 Error 时才显示提示浮层。
                 let old_port = self.config.listen_port;
                 self.next_start_generation = self.next_start_generation.wrapping_add(1);
                 let generation = self.next_start_generation;
@@ -1363,9 +1455,10 @@ impl AppState {
                     generation,
                     started_at: Instant::now(),
                 });
-                // 本次合法启动取代旧的输入校验/瞬时错误提示；
-                // pending 期间新产生的局部 Error 仍会保留到完成之后。
-                self.notice = None;
+                // 合法启动只定向清旧的输入校验提示；其它未解决 Error（配置
+                // 保存失败、自启失败等）保留，pending 期间新产生的局部 Error
+                // 继续合并保留到完成之后。
+                clear_validation_notices(&mut self.notice);
 
                 let ip_for_msg = ip;
                 let gate = Arc::clone(&self.firewall_gate);
@@ -1392,13 +1485,14 @@ impl AppState {
                 Task::batch([firewall_task, timeout_task])
             }
             Message::StatusUpdate(info) => {
+                // 实时线程（反向发送线程）的延迟日志只入队，由 UI 线程在此落盘；
+                // 先于停止态早退执行，停止后在途的统计消息也能带走日志。
+                logger::flush_deferred();
                 // 停止后接收任务可能还有一条已在途的统计：不能把码率/电平
                 // 写回“已停止”的界面。DeviceFailed 自检也只在运行态有意义。
                 if !self.is_running {
                     return Task::none();
                 }
-                // 实时线程（反向发送线程）的延迟日志只入队，由 UI 线程在此落盘
-                crate::logger::flush_deferred();
                 // 解码线程重建输出流失败会置 DeviceFailed；此时必须停表并提示，
                 // 不能维持“运行中”假象（played/设备时钟已冻结，永远无声）。
                 if self.session.audio_state() == session::AudioInitState::DeviceFailed {
@@ -1439,9 +1533,13 @@ impl AppState {
                 Task::none()
             }
             Message::EngineError(msg) => {
+                // 先落盘实时线程的延迟日志（引擎失败后流可能立即退出，未必
+                // 还有下一次 StatusUpdate）。
+                logger::flush_deferred();
                 // 引擎级失败：必须回到停止态，否则界面会一直"假运行"
                 self.reset_to_stopped(false);
-                self.notice = Some(Notice::raw(msg, NoticeLevel::Error));
+                // 与未解决 Error 合并展示，不静默覆盖（如配置保存失败）。
+                set_notice(&mut self.notice, Notice::raw(msg, NoticeLevel::Error));
                 Task::none()
             }
             Message::HideWindow => {
@@ -1457,7 +1555,10 @@ impl AppState {
                     iced::window::gain_focus(id),
                 ])
             }),
-            Message::Quit => iced::exit(),
+            Message::Quit => {
+                logger::flush_deferred();
+                iced::exit()
+            }
         }
     }
 
@@ -1774,27 +1875,72 @@ mod tests {
     }
 
     /// 持锁后过期判定表：仅代次与目标端口都一致才算当前；否则收敛到
-    /// 当前有效端口，端口无效（0/越界）明确标记为不可用。
+    /// 已提交端口（不再用 gate 的 pending 端口），已提交端口无效
+    /// （0/越界）明确标记为不可用。
     #[test]
     fn stale_correction_table() {
         let cases = [
-            (1, 44045, 1, 44045, StaleCorrection::Current),
-            // 超时推进代次并把有效端口回落到配置端口
-            (2, 44044, 1, 44045, StaleCorrection::ApplyPort(44044)),
-            // 新启动已改用新端口
-            (2, 44046, 1, 44045, StaleCorrection::ApplyPort(44046)),
+            // 任务当前（代次与端口都匹配）：即使 committed 不同也不收敛
+            (1, 44045, 44044, 1, 44045, StaleCorrection::Current),
+            // 超时推进代次并把 gate 端口回落到已提交端口
+            (2, 44044, 44044, 1, 44045, StaleCorrection::ApplyPort(44044)),
+            // 新启动已改用新端口：gate pending=B，已提交仍为 O → 收敛到 O
+            (2, 44046, 44044, 1, 44045, StaleCorrection::ApplyPort(44044)),
             // 端口相同但代次过期也必须收敛（保证旧任务结果可丢弃后状态一致）
-            (2, 44045, 1, 44045, StaleCorrection::ApplyPort(44045)),
-            (2, 0, 1, 44045, StaleCorrection::Unavailable(0)),
-            (2, 70_000, 1, 44045, StaleCorrection::Unavailable(70_000)),
+            (2, 44045, 44045, 1, 44045, StaleCorrection::ApplyPort(44045)),
+            // gate 仍是 pending=B，已提交 O：过期任务收敛到 O 而非 B
+            (1, 44045, 44044, 1, 44044, StaleCorrection::ApplyPort(44044)),
+            // 已提交端口无效（0/越界）→ 明确不可用
+            (2, 0, 0, 1, 44045, StaleCorrection::Unavailable(0)),
+            (
+                2,
+                70_000,
+                70_000,
+                1,
+                44045,
+                StaleCorrection::Unavailable(70_000),
+            ),
         ];
-        for (cur_gen, cur_port, exp_gen, exp_port, expected) in cases {
+        for (cur_gen, cur_port, committed, exp_gen, exp_port, expected) in cases {
             assert_eq!(
-                stale_correction(cur_gen, cur_port, exp_gen, exp_port),
+                stale_correction(cur_gen, cur_port, committed, exp_gen, exp_port),
                 expected,
-                "gate=({cur_gen},{cur_port}) expected=({exp_gen},{exp_port})"
+                "gate=({cur_gen},{cur_port}) committed={committed} expected=({exp_gen},{exp_port})"
             );
         }
+    }
+
+    /// FirewallGate 提交语义：new 初始化 committed 为启动有效端口；begin_start
+    /// 只改 pending 端口不改 committed；commit_port 更新已提交端口；
+    /// invalidate 推进代次/回退有效端口但不改已提交端口。
+    #[test]
+    fn firewall_gate_committed_port_only_updated_at_commit_points() {
+        let gate = FirewallGate::new(44044);
+        assert_eq!(gate.committed_port(), 44044);
+        assert_eq!(gate.snapshot(), (0, 44044));
+
+        gate.begin_start(1, 44045);
+        assert_eq!(
+            gate.snapshot(),
+            (1, 44045),
+            "begin_start 改 pending 目标端口"
+        );
+        assert_eq!(gate.committed_port(), 44044, "begin_start 不更新已提交端口");
+
+        gate.commit_port(44045);
+        assert_eq!(gate.committed_port(), 44045);
+
+        gate.invalidate(2, 44044);
+        assert_eq!(
+            gate.snapshot(),
+            (2, 44044),
+            "invalidate 回退有效端口并推进代次"
+        );
+        assert_eq!(
+            gate.committed_port(),
+            44045,
+            "invalidate（放弃 pending）不改已提交端口"
+        );
     }
 
     fn error_template(key: &'static str, err: &str) -> Notice {
@@ -1859,5 +2005,109 @@ mod tests {
         let mut slot = Some(error_template("error.firewall_cmd", "denied"));
         clear_notice_template_key(&mut slot, "notice.config_save_failed");
         assert!(slot.is_some());
+    }
+
+    /// 防火墙 + 配置保存失败改为两条独立模板 Error 合并：清除
+    /// config_save_failed 后防火墙错误仍保留（不再用不可清除的组合模板）。
+    #[test]
+    fn firewall_and_config_save_errors_merge_and_keep_firewall_after_save_clears() {
+        let firewall = Notice::template(
+            "notice.firewall_failed",
+            NoticeLevel::Error,
+            &[
+                ("port", "44045".to_string()),
+                ("old_port", "44044".to_string()),
+                ("err", "denied".to_string()),
+            ],
+        );
+        let save = error_template("notice.config_save_failed", "reg denied");
+
+        let mut slot = Some(firewall.clone());
+        set_notice(&mut slot, save);
+        let rendered = slot.as_ref().expect("合并后应有提示").render();
+        let port_text = "44045".to_string();
+        let old_port_text = "44044".to_string();
+        let err_text = "denied".to_string();
+        let expected_firewall = i18n::tf(
+            "notice.firewall_failed",
+            &[
+                ("port", &port_text),
+                ("old_port", &old_port_text),
+                ("err", &err_text),
+            ],
+        );
+        let save_err_text = "reg denied".to_string();
+        let expected_save = i18n::tf("notice.config_save_failed", &[("err", &save_err_text)]);
+        assert!(rendered.contains(&expected_firewall), "{rendered}");
+        assert!(rendered.contains(&expected_save), "{rendered}");
+        assert_eq!(slot.as_ref().map(Notice::level), Some(NoticeLevel::Error));
+
+        // 后续 persist_config 成功定向清 config_save_failed：仅剩防火墙错误
+        clear_notice_template_key(&mut slot, "notice.config_save_failed");
+        let remaining = slot.as_ref().expect("防火墙错误必须保留").render();
+        assert!(remaining.contains(&expected_firewall), "{remaining}");
+        assert!(!remaining.contains(&expected_save), "{remaining}");
+        assert_eq!(
+            slot.as_ref().and_then(Notice::template_key),
+            Some("notice.firewall_failed")
+        );
+    }
+
+    /// 校验失败的 Error 走合并语义：已存在的 config_save_failed 不被覆盖，
+    /// 两者合并保留；合法启动只定向清校验 key，非校验 Error 原样保留。
+    #[test]
+    fn validation_errors_merge_and_valid_start_clears_only_validation_keys() {
+        // a) 已存在 config_save_failed 时校验失败：两条都保留
+        let mut slot = Some(error_template("notice.config_save_failed", "reg denied"));
+        set_notice(
+            &mut slot,
+            Notice::template("notice.port_invalid", NoticeLevel::Error, &[]),
+        );
+        let merged = slot.as_ref().expect("应合并保留校验错误").render();
+        let save_err_text = "reg denied".to_string();
+        let expected_save = i18n::tf("notice.config_save_failed", &[("err", &save_err_text)]);
+        let expected_validation = i18n::t("notice.port_invalid");
+        assert!(merged.contains(&expected_save), "{merged}");
+        assert!(merged.contains(&expected_validation), "{merged}");
+
+        // b) clear_validation_notices 清除全部校验类 key，保留非校验 Error
+        let mut slot = Some(Notice::combined(vec![
+            error_template("notice.config_save_failed", "reg denied"),
+            Notice::raw("autostart failed", NoticeLevel::Error),
+            Notice::template("notice.ip_empty", NoticeLevel::Error, &[]),
+            Notice::template("notice.ip_invalid", NoticeLevel::Error, &[]),
+            Notice::template("notice.port_invalid", NoticeLevel::Error, &[]),
+            Notice::template("notice.port_zero", NoticeLevel::Error, &[]),
+            Notice::template("notice.port_reserved", NoticeLevel::Error, &[]),
+        ]));
+        clear_validation_notices(&mut slot);
+        let remaining = slot.as_ref().expect("非校验 Error 必须保留");
+        let rendered = remaining.render();
+        let mut parts = Vec::new();
+        remaining.flatten_into(&mut parts);
+        let keys: Vec<Option<&'static str>> = parts.iter().map(Notice::template_key).collect();
+        assert_eq!(
+            keys,
+            vec![Some("notice.config_save_failed"), None],
+            "只剩非校验条目（配置保存失败模板 + Raw 自启失败）"
+        );
+        assert!(
+            !rendered.contains(&i18n::t("notice.port_invalid")),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(&i18n::t("notice.ip_empty")),
+            "{rendered}"
+        );
+        assert_eq!(remaining.level(), NoticeLevel::Error);
+
+        // 只有校验 Error 时清空
+        let mut only_validation = Some(Notice::template(
+            "notice.port_invalid",
+            NoticeLevel::Error,
+            &[],
+        ));
+        clear_validation_notices(&mut only_validation);
+        assert!(only_validation.is_none());
     }
 }

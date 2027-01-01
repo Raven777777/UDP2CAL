@@ -48,7 +48,6 @@ notice.ip_invalid = 监听地址「{ip}」不是合法的 IP 或主机名
 notice.firewall_restore_failed = 请以管理员身份运行后重试。无法为端口 {port} 添加防火墙规则，仍使用原端口 {old_port}；原端口规则恢复也失败（{re}）
 notice.firewall_failed = 请以管理员身份运行后重试。无法为端口 {port} 添加防火墙规则，仍使用原端口 {old_port}：{err}
 notice.firewall_and_tray_failed = 无法为端口 {port} 添加防火墙规则（{err}）；托盘不可用，关闭窗口将直接退出
-notice.firewall_and_config_save_failed = 防火墙规则未生效，且配置保存失败：{firewall}；{save_err}
 
 engine.audio_stream_failed = 音频输出流失效，重建失败：请检查 VB-Cable/音频服务后重新开始
 engine.listen_failed = 监听 {addr} 失败：{kind}（端口被占用或地址不可用）

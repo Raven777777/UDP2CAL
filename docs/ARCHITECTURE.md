@@ -253,7 +253,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 托盘右键 → 预期延迟 → 80/120/160/200/300 ms | 切换 PC 正向接收目标水位，写注册表并立即生效；菜单勾选按当前生效值高亮最近档位（非档位值如 150/600 不再全部未勾选，并列取较小/靠前档位；不改配置/运行值） |
 | 托盘右键 → 退出 | 退出程序；事件循环返回后主线程调用 `tray::shutdown_tray()` 取走并释放唯一持有的托盘对象，触发平台 `Drop`（`NIM_DELETE`/`DestroyWindow`） |
 | 重复启动（第二实例） | 通过命名事件唤醒并聚焦第一实例后退出；`CreateMutexW` 返回 `ERROR_ACCESS_DENIED`（已有高权限实例）同样按已有实例处理；事件使用显式安全描述符 `D:(A;;0x00100002;;;<当前用户SID>)S:(ML;;NW;;;LW)`（当前用户可 `EVENT_MODIFY_STATE\|SYNCHRONIZE` + 低完整性标签 no-write-up），中完整性第二实例也可 `OpenEventW`/`SetEvent` 唤醒高完整性首实例，仅在信号通道不可用（旧版本/事件缺失）时回退 `focus_existing_window` 裸激活；单实例判定在 `logger::init()`/i18n/启动横幅日志之前，重复实例不写/不轮转共享日志；即使绕过互斥体，同一日志目录的 `udp2cal.lock` 独占锁失败时 `logger::init()` 也静默降级为仅 stderr |
-| 启动（点击开始） | 防火墙检查/添加移出 UI 线程（`spawn_offline` + `Task::perform` + `FIREWALL_LOCK` 串行 + `FirewallGate` 代次/端口校验）；pending 期间 Start 禁用、IP/端口切换为只读展示框（不渲染可获焦 `text_input`）；仅 `netsh` 子进程有界执行（`NETSH_TIMEOUT=6 s`，超时 kill+wait 并返回 `error.firewall_timeout`；COM 检查/枚举为同步调用无超时），后台等锁用 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`（清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 并可立即重试）；pending 总超时 12 s 提示 `notice.start_timeout`；持锁任务返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期任务最多一次把规则收敛到当前有效端口/回退旧端口；成功仅清瞬时 Info 提示、保留托盘降级告警；失败保留局部错误；瞬时 Error 通过 `NoticeContent::Combined` 合并展示（同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 不覆盖未解决 Error） |
+| 启动（点击开始） | 防火墙检查/添加移出 UI 线程（`spawn_offline` + `Task::perform` + `FIREWALL_LOCK` 串行 + `FirewallGate` 代次/端口/已提交端口校验）；pending 期间 Start 禁用、IP/端口切换为只读展示框（不渲染可获焦 `text_input`）；仅 `netsh` 子进程有界执行（`NETSH_TIMEOUT=6 s`，超时 kill+wait 并返回 `error.firewall_timeout`；COM 检查/枚举为同步调用无超时），后台等锁用 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`（清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 并可立即重试）；pending 总超时 12 s 提示 `notice.start_timeout`；持锁任务返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期任务最多一次把规则收敛到已提交端口 `committed_port`（仅在 `finish_start` 提交或 `PortChangeFailed` 回退时更新，`abandon_pending_start`/超时只 `invalidate`，不再用未提交的 pending 端口）/回退旧端口；输入校验失败与 `EngineError` 均经 `set_notice` 合并；合法 Start 只定向清 5 个校验类模板 key（`notice.ip_empty`/`notice.ip_invalid`/`notice.port_invalid`/`notice.port_zero`/`notice.port_reserved`），保留配置/自启/防火墙等未解决 Error；当前生产提示仅写入 `Error`，`Info` 为保留级别（`clear_info_notice` 仅清 Info、对 Error 为空操作），成功清 Info 保留托盘降级告警；失败保留局部错误；瞬时 Error 通过 `NoticeContent::Combined` 合并展示（同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 不覆盖未解决 Error） |
 | `UDP2CAL_AUTOSTART=1` | 无人值守启动直接进入运行态（自动化/测试；值为 `0` 则不启用） |
 | 音频初始化失败/超时 | 状态与代次打包在 `AtomicU64`（高位代次 + 低位状态）：`begin_audio_init` 在 `decode_thread` 锁内清空旧唤醒句柄并递增代次置 `Pending`，`set_audio_state_if_gen` 仅当前代次可写状态；3 s 超时经精确代次 CAS（`fail_audio_if_pending_gen`）只把读到的那个代次 `Pending→DeviceFailed`，不覆盖已 `Ready`；CAS 失败后重读最新状态，更新代次的 `Pending` 交由其自身启动流程判定、不得替它超时；旧解码 worker 不得写状态/唤醒句柄或继续运行；下次 Start 重建 |
 
@@ -282,8 +282,11 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 - **线程约定**：非实时线程用 `logf!`（全局锁内同步写文件）；实时线程**发送线程与解码
   线程调用链**必须用 `defer_logf!`（`capture.rs` 26 处 + `power.rs` MMCSS 3 处 +
   `session/audio.rs` 解码线程 7 处）——仅把带时间戳的行放入固定容量 64 的延迟队列
-  （`try_lock`，抢锁失败或队列满时丢弃并计数，绝不阻塞、不碰文件），由 UI 线程在
-  `Message::StatusUpdate` 中调用 `logger::flush_deferred()` 在锁外逐行落盘；丢弃计数 > 0
+  （`try_lock`，抢锁失败或队列满时丢弃并计数，绝不阻塞、不碰文件），由 UI 线程调用
+  `logger::flush_deferred()` 在锁外逐行落盘：`Message::StatusUpdate`（在 `is_running`
+  早退检查之前）、`Message::EngineError`、`reset_to_stopped`（停止路径）、`Message::Quit`
+  以及 `iced::application(...).run()` 返回后（无论 Ok/Err，`tray::shutdown_tray()` 前）
+  均会落盘（`flush_deferred` 自身判 `ENABLED`/空队列早退，可安全高频调用）；丢弃计数 > 0
   时追加 `[Logger] 延迟日志队列溢出，丢弃 N 条`
 - 单文件上限 2 MiB，超限后轮转为 `udp2cal.1.log`（只保留一轮）：`LogFile.file` 为
   `Option<File>` 显式建模句柄有效性。rename 失败时主文件句柄仍有效，退回原地截断并
@@ -324,7 +327,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | `● 已占用` | 橙色 — 已启动未连接且 P2P 被占用，显示在底栏右侧（`status.p2p_busy`；英文 `● In use`，日文 `● 使用中`）；占用中异设备 CONNECT 静默拒绝 |
 | `● 可被发现` | 绿色 — 已启动未连接且 P2P 空闲，显示在底栏右侧（`footer.discoverable`；不再有“广播中”） |
 | `[启动/停止] [开机自启] [反向串流]` | 反向串流按钮 — 停止时可用点击切换，运行时锁定（运行时显示 `反向串流` / `未启用`）。已连接时底栏右侧显示 `● 反向串流已启用` / `○ 反向串流未启用`（英文 `● Reverse on` / `○ Reverse off`，日文 `● 逆方向オン` / `○ 逆方向オフ`） |
-| 提示浮层 | **不占基础布局**：根控件始终为 `Stack`（base 固定子项 0），无提示时不 push 浮层、不渲染（无空行/无常驻预留）；有提示时 `Stack::push` 非交互浮层覆盖“码率/电平”统计卡区域，基础列对应位置用 75.2px 等高空位替换统计卡（旧统计数字/进度条/边框不会透出，布局无位移）；浮层卡片固定高 75.2px = 统计卡高（内容坐标顶部 116.2px / 窗口坐标 130.2px，宽 292、内边距 6×8、内容区 63.2，背景 `0.16,0.16,0.20`；Error 红边框/文字、Info 蓝灰边框/文字；字号 11、行高 1.3、`Wrapping::WordOrGlyph`）。≤4 行在卡片内垂直居中；>4 行保持同高并在卡片内自上竖向滚动（内嵌滚动条宽 4 + 间距 4，非滚动文字宽 276 / 滚动文字宽 268），非滚动内容区与卡片均 `clip(true)` 兜底，不裁切信息、不遮挡顶行/地址输入卡/按钮/底栏。pending 期间后台静默应用防火墙规则，不显示浮层，仅已有 Error 时显示（局部 Error 优先；应用失败后由结果写入 Error 展示），成功不出现任何浮层；多条未解决 Error 由 `NoticeContent::Combined` 合并渲染（按当前语言重译、同类模板 key/相同 Raw 文本去重）；含 `notice.start_timeout`、`notice.start_interrupted`、`notice.firewall_and_tray_failed`、`notice.firewall_and_config_save_failed`、`error.firewall_timeout` 与 `error.firewall_lock_timeout` 三语文案 |
+| 提示浮层 | **不占基础布局**：根控件始终为 `Stack`（base 固定子项 0），无提示时不 push 浮层、不渲染（无空行/无常驻预留）；有提示时 `Stack::push` 非交互浮层覆盖“码率/电平”统计卡区域，基础列对应位置用 75.2px 等高空位替换统计卡（旧统计数字/进度条/边框不会透出，布局无位移）；浮层卡片固定高 75.2px = 统计卡高（内容坐标顶部 116.2px / 窗口坐标 130.2px，宽 292、内边距 6×8、内容区 63.2，背景 `0.16,0.16,0.20`；Error 红边框/文字、Info 蓝灰边框/文字；字号 11、行高 1.3、`Wrapping::WordOrGlyph`）。≤4 行在卡片内垂直居中；>4 行保持同高并在卡片内自上竖向滚动（内嵌滚动条宽 4 + 间距 4，非滚动文字宽 276 / 滚动文字宽 268），非滚动内容区与卡片均 `clip(true)` 兜底，不裁切信息、不遮挡顶行/地址输入卡/按钮/底栏。pending 期间后台静默应用防火墙规则，不显示浮层，仅已有 Error 时显示（局部 Error 优先；应用失败后由结果写入 Error 展示），成功不出现任何浮层；多条未解决 Error 由 `NoticeContent::Combined` 合并渲染（按当前语言重译、同类模板 key/相同 Raw 文本去重）；含 `notice.start_timeout`、`notice.start_interrupted`、`notice.firewall_and_tray_failed`、`error.firewall_timeout` 与 `error.firewall_lock_timeout` 三语文案；当前生产提示仅写入 Error，Info 为保留级别（样式与合并路径保留，`clear_info_notice` 仅清 Info） |
 
 > 窗口固定 320×290（成品 322×322 正方形；内容区 292×262）。布局常量恢复原版视觉刻度（源 `windows/src/ui.rs`）：顶行 tagline 20px / 状态 11px / 状态间距 8px、行高固定 26px；卡片 padding 10px；地址标签 14px、标签-输入间距 4px、输入高 32px；统计卡 label 12px / value 22px / value 间距 2px / 进度条间距 6px / 条高 3px；按钮高 34px / 字号 16px / 间距 8px / 水平 padding 6px；底栏字号 10px、行高 13px；区块间距 8 / 8 / 15px（顶行→地址卡 / 地址卡→统计卡 / 统计卡→按钮），按钮到基础底栏固定 6px。基础列总高约 259.4px（余量 2.6px），**不含任何常驻提示高度**。
 >
@@ -381,8 +384,22 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
   `FirewallGate` 端口并显示 `notice.start_timeout` 可重试，启动路径返回
   `error.firewall_lock_timeout` 写入持续告警。持锁调用 `add_firewall_rule` 返回后、释放锁前按
   `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`）：若期间已超时/改端口/换代次，
-  最多一次重新收敛到当前有效端口（无效时回退旧端口/本次端口），旧任务副作用不再残留。
-- **提示合并**：瞬时 Error 写入经 `NoticeContent::Combined` 合并（渲染按当前语言、同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 可被 Error 替换但不覆盖未解决 Error）；`persist_config` 成功时定向清除 `notice.config_save_failed`（不影响其它 Error），`finish_start`/`PortChangeFailed`/`start_interrupted`/`start_timeout` 均走合并写入。
+  最多一次重新收敛到**已提交端口** `committed_port`（`AtomicU32`，`FirewallGate::new` 初始化为
+  启动有效端口；仅 `finish_start` 提交新端口与 `PortChangeFailed` 回退 `old_port` 时
+  `commit_port` 更新，`begin_start`/`abandon_pending_start`/超时 `invalidate` 不改它；任务当前
+  gen/port 匹配仍直接 `Current`，过期时才以 `commit_port` 为目标，已提交端口无效时回退旧端口/
+  本次端口），旧任务副作用不再停在未提交的 pending 端口。
+- **提示合并**：校验失败（`notice.ip_empty`/`ip_invalid`/`port_invalid`/`port_zero`/`port_reserved`）与
+  `EngineError` 均经 `set_notice` 写入；瞬时 Error 经 `NoticeContent::Combined` 合并（渲染按当前
+  语言、同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 可被 Error 替换但
+  不覆盖未解决 Error）。合法 Start 只定向清除 5 个校验类模板 key（`clear_validation_notices`），
+  保留配置保存失败/自启失败/防火墙失败等无关 Error；`persist_config` 成功时定向清除
+  `notice.config_save_failed`（不影响其它 Error）；`finish_start` 在保存失败且防火墙失败时清除
+  旧单项 `config_save_failed` 后依次合并写入 `notice.firewall_failed` 与 `notice.config_save_failed`
+  两条独立模板 Error（不再使用不可定向清除的组合模板 `notice.firewall_and_config_save_failed`，
+  该三语 key 已删除），后续保存成功清除 `config_save_failed` 后仅剩防火墙错误；
+  `PortChangeFailed`/`start_interrupted`/`start_timeout` 均走合并写入。当前生产提示仅写入 Error，
+  `Info` 为保留级别，`clear_info_notice` 仅清 Info、对 Error 为空操作。
 - **UI 线程隔离**：防火墙检查/添加/恢复在 `spawn_offline` + `Task::perform` 中执行，
   由 `FIREWALL_LOCK` 串行，并经 `FirewallGate` 校验代次与端口，过期任务跳过；pending 期间
   Start 禁用、地址输入切换为只读展示框（不可聚焦）；12 s 无结果提示超时并允许重试。
@@ -520,7 +537,7 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
 | `P2pState` / `generation` | `session/mod.rs` | 绑定状态（设备 ID/源地址/SSRC/反向端口）与单调绑定代号；超时/停止/换绑递增代号，过期任务按代号丢弃 |
 | `RestartQueue` / `ReverseRequest` | `session/mod.rs` | 参数变更重启请求的合并队列（单 worker，最新请求覆盖旧请求；请求带 `seq`、`generation`、`restart_epoch`；过期请求不触碰当前发送器）；仅 `worker_active` 为真时 `pending` 才算在途重启，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 识别并重新调度，不再永久压制死线程检测或配置更新 |
 | `ReverseSender::stop` / `Drop` | `capture.rs` | `stop()` 最多等待 2.5 s 后分离；`Drop` 只置取消标志并唤醒、绝不阻塞 join。UI 停止用 `stop_before_generation` 阈值区分新会话安装的更高代号发送器 |
-| `FirewallGate` / `FirewallOutcome` / `NoticeContent::Combined` / `PersistentNotices` / `PendingStart` | `app.rs` | 防火墙异步任务代次/端口校验、`FIREWALL_LOCK_WAIT=10 s` `try_lock` 等锁超时返回 `Busy` 并允许重试（启动路径等锁超时返回 `error.firewall_lock_timeout`）、释放锁前经 `stale_correction`/`reconcile_stale_firewall` 收敛过期任务规则；`FIREWALL_LOCK` 保护 `netsh` 串行，`firewall.rs` 单次 `NETSH_TIMEOUT=6 s` 有界执行（仅子进程有超时，COM 检查/枚举同步无超时）；持续告警拆分 `tray` 与 `startup_firewall` 两类（启动成功只清启动防火墙告警，保留托盘降级）；`Combined` 按模板 key/Raw 文本去重合并瞬时 Error，`persist_config` 成功定向清 `notice.config_save_failed`；`PENDING_START_TIMEOUT = 12 s` 超时按代次判断 |
+| `FirewallGate` / `FirewallOutcome` / `NoticeContent::Combined` / `PersistentNotices` / `PendingStart` | `app.rs` | 防火墙异步任务代次/端口/已提交端口校验、`FIREWALL_LOCK_WAIT=10 s` `try_lock` 等锁超时返回 `Busy` 并允许重试（启动路径等锁超时返回 `error.firewall_lock_timeout`）、释放锁前经 `stale_correction`/`reconcile_stale_firewall` 将过期任务规则收敛到已提交端口 `committed_port`（`new` 初始化为启动有效端口；仅 `finish_start` 与 `PortChangeFailed` 回退调用 `commit_port`，`begin_start`/`invalidate` 不改它）；`FIREWALL_LOCK` 保护 `netsh` 串行，`firewall.rs` 单次 `NETSH_TIMEOUT=6 s` 有界执行（仅子进程有超时，COM 检查/枚举同步无超时）；持续告警拆分 `tray` 与 `startup_firewall` 两类（启动成功只清启动防火墙告警，保留托盘降级）；`Combined` 按模板 key/Raw 文本去重合并瞬时 Error，校验失败与 `EngineError` 走合并写入，合法 Start 只清 5 个校验类模板 key；`finish_start` 保存+防火墙双失败合并 `notice.firewall_failed`/`notice.config_save_failed` 两条独立模板；`persist_config` 成功定向清 `notice.config_save_failed`；当前生产仅写 Error，`Info` 为保留级别；`PENDING_START_TIMEOUT = 12 s` 超时按代次判断 |
 | `WaterSnapshot` / `playback_active` / `device_clock_sample` | `session/audio.rs`、`audio.rs` | 同一时刻水位快照；活跃播放标志（欠载计数门控）；设备时钟采样 seqlock 成对发布（写入后累计帧 + 写入后时刻，读侧 Acquire fence 防弱内存序重排） |
 | 音频初始化代次 `begin_audio_init` / `set_audio_state_if_gen` / `fail_audio_if_pending_gen` / `set_decode_thread_if_gen` | `session/mod.rs`、`session/audio.rs` | `Session::audio_state` 为打包 `AtomicU64`（高位代次 + 低位状态，无锁 CAS）：`begin_audio_init` 在 `decode_thread` 锁内清空旧句柄槽位再递增代次并置 `Pending`（与 `set_decode_thread_if_gen` 的锁内校验写互斥，消除旧 worker 迟写窗口；spawn 失败槽位保持空）；`audio_state_with_gen` 一次读取 `(代次, 状态)`；`set_audio_state_if_gen` 仅当前代次可写状态；`fail_audio_if_pending_gen(generation)` 为精确值 CAS，仅打包值恰为 `(generation, Pending)` 时改为 `(generation, DeviceFailed)`，其余立即 false（测试便捷包装 `fail_audio_if_pending` 先读当前代次再调用）。`settle_audio_state` 用读取的代次做 CAS，失败后重读最新状态：Ready→继续运行、失败态→对应 key、更新代次 Pending→返回 None 交新启动流程（不误杀新代次）。`set_decode_thread_if_gen` 在 `decode_thread` 锁内校验代次，旧 worker 不得覆盖新唤醒句柄。`DecodeCtx` 携带 `audio_gen`：`DecodeCtx::new`/`rebuild_output_if_failed` 状态写入带代次校验；`rebuild_output_if_failed` 每轮重试前（sleep 前/后）与新流打开成功后在 `jitter().reset()` 前复核代次，过期丢弃新流返回 false 且不触碰共享状态；`DecodeCtx::new` 后复核代次过期即 drop `ctx` 释放输出流退出，`run` 循环顶部代次过期即退出——解码线程仅当前代次可运行/写状态/写唤醒句柄，防止旧 worker 覆盖新状态或双解码线程/双输出流并发 |
 | `PendingDiscontinuities` | `capture.rs` | 采集 `DATA_DISCONTINUITY` 在帧边界兑现为 `M=1`（含静音段） |

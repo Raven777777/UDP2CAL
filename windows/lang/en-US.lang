@@ -48,7 +48,6 @@ notice.ip_invalid = Listen address "{ip}" is not a valid IP or hostname
 notice.firewall_restore_failed = Run as administrator and retry. Could not add a firewall rule for port {port}; still using port {old_port}, and restoring the old rule also failed ({re})
 notice.firewall_failed = Run as administrator and retry. Could not add a firewall rule for port {port}; still using port {old_port}: {err}
 notice.firewall_and_tray_failed = Could not add a firewall rule for port {port} ({err}); tray unavailable, closing the window will exit
-notice.firewall_and_config_save_failed = Firewall rule was not applied, and settings could not be saved: {firewall}; {save_err}
 
 engine.audio_stream_failed = Audio output stream failed and could not be rebuilt. Check VB-Cable/audio service and start again
 engine.listen_failed = Failed to listen on {addr}: {kind} (port in use or address unavailable)
