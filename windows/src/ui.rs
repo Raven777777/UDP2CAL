@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 
 /// 端口输入框占位符：监听端口是编译期常量，每次重绘无需重新格式化。
 static PORT_PLACEHOLDER: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| udp2cal_protocol::DEFAULT_LISTEN_PORT.to_string());
+    std::sync::LazyLock::new(|| crate::protocol::DEFAULT_LISTEN_PORT.to_string());
 
 // ── 布局预算（纯常量，测试校验总高 ≤ 客户区）──
 // 窗口固定 320×290：内容区 292×262。字号/间距/内边距恢复原版（7d9bb87）视觉刻度；

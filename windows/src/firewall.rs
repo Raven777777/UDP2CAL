@@ -35,7 +35,7 @@ use windows::core::Interface;
 
 const RULE_NAME: &str = "UDP2CAL-In-UDP";
 /// 发现服务固定端口
-const DISCOVERY_PORT: u16 = udp2cal_protocol::DISCOVER_PORT;
+const DISCOVERY_PORT: u16 = crate::protocol::DISCOVER_PORT;
 /// UDP 的 IANA 协议号（COM 层存数字）
 const PROTOCOL_UDP: i32 = 17;
 

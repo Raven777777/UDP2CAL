@@ -1,9 +1,9 @@
 // 配置管理 - 注册表读写
 use crate::i18n;
 use crate::logf;
+use crate::protocol::rtp::{WATER_TARGET_MAX_MS, WATER_TARGET_MIN_MS};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use udp2cal_protocol::rtp::{WATER_TARGET_MAX_MS, WATER_TARGET_MIN_MS};
 use winreg::enums::{RegType, *};
 use winreg::{RegKey, RegValue};
 
@@ -42,7 +42,7 @@ pub struct Config {
 static DEVICE_ID: OnceLock<u64> = OnceLock::new();
 
 /// 默认监听端口：直接派生自协议常量，修改协议端口时无需再手改此处。
-const DEFAULT_LISTEN_PORT: u32 = udp2cal_protocol::DEFAULT_LISTEN_PORT as u32;
+const DEFAULT_LISTEN_PORT: u32 = crate::protocol::DEFAULT_LISTEN_PORT as u32;
 
 /// 端口合法区间。注册表里的 DWORD 是外部输入（可手改、可被旧版本写入）：
 /// 超出 1..=65535 的值必须在加载时归一，因为下游有多处 `as u16` 截断
@@ -50,7 +50,7 @@ const DEFAULT_LISTEN_PORT: u32 = udp2cal_protocol::DEFAULT_LISTEN_PORT as u32;
 /// 不一致：广播出去的是错端口、防火墙放行的是错端口，而 bind 反而失败。
 /// 发现端口（44043）由常驻发现服务占用，监听它必定 bind 失败，同样归一。
 fn sanitize_port(v: u32) -> u32 {
-    if (1..=65535).contains(&v) && v != u32::from(udp2cal_protocol::DISCOVER_PORT) {
+    if (1..=65535).contains(&v) && v != u32::from(crate::protocol::DISCOVER_PORT) {
         v
     } else {
         DEFAULT_LISTEN_PORT
@@ -311,7 +311,7 @@ fn choose_device_id(
 }
 
 fn generate_device_id_value() -> u64 {
-    u64::from_be_bytes(udp2cal_protocol::generate_device_id())
+    u64::from_be_bytes(crate::protocol::generate_device_id())
 }
 
 /// 读取或首次生成并落盘设备 ID（线程安全、幂等）。
@@ -424,7 +424,7 @@ impl Config {
     /// 生效的接收目标水位：显式设置优先，否则沿用环境变量/编译默认值。
     pub fn resolved_water_target_ms(&self) -> u32 {
         if self.water_target_ms == 0 {
-            udp2cal_protocol::rtp::water_target_ms()
+            crate::protocol::rtp::water_target_ms()
         } else {
             self.water_target_ms
         }
@@ -526,7 +526,7 @@ mod tests {
         // 发现端口被常驻发现服务占用，监听它必定失败：加载时必须归一，
         // 否则坏端口会一直留在注册表里，每次启动都 bind 失败。
         assert_eq!(
-            sanitize_port(u32::from(udp2cal_protocol::DISCOVER_PORT)),
+            sanitize_port(u32::from(crate::protocol::DISCOVER_PORT)),
             DEFAULT_LISTEN_PORT
         );
         // 归一后的值必须能安全地截断成 u16
