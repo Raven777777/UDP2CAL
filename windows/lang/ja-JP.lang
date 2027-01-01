@@ -20,7 +20,6 @@ footer.broadcast_addr = ブロードキャストアドレス: 255.255.255.255:{p
 footer.reverse_on = ● 逆方向オン
 footer.reverse_off = ○ 逆方向オフ
 footer.discoverable = ● 検出可能
-footer.muted = ● ミュート
 
 ui.listen_port = 待受ポート
 ui.target_address = 接続先アドレス

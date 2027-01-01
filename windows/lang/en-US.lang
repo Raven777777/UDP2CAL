@@ -20,7 +20,6 @@ footer.broadcast_addr = Broadcast address: 255.255.255.255:{port}
 footer.reverse_on = ● Reverse on
 footer.reverse_off = ○ Reverse off
 footer.discoverable = ● Discoverable
-footer.muted = ● Muted
 
 ui.listen_port = Listen port
 ui.target_address = Target address

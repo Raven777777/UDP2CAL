@@ -20,7 +20,6 @@ footer.broadcast_addr = 广播地址: 255.255.255.255:{port}
 footer.reverse_on = ● 反向串流已启用
 footer.reverse_off = ○ 反向串流未启用
 footer.discoverable = ● 可被发现
-footer.muted = ● 已静音
 
 ui.listen_port = 监听端口
 ui.target_address = 目标地址

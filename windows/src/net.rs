@@ -735,10 +735,13 @@ pub(crate) fn receiver_stream(
 /// 展示用监听地址：IP 用 `SocketAddr` 格式化（IPv6 自动带方括号，如 `[::1]:44044`），
 /// 主机名（如 `localhost`）则保持 `host:port`。
 ///
-/// 仅用于 `engine.listen_failed` 错误提示；实际 bind 仍使用 `(host, port)` 元组。
-fn format_listen_addr(host: &str, port: u32) -> String {
+/// 用于 `engine.listen_failed` 错误提示与 `ui.rs` 运行态地址卡片展示（共享唯一实现）；
+/// 实际 bind 仍使用 `(host, port)` 元组。端口由 config 加载归一与 UI 校验保证在
+/// `1..=65535`，这里经 `u16::try_from` 转换，越界回退 `0` 仅作防御。
+pub(crate) fn format_listen_addr(host: &str, port: u32) -> String {
+    let port = u16::try_from(port).unwrap_or(0);
     match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => std::net::SocketAddr::new(ip, port as u16).to_string(),
+        Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
         Err(_) => format!("{host}:{port}"),
     }
 }
@@ -1290,6 +1293,10 @@ mod tests {
             "localhost:44044",
             "主机名保留 host:port 展示"
         );
+        // 端口越界回退 0（防御路径；预期端口由 config/UI 校验保证 1..=65535）。
+        assert_eq!(format_listen_addr("0.0.0.0", 70_000), "0.0.0.0:0");
+        assert_eq!(format_listen_addr("::1", 70_000), "[::1]:0");
+        assert_eq!(format_listen_addr("localhost", 70_000), "localhost:0");
     }
 
     #[test]

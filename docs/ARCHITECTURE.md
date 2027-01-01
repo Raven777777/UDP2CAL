@@ -253,7 +253,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 托盘右键 → 预期延迟 → 80/120/160/200/300 ms | 切换 PC 正向接收目标水位，写注册表并立即生效；菜单勾选按当前生效值高亮最近档位（非档位值如 150/600 不再全部未勾选，并列取较小/靠前档位；不改配置/运行值） |
 | 托盘右键 → 退出 | 退出程序；事件循环返回后主线程调用 `tray::shutdown_tray()` 取走并释放唯一持有的托盘对象，触发平台 `Drop`（`NIM_DELETE`/`DestroyWindow`） |
 | 重复启动（第二实例） | 通过命名事件唤醒并聚焦第一实例后退出；`CreateMutexW` 返回 `ERROR_ACCESS_DENIED`（已有高权限实例）同样按已有实例处理；事件使用显式安全描述符 `D:(A;;0x00100002;;;<当前用户SID>)S:(ML;;NW;;;LW)`（当前用户可 `EVENT_MODIFY_STATE\|SYNCHRONIZE` + 低完整性标签 no-write-up），中完整性第二实例也可 `OpenEventW`/`SetEvent` 唤醒高完整性首实例，仅在信号通道不可用（旧版本/事件缺失）时回退 `focus_existing_window` 裸激活；单实例判定在 `logger::init()`/i18n/启动横幅日志之前，重复实例不写/不轮转共享日志；即使绕过互斥体，同一日志目录的 `udp2cal.lock` 独占锁失败时 `logger::init()` 也静默降级为仅 stderr |
-| 启动（点击开始） | 防火墙检查/添加移出 UI 线程（`spawn_offline` + `Task::perform` + `FIREWALL_LOCK` 串行 + `FirewallGate` 代次/端口校验）；pending 期间 Start 禁用、IP/端口输入锁定并显示 applying；仅 `netsh` 子进程有界执行（`NETSH_TIMEOUT=6 s`，超时 kill+wait 并返回 `error.firewall_timeout`；COM 检查/枚举为同步调用无超时），后台等锁用 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`（清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 并可立即重试）；pending 总超时 12 s 提示 `notice.start_timeout`；持锁任务返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期任务最多一次把规则收敛到当前有效端口/回退旧端口；成功仅清瞬时 Info 提示、保留托盘降级告警；失败保留局部错误；瞬时 Error 通过 `NoticeContent::Combined` 合并展示（同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 不覆盖未解决 Error） |
+| 启动（点击开始） | 防火墙检查/添加移出 UI 线程（`spawn_offline` + `Task::perform` + `FIREWALL_LOCK` 串行 + `FirewallGate` 代次/端口校验）；pending 期间 Start 禁用、IP/端口切换为只读展示框（不渲染可获焦 `text_input`）；仅 `netsh` 子进程有界执行（`NETSH_TIMEOUT=6 s`，超时 kill+wait 并返回 `error.firewall_timeout`；COM 检查/枚举为同步调用无超时），后台等锁用 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`（清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 并可立即重试）；pending 总超时 12 s 提示 `notice.start_timeout`；持锁任务返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期任务最多一次把规则收敛到当前有效端口/回退旧端口；成功仅清瞬时 Info 提示、保留托盘降级告警；失败保留局部错误；瞬时 Error 通过 `NoticeContent::Combined` 合并展示（同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 不覆盖未解决 Error） |
 | `UDP2CAL_AUTOSTART=1` | 无人值守启动直接进入运行态（自动化/测试；值为 `0` 则不启用） |
 | 音频初始化失败/超时 | 状态与代次打包在 `AtomicU64`（高位代次 + 低位状态）：`begin_audio_init` 在 `decode_thread` 锁内清空旧唤醒句柄并递增代次置 `Pending`，`set_audio_state_if_gen` 仅当前代次可写状态；3 s 超时经精确代次 CAS（`fail_audio_if_pending_gen`）只把读到的那个代次 `Pending→DeviceFailed`，不覆盖已 `Ready`；CAS 失败后重读最新状态，更新代次的 `Pending` 交由其自身启动流程判定、不得替它超时；旧解码 worker 不得写状态/唤醒句柄或继续运行；下次 Start 重建 |
 
@@ -302,13 +302,15 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
   与 RTP 统计（收包/迟到/重复/溢出/重同步/PLC/水位/SSRC）
 - UI 底部为**单行**状态行，左右两段按连接状态切换（互斥，永远只占一行）：
   - 未启动：左 `广播地址: 255.255.255.255:44043`，右空
-  - 已启动未连上：左 `广播地址…`；右按优先级：P2P 占用 → `● 已占用`（橙色，`status.p2p_busy`）；否则运行态 → `● 可被发现`（绿色，`footer.discoverable`）；再否则 → `● 已静音`（灰色，`footer.muted`）
+  - 已启动未连上：左 `广播地址…`；右按优先级：P2P 占用 → `● 已占用`（橙色，`status.p2p_busy`）；否则 → `● 可被发现`（绿色，`footer.discoverable`；`is_running` 与 `session.running()` 同步，运行且未连接且 P2P 空闲即由常驻监听线程单播应答发现）
   - 已连接：左 `延迟 N ms · 丢样 N · 欠载 N`；右 `● 反向串流已启用` / `○ 反向串流未启用`（`footer.reverse_on` / `footer.reverse_off`）
   - 「延迟」= 正在播放那一帧的"到达本机 → 出声"时长，口径见协议 7.14；`延迟/丢样/欠载` 位于 `footer.latency`
-  - 右侧状态优先保留；极端超长时省略号截断左侧诊断文本
+  - 右侧状态优先保留；左侧最多保留 `50%`（较短时只为实际宽度让位，右短左长时右侧完整、左侧截断），右侧预算 = `max - 左侧保留 - 4`，右长左短时右侧可超过 `50%`；随后以剩余宽度截断左侧诊断文本
 - 顶行只保留 tagline（`ENJOY ME`）+ 连接状态（已停止/已连接/已断开/等待连接）+ VB-Cable 状态（`● VB-Cable` / `● VB-Cable 未安装`）；P2P 状态已迁到底栏右侧，避免三语长文案挤爆顶行
+- 顶行超宽时按需求优先分配：先完整保留所有状态、剩余预算给 tagline（仅略超宽只截 tagline）；状态自然宽合计已超可用宽度时 tagline 至多占 `32%`，短状态保留自然宽、剩余预算瀑布式集中给仍超宽的长状态
 - 连接状态（已连接/已断开/等待连接）由**控制面绑定状态** `p2p().is_busy()` 驱动：已连接/占用时显示连接态，释放后显示断开/等待；**不是**用“是否收到音频数据”判定（DTX/静音期无 RTP 不能误判断连）
-- 提示不占基础布局：无提示时不渲染任何提示控件（按钮到基础底栏固定 6px 间距）；有提示时以 `stack!` 非交互浮层覆盖“码率/电平”统计卡区域（基础列同时用 75.2px 等高空位替换统计卡，旧统计数字/进度条不会从浮层下透出，不拦截底层按钮/输入交互），Error 红边框/文字、Info 蓝灰边框/文字；浮层卡片固定与统计卡同高 75.2px，≤4 行在卡片内垂直居中，>4 行在卡片内竖向滚动（内嵌滚动条），不裁切信息、不遮挡顶行/地址输入卡/按钮/底栏
+- 提示不占基础布局：视图根控件始终为 `Stack`（base 固定为子项 0），无提示时不 push 浮层、不渲染任何提示控件（按钮到基础底栏固定 6px 间距）；有提示时 `Stack::push` 非交互浮层覆盖“码率/电平”统计卡区域（基础列同时用 75.2px 等高空位替换统计卡，旧统计数字/进度条不会从浮层下透出，不拦截底层按钮/输入交互），Error 红边框/文字、Info 蓝灰边框/文字；浮层卡片固定与统计卡同高 75.2px，≤4 行在卡片内垂直居中，>4 行在卡片内竖向滚动（内嵌滚动条），不裁切信息、不遮挡顶行/地址输入卡/按钮/底栏。根控件类型稳定，浮层出现/消失只增删子项，不重建 base 子树，保留 `text_input` 焦点/光标/IME 组合态/选区
+- 地址输入卡：运行态以 `net.rs::format_listen_addr` 展示监听地址（IPv6 带方括号，端口越界防御回退 0，与 `engine.listen_failed` 共用唯一实现）；停止且 `pending` 期间改为只读展示框（同背景/边框/尺寸，不渲染 `text_input`，不可聚焦、不唤起 IME），解锁后恢复可编辑输入框
 - 排查用户问题时优先索取该文件（**仅 debug 构建有该文件**）
 
 ### UI 状态指示
@@ -320,9 +322,9 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | `● 已连接` | 绿色 — 控制面绑定存在（`p2p.is_busy()`，不是“收到音频数据”；顶行） |
 | `● VB-Cable` / `● VB-Cable 未安装` | 绿色/橙色 — 虚拟声卡检测状态（顶行；中文 `● VB-Cable 未安装`，英文 `● No VB-Cable`，日文 `● VB-Cable なし`） |
 | `● 已占用` | 橙色 — 已启动未连接且 P2P 被占用，显示在底栏右侧（`status.p2p_busy`；英文 `● In use`，日文 `● 使用中`）；占用中异设备 CONNECT 静默拒绝 |
-| `● 可被发现` / `● 已静音` | 绿色/灰色 — 已启动未连接且 P2P 空闲 / 否则运行条件不满足，显示在底栏右侧（`footer.discoverable` / `footer.muted`；不再有“广播中”） |
+| `● 可被发现` | 绿色 — 已启动未连接且 P2P 空闲，显示在底栏右侧（`footer.discoverable`；不再有“广播中”） |
 | `[启动/停止] [开机自启] [反向串流]` | 反向串流按钮 — 停止时可用点击切换，运行时锁定（运行时显示 `反向串流` / `未启用`）。已连接时底栏右侧显示 `● 反向串流已启用` / `○ 反向串流未启用`（英文 `● Reverse on` / `○ Reverse off`，日文 `● 逆方向オン` / `○ 逆方向オフ`） |
-| 提示浮层 | **不占基础布局**：无提示时不渲染（无空行/无常驻预留）；有提示时 `stack!` 非交互浮层覆盖“码率/电平”统计卡区域，基础列对应位置用 75.2px 等高空位替换统计卡（旧统计数字/进度条/边框不会透出，布局无位移）；浮层卡片固定高 75.2px = 统计卡高（内容坐标顶部 116.2px / 窗口坐标 130.2px，宽 292、内边距 6×8、内容区 63.2，背景 `0.16,0.16,0.20`；Error 红边框/文字、Info 蓝灰边框/文字；字号 11、行高 1.3、`Wrapping::WordOrGlyph`）。≤4 行在卡片内垂直居中；>4 行保持同高并在卡片内自上竖向滚动（内嵌滚动条宽 4 + 间距 4，非滚动文字宽 276 / 滚动文字宽 268），非滚动内容区与卡片均 `clip(true)` 兜底，不裁切信息、不遮挡顶行/地址输入卡/按钮/底栏。pending 期间后台静默应用防火墙规则，不显示浮层，仅已有 Error 时显示（局部 Error 优先；应用失败后由结果写入 Error 展示），成功不出现任何浮层；多条未解决 Error 由 `NoticeContent::Combined` 合并渲染（按当前语言重译、同类模板 key/相同 Raw 文本去重）；含 `notice.start_timeout`、`notice.start_interrupted`、`notice.firewall_and_tray_failed`、`notice.firewall_and_config_save_failed`、`error.firewall_timeout` 与 `error.firewall_lock_timeout` 三语文案 |
+| 提示浮层 | **不占基础布局**：根控件始终为 `Stack`（base 固定子项 0），无提示时不 push 浮层、不渲染（无空行/无常驻预留）；有提示时 `Stack::push` 非交互浮层覆盖“码率/电平”统计卡区域，基础列对应位置用 75.2px 等高空位替换统计卡（旧统计数字/进度条/边框不会透出，布局无位移）；浮层卡片固定高 75.2px = 统计卡高（内容坐标顶部 116.2px / 窗口坐标 130.2px，宽 292、内边距 6×8、内容区 63.2，背景 `0.16,0.16,0.20`；Error 红边框/文字、Info 蓝灰边框/文字；字号 11、行高 1.3、`Wrapping::WordOrGlyph`）。≤4 行在卡片内垂直居中；>4 行保持同高并在卡片内自上竖向滚动（内嵌滚动条宽 4 + 间距 4，非滚动文字宽 276 / 滚动文字宽 268），非滚动内容区与卡片均 `clip(true)` 兜底，不裁切信息、不遮挡顶行/地址输入卡/按钮/底栏。pending 期间后台静默应用防火墙规则，不显示浮层，仅已有 Error 时显示（局部 Error 优先；应用失败后由结果写入 Error 展示），成功不出现任何浮层；多条未解决 Error 由 `NoticeContent::Combined` 合并渲染（按当前语言重译、同类模板 key/相同 Raw 文本去重）；含 `notice.start_timeout`、`notice.start_interrupted`、`notice.firewall_and_tray_failed`、`notice.firewall_and_config_save_failed`、`error.firewall_timeout` 与 `error.firewall_lock_timeout` 三语文案 |
 
 > 窗口固定 320×290（成品 322×322 正方形；内容区 292×262）。布局常量恢复原版视觉刻度（源 `windows/src/ui.rs`）：顶行 tagline 20px / 状态 11px / 状态间距 8px、行高固定 26px；卡片 padding 10px；地址标签 14px、标签-输入间距 4px、输入高 32px；统计卡 label 12px / value 22px / value 间距 2px / 进度条间距 6px / 条高 3px；按钮高 34px / 字号 16px / 间距 8px / 水平 padding 6px；底栏字号 10px、行高 13px；区块间距 8 / 8 / 15px（顶行→地址卡 / 地址卡→统计卡 / 统计卡→按钮），按钮到基础底栏固定 6px。基础列总高约 259.4px（余量 2.6px），**不含任何常驻提示高度**。
 >
@@ -383,7 +385,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 - **提示合并**：瞬时 Error 写入经 `NoticeContent::Combined` 合并（渲染按当前语言、同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 可被 Error 替换但不覆盖未解决 Error）；`persist_config` 成功时定向清除 `notice.config_save_failed`（不影响其它 Error），`finish_start`/`PortChangeFailed`/`start_interrupted`/`start_timeout` 均走合并写入。
 - **UI 线程隔离**：防火墙检查/添加/恢复在 `spawn_offline` + `Task::perform` 中执行，
   由 `FIREWALL_LOCK` 串行，并经 `FirewallGate` 校验代次与端口，过期任务跳过；pending 期间
-  Start 禁用、地址输入锁定；12 s 无结果提示超时并允许重试。
+  Start 禁用、地址输入切换为只读展示框（不可聚焦）；12 s 无结果提示超时并允许重试。
 - **取舍**：规则限定程序 + 精确端口 + 本地子网，遵循最小权限；不采用“仅按端口”的宽
   规则，也不在失配时自动弹 UAC 提权。代价是 Windows 按 EXE 完整路径匹配应用规则，
   移动 EXE 或换到新路径/文件名更新后旧规则失配（同路径原地覆盖不受影响）。普通双击

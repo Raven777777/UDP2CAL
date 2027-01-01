@@ -3,6 +3,7 @@
 use crate::app::{AppState, Message, NoticeLevel, address_input_locked};
 use crate::diag::LATENCY_MS;
 use crate::i18n::{t, tf};
+use crate::net::format_listen_addr;
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{
@@ -107,6 +108,10 @@ const NOTICE_CONTENT_HEIGHT: f32 = NOTICE_OVERLAY_MAX_HEIGHT - NOTICE_PADDING_Y 
 /// 加回 PAGE_PADDING 后卡片才正好从统计卡顶部开始，不压住地址输入卡。
 const NOTICE_OVERLAY_WINDOW_TOP: f32 = PAGE_PADDING + NOTICE_OVERLAY_TOP;
 
+/// 地址输入框背景/默认边框颜色（`input_style` 与只读展示框共用）。
+const FIELD_BACKGROUND: Color = Color::from_rgb(0.18, 0.18, 0.22);
+const FIELD_BORDER: Color = Color::from_rgb(0.25, 0.25, 0.30);
+
 /// 文本输入框样式：除边框颜色外与默认暗色主题一致。
 fn input_style(
     border: Color,
@@ -114,7 +119,7 @@ fn input_style(
     move |_, status| {
         let base = text_input::default(&iced::theme::Theme::Dark, status);
         text_input::Style {
-            background: iced::Background::Color(Color::from_rgb(0.18, 0.18, 0.22)),
+            background: iced::Background::Color(FIELD_BACKGROUND),
             border: iced::Border {
                 radius: 5.0.into(),
                 color: border,
@@ -123,6 +128,33 @@ fn input_style(
             ..base
         }
     }
+}
+
+/// pending 期间的只读展示框：外观与尺寸与 `text_input` 一致（字号 16、
+/// 行高 1.3、`[5, 8]` 内边距、同款背景/边框），但不可聚焦、不渲染 `text_input`，
+/// 因此不会唤起 IME 或残留组合态。
+fn readonly_field<'a>(value: &'a str, width: f32, border: Color) -> Element<'a, Message> {
+    container(
+        text(value)
+            .size(16)
+            .color(Color::from_rgb(0.90, 0.90, 0.90))
+            .wrapping(Wrapping::None),
+    )
+    .padding([5, 8])
+    .width(width)
+    .align_y(Alignment::Center)
+    .clip(true)
+    .style(move |_| container::Style {
+        text_color: Some(Color::from_rgb(0.90, 0.90, 0.90)),
+        background: Some(iced::Background::Color(FIELD_BACKGROUND)),
+        border: iced::Border {
+            radius: 5.0.into(),
+            color: border,
+            width: 1.0,
+        },
+        ..Default::default()
+    })
+    .into()
 }
 
 /// 卡片容器样式：背景 + 1px 圆角边框。
@@ -190,7 +222,7 @@ impl AppState {
 
         // ── 底部状态行（永远只占一行，三种状态互斥）──
         //   未启动        → 广播地址
-        //   已启动未连上  → 广播地址 + P2P 占用 / 可发现状态（单播应答发现服务）/ 静音
+        //   已启动未连上  → 广播地址 + P2P 占用 / 可被发现状态（单播应答发现服务）
         //   已连接        → 音频诊断 + 反向串流状态（地址与发现状态对用户已无意义）
         let footer_left = if self.connected {
             let s = self.session.audio_stats().snapshot();
@@ -220,12 +252,11 @@ impl AppState {
         } else if p2p.is_busy() {
             // P2P 已占用时优先提示占用（橙色与旧顶行一致），其余情况再显示发现状态。
             (t("status.p2p_busy"), Color::from_rgb(0.95, 0.55, 0.15))
-        } else if self.session.running() {
-            // 现行发现由常驻监听线程按请求单播应答：运行且 P2P 空闲时
-            // 手机端可发现本机（不再有周期广播状态机）。
-            (t("footer.discoverable"), accent)
         } else {
-            (t("footer.muted"), dim)
+            // 不变量：`is_running` 与 `session.running()` 同步（启动/停止与
+            // AUTOSTART 路径在 app.rs 同步设置）；运行、未连接且 P2P 空闲时，
+            // 常驻监听线程按请求单播应答，手机端可发现本机（无周期广播状态机）。
+            (t("footer.discoverable"), accent)
         };
 
         let (footer_left, footer_right) =
@@ -421,38 +452,36 @@ impl AppState {
                         // 与运行态分支的 .height(32) 对齐：
                         // text_input 的固有高度 = 字号16 × 行高1.3 + padding(5+5) = 30.8px，
                         // 不锁高的话启停切换时这张卡片会有 1.2px 的高度跳变，把下面整列推开。
-                        // pending 期间禁用输入：启动任务携带点击时的地址/端口，
-                        // 完成后统一回写，避免中途编辑与结果互相覆盖。
+                        // pending 期间改为只读展示框：启动任务携带点击时的地址/端口，
+                        // 完成后统一回写，避免中途编辑与结果互相覆盖；只读框不渲染
+                        // text_input，避免仍可获焦并唤起 IME。
                         let locked = address_input_locked(pending);
-                        let ip_input_msg = if locked {
-                            None
+                        let port_border = if self.port_valid { FIELD_BORDER } else { red };
+                        if locked {
+                            row![
+                                readonly_field(&self.ip_input, 148.0, FIELD_BORDER),
+                                text(" : ").size(16).color(dim),
+                                readonly_field(&self.port_input, 68.0, port_border),
+                            ]
+                            .height(ADDRESS_FIELD_HEIGHT)
+                            .align_y(Alignment::Center)
                         } else {
-                            Some(Message::IpChanged)
-                        };
-                        let port_input_msg = if locked {
-                            None
-                        } else {
-                            Some(Message::PortChanged)
-                        };
-                        row![
-                            text_input("0.0.0.0", &self.ip_input)
-                                .on_input_maybe(ip_input_msg)
-                                .width(148)
-                                .padding([5, 8])
-                                .style(input_style(Color::from_rgb(0.25, 0.25, 0.30))),
-                            text(" : ").size(16).color(dim),
-                            text_input(PORT_PLACEHOLDER.as_str(), &self.port_input)
-                                .on_input_maybe(port_input_msg)
-                                .width(68)
-                                .padding([5, 8])
-                                .style(input_style(if self.port_valid {
-                                    Color::from_rgb(0.25, 0.25, 0.30)
-                                } else {
-                                    red
-                                })),
-                        ]
-                        .height(ADDRESS_FIELD_HEIGHT)
-                        .align_y(Alignment::Center)
+                            row![
+                                text_input("0.0.0.0", &self.ip_input)
+                                    .on_input(Message::IpChanged)
+                                    .width(148)
+                                    .padding([5, 8])
+                                    .style(input_style(FIELD_BORDER)),
+                                text(" : ").size(16).color(dim),
+                                text_input(PORT_PLACEHOLDER.as_str(), &self.port_input)
+                                    .on_input(Message::PortChanged)
+                                    .width(68)
+                                    .padding([5, 8])
+                                    .style(input_style(port_border)),
+                            ]
+                            .height(ADDRESS_FIELD_HEIGHT)
+                            .align_y(Alignment::Center)
+                        }
                     },
                 ])
                 .padding(CARD_PADDING)
@@ -546,77 +575,79 @@ impl AppState {
         })
         .into();
 
-        // 无提示时完全不渲染浮层，视觉与基础布局一致（不预留空行）。
-        let Some((content, level)) = notice_view else {
-            return base;
-        };
+        // 根控件类型必须稳定：始终为 Stack 且 base 固定为子项 0。无提示时仅含
+        // base；提示浮层只能通过 Stack::push 追加/随状态移除，base 子树在控件树
+        // 中的位置不变，iced `Tree::diff` 不会重建它，text_input 的焦点/光标/
+        // IME 组合态/选区得以保留（若返回类型在 Container 与 Stack 间切换，
+        // 整棵控件树会被重建）。无提示时不渲染浮层，视觉与基础布局一致。
+        let mut root = stack![base].width(Length::Fill).height(Length::Fill);
 
-        // 提示浮层：叠在基础界面之上，只覆盖无交互的统计卡区域
-        // （顶行、地址输入卡、三个按钮与底栏都保持可操作）。
-        let (notice_border, notice_text_color) = if level == NoticeLevel::Error {
-            (red, red)
-        } else {
-            (
-                Color::from_rgb(0.35, 0.45, 0.55),
-                Color::from_rgb(0.62, 0.70, 0.78),
-            )
-        };
-        let needs_scroll = notice_needs_scroll(&content);
-        // 非滚动时文字宽 276；滚动时再扣滚动条宽 4 + 间距 4 = 268，
-        // 由内嵌滚动条纳入布局，最右字符不会被遮挡。
-        let notice_text_width = if needs_scroll {
-            NOTICE_SCROLL_TEXT_WIDTH
-        } else {
-            NOTICE_TEXT_WIDTH
-        };
-        let notice_text = text(content)
-            .size(NOTICE_FONT_SIZE)
-            .line_height(LineHeight::Relative(LINE_HEIGHT_FACTOR))
-            .wrapping(Wrapping::WordOrGlyph)
-            .color(notice_text_color)
-            .width(Length::Fixed(notice_text_width));
-        let notice_body: Element<'_, Message> = if needs_scroll {
-            scrollable(notice_text)
-                .direction(Direction::Vertical(
-                    Scrollbar::new()
-                        .width(NOTICE_SCROLLBAR_WIDTH)
-                        .scroller_width(NOTICE_SCROLLBAR_WIDTH)
-                        .spacing(NOTICE_SCROLLBAR_SPACING),
-                ))
+        if let Some((content, level)) = notice_view {
+            // 提示浮层：叠在基础界面之上，只覆盖无交互的统计卡区域
+            // （顶行、地址输入卡、三个按钮与底栏都保持可操作）。
+            let (notice_border, notice_text_color) = if level == NoticeLevel::Error {
+                (red, red)
+            } else {
+                (
+                    Color::from_rgb(0.35, 0.45, 0.55),
+                    Color::from_rgb(0.62, 0.70, 0.78),
+                )
+            };
+            let needs_scroll = notice_needs_scroll(&content);
+            // 非滚动时文字宽 276；滚动时再扣滚动条宽 4 + 间距 4 = 268，
+            // 由内嵌滚动条纳入布局，最右字符不会被遮挡。
+            let notice_text_width = if needs_scroll {
+                NOTICE_SCROLL_TEXT_WIDTH
+            } else {
+                NOTICE_TEXT_WIDTH
+            };
+            let notice_text = text(content)
+                .size(NOTICE_FONT_SIZE)
+                .line_height(LineHeight::Relative(LINE_HEIGHT_FACTOR))
+                .wrapping(Wrapping::WordOrGlyph)
+                .color(notice_text_color)
+                .width(Length::Fixed(notice_text_width));
+            let notice_body: Element<'_, Message> = if needs_scroll {
+                scrollable(notice_text)
+                    .direction(Direction::Vertical(
+                        Scrollbar::new()
+                            .width(NOTICE_SCROLLBAR_WIDTH)
+                            .scroller_width(NOTICE_SCROLLBAR_WIDTH)
+                            .spacing(NOTICE_SCROLLBAR_SPACING),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                // ≤4 行：内容区（63.2）内垂直居中；clip 兜底防止估算失准溢出卡片。
+                container(notice_text)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_y(Alignment::Center)
+                    .clip(true)
+                    .into()
+            };
+            let notice_card = container(notice_body)
+                .padding([NOTICE_PADDING_Y, NOTICE_PADDING_X])
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            // ≤4 行：内容区（63.2）内垂直居中；clip 兜底防止估算失准溢出卡片。
-            container(notice_text)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_y(Alignment::Center)
+                .height(Length::Fixed(NOTICE_OVERLAY_MAX_HEIGHT))
                 .clip(true)
-                .into()
-        };
-        let notice_card = container(notice_body)
-            .padding([NOTICE_PADDING_Y, NOTICE_PADDING_X])
+                .style(card_style(Color::from_rgb(0.16, 0.16, 0.20), notice_border));
+            // 外层覆盖整个窗口：顶部留出统计卡之前的顶行 + 地址卡区域，
+            // 水平内边距与基础列一致（292px 宽）；外层/卡片均为非交互控件，
+            // Stack 会把未捕获的事件继续传给底层基础界面。
+            let overlay = container(column![
+                Space::new().height(NOTICE_OVERLAY_WINDOW_TOP),
+                notice_card,
+                Space::new().height(Length::Fill),
+            ])
+            .padding([0.0, PAGE_PADDING])
             .width(Length::Fill)
-            .height(Length::Fixed(NOTICE_OVERLAY_MAX_HEIGHT))
-            .clip(true)
-            .style(card_style(Color::from_rgb(0.16, 0.16, 0.20), notice_border));
-        // 外层覆盖整个窗口：顶部留出统计卡之前的顶行 + 地址卡区域，
-        // 水平内边距与基础列一致（292px 宽）；外层/卡片均为非交互控件，
-        // Stack 会把未捕获的事件继续传给底层基础界面。
-        let overlay = container(column![
-            Space::new().height(NOTICE_OVERLAY_WINDOW_TOP),
-            notice_card,
-            Space::new().height(Length::Fill),
-        ])
-        .padding([0.0, PAGE_PADDING])
-        .width(Length::Fill)
-        .height(Length::Fill);
+            .height(Length::Fill);
 
-        stack![base, overlay]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            root = root.push(overlay);
+        }
+        root.into()
     }
 }
 
@@ -889,7 +920,11 @@ fn ellipsize(text: &str, max_width: f32, size: f32) -> String {
 
 /// 顶行宽度预算：`[tagline, Fill, status1, gap, status2]`（P2P 状态不在顶行）。
 /// 自然宽度放得下时原样返回（三语正常文案必须走这条路径）；
-/// 只有异常长文案才按比例截断并加省略号，保证不折行、不推高行高。
+/// 只有异常长文案才截断并加省略号，保证不折行、不推高行高：
+/// 1. 需求优先：先完整保留所有状态，剩余预算给 tagline；
+/// 2. 状态自然宽合计超过可用宽度时，tagline 预算上限为 `max_width × 32%`，
+///    状态按瀑布分配——短状态保留自然宽，剩余预算再平均分给仍超宽的状态，
+///    循环直到稳定（结果保持原顺序）。
 fn fit_top_row(
     tagline: &str,
     statuses: &[&str],
@@ -904,58 +939,80 @@ fn fit_top_row(
         .iter()
         .map(|s| estimate_text_width(s, status_size))
         .collect();
-    let total = natural_tag + gaps + status_widths.iter().sum::<f32>();
+    let status_total = status_widths.iter().sum::<f32>();
+    let total = natural_tag + gaps + status_total;
     if total <= max_width {
         return (
             tagline.to_string(),
             statuses.iter().map(|s| (*s).to_string()).collect(),
         );
     }
+    let status_budget = (max_width - gaps).max(0.0);
+    let tag_budget = (status_budget - status_total).max(0.0);
+    if tag_budget > 0.0 {
+        // 仅 tagline 超宽：所有状态原样保留，tagline 只吃剩余预算。
+        let tag_out = ellipsize(tagline, natural_tag.min(tag_budget), tagline_size);
+        return (tag_out, statuses.iter().map(|s| (*s).to_string()).collect());
+    }
+    // 状态自然宽本身已耗尽可用宽度：tagline 至多占 32%，其余预算按瀑布分配。
     let tag_budget = natural_tag.min((max_width * 0.32).max(0.0));
     let tag_out = ellipsize(tagline, tag_budget, tagline_size);
-    let remaining = (max_width - estimate_text_width(&tag_out, tagline_size) - gaps).max(0.0);
-    let per = if statuses.is_empty() {
-        0.0
-    } else {
-        remaining / statuses.len() as f32
-    };
+    let mut remaining = (max_width - estimate_text_width(&tag_out, tagline_size) - gaps).max(0.0);
+    let mut caps: Vec<Option<f32>> = vec![None; statuses.len()];
+    loop {
+        let unfixed = caps.iter().filter(|cap| cap.is_none()).count();
+        if unfixed == 0 {
+            break;
+        }
+        let share = remaining / unfixed as f32;
+        let mut newly_fixed = false;
+        for (i, &natural) in status_widths.iter().enumerate() {
+            if caps[i].is_none() && natural <= share {
+                caps[i] = Some(natural);
+                remaining = (remaining - natural).max(0.0);
+                newly_fixed = true;
+            }
+        }
+        if !newly_fixed {
+            for cap in &mut caps {
+                if cap.is_none() {
+                    *cap = Some(share);
+                }
+            }
+            break;
+        }
+    }
     let out = statuses
         .iter()
-        .map(|s| ellipsize(s, per, status_size))
+        .zip(caps)
+        .map(|(s, cap)| ellipsize(s, cap.unwrap_or(0.0), status_size))
         .collect();
     (tag_out, out)
 }
 
 /// 底部状态行宽度预算：优先保留右侧状态文本，超宽时截断左侧诊断文本。
+/// 左侧最多保留 `50%`（较短时只为实际宽度让位），因此左短右长时右侧可
+/// 占用超过 `50%` 的预算；先按 `max - 左侧保留 - 4` 给右侧，再以剩余
+/// 宽度截断左侧。
 fn fit_footer(left: &str, right: &str, max_width: f32, size: f32) -> (String, String) {
     let lw = estimate_text_width(left, size);
     let rw = estimate_text_width(right, size);
     if lw + rw <= max_width {
         return (left.to_string(), right.to_string());
     }
-    let right_out = if rw > max_width * 0.5 {
-        ellipsize(right, max_width * 0.5, size)
-    } else {
-        right.to_string()
-    };
+    let left_reserved = lw.min((max_width * 0.5).max(0.0));
+    let right_budget = (max_width - left_reserved - 4.0).max(0.0);
+    let right_out = ellipsize(right, rw.min(right_budget), size);
     let rw_used = estimate_text_width(&right_out, size);
     let left_budget = (max_width - rw_used - 4.0).max(0.0);
     let left_out = ellipsize(left, left_budget, size);
     (left_out, right_out)
 }
 
-/// 监听地址展示格式：IPv6 必须带方括号（`[::1]:44044`），与协议一致；
-/// 非 IP 主机名（如 `localhost`）按原样拼接。
-fn format_listen_addr(ip: &str, port: u32) -> String {
-    match ip.parse::<std::net::IpAddr>() {
-        Ok(addr) => std::net::SocketAddr::new(addr, u16::try_from(port).unwrap_or(0)).to_string(),
-        Err(_) => format!("{ip}:{port}"),
-    }
-}
-
 /// 运行态地址卡片展示：超宽时保留 `:port` 后缀并省略主机部分（IPv6 保留方括号）。
 fn fit_listen_addr(ip: &str, port: u32, max_width: f32, size: f32) -> String {
-    let full = format_listen_addr(ip, port);
+    let port = u16::try_from(port).unwrap_or(0);
+    let full = format_listen_addr(ip, u32::from(port));
     if estimate_text_width(&full, size) <= max_width {
         return full;
     }
@@ -1282,7 +1339,7 @@ mod tests {
         }
     }
 
-    /// 底栏三语所有真实最坏组合（未启动空右侧、广播地址 + P2P 占用/可发现/静音、
+    /// 底栏三语所有真实最坏组合（未启动空右侧、广播地址 + P2P 占用/可被发现、
     /// 已连接延迟 + 反向开/关）均原样显示不省略，且估算宽 ≤ 292px。
     #[test]
     fn footer_real_combinations_fit_all_languages_without_ellipsis() {
@@ -1295,14 +1352,12 @@ mod tests {
             );
             let p2p_busy = text(code, "status.p2p_busy");
             let discoverable = text(code, "footer.discoverable");
-            let muted = text(code, "footer.muted");
             let reverse_on = text(code, "footer.reverse_on");
             let reverse_off = text(code, "footer.reverse_off");
-            let cases: [(&str, &str); 6] = [
+            let cases: [(&str, &str); 5] = [
                 (broadcast.as_str(), ""),
                 (broadcast.as_str(), p2p_busy.as_str()),
                 (broadcast.as_str(), discoverable.as_str()),
-                (broadcast.as_str(), muted.as_str()),
                 (latency.as_str(), reverse_on.as_str()),
                 (latency.as_str(), reverse_off.as_str()),
             ];
@@ -1608,17 +1663,18 @@ mod tests {
         }
     }
 
-    /// 合成大写宽字母最坏组合：必须真的超宽，且截断后各段/合计均不超预算。
+    /// 合成大写宽字母最坏组合：必须真的超宽；状态自然宽合计仍放得下时
+    /// 按需求优先完整保留状态，仅截断 tagline，合计不超预算。
     #[test]
     fn synthetic_wide_uppercase_text_is_truncated_within_budget() {
         let tagline = "WWWWWWWWWW MMMMMM";
         let statuses = ["● WWWWWWWWWW", "● MMMMMMMMMM"];
-        let natural = estimate_text_width(tagline, TAGLINE_SIZE)
-            + TOP_ROW_GAP * (statuses.len() - 1) as f32
-            + statuses
-                .iter()
-                .map(|s| estimate_text_width(s, STATUS_SIZE))
-                .sum::<f32>();
+        let gaps = TOP_ROW_GAP * (statuses.len() - 1) as f32;
+        let status_total = statuses
+            .iter()
+            .map(|s| estimate_text_width(s, STATUS_SIZE))
+            .sum::<f32>();
+        let natural = estimate_text_width(tagline, TAGLINE_SIZE) + gaps + status_total;
         assert!(
             natural > CONTENT_WIDTH,
             "合成串需超宽才能覆盖截断路径（{natural:.1}）"
@@ -1633,30 +1689,114 @@ mod tests {
             TOP_ROW_GAP,
         );
         assert!(tag_out.ends_with('…'), "超宽 tagline 必须截断: {tag_out}");
-        assert!(
-            out.iter().all(|s| s.ends_with('…')),
-            "超宽状态必须截断: {out:?}"
+        assert_eq!(
+            out,
+            statuses.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "状态自然宽合计在预算内时应完整保留: {out:?}"
         );
-        let fitted = estimate_text_width(&tag_out, TAGLINE_SIZE)
-            + TOP_ROW_GAP * (statuses.len() - 1) as f32
-            + out
-                .iter()
-                .map(|s| estimate_text_width(s, STATUS_SIZE))
-                .sum::<f32>();
+        let fitted = estimate_text_width(&tag_out, TAGLINE_SIZE) + gaps + status_total;
         assert!(
             fitted <= CONTENT_WIDTH + 0.01,
             "截断后顶行仍超宽 {fitted:.1} > {CONTENT_WIDTH}: {tag_out} | {out:?}"
         );
-        let per = (CONTENT_WIDTH
-            - estimate_text_width(&tag_out, TAGLINE_SIZE)
-            - TOP_ROW_GAP * (statuses.len() - 1) as f32)
-            / statuses.len() as f32;
-        for status in &out {
-            assert!(
-                estimate_text_width(status, STATUS_SIZE) <= per + 0.01,
-                "单段状态超预算: {status}"
-            );
-        }
+        let tag_budget = (CONTENT_WIDTH - gaps - status_total).max(0.0);
+        assert!(
+            estimate_text_width(&tag_out, TAGLINE_SIZE) <= tag_budget + 0.01,
+            "tagline 超出剩余预算: {tag_out}"
+        );
+    }
+
+    /// 顶行仅略超宽（1px）：需求优先，所有状态保持完整，只截 tagline，
+    /// 不再把 tagline 压到 32% 而浪费短状态预算。
+    #[test]
+    fn fit_top_row_slight_overflow_only_trims_tagline() {
+        let tagline = "ENJOY ME";
+        let statuses = ["● Stopped", "● VB-Cable"];
+        let natural_tag = estimate_text_width(tagline, TAGLINE_SIZE);
+        let status_total = statuses
+            .iter()
+            .map(|s| estimate_text_width(s, STATUS_SIZE))
+            .sum::<f32>();
+        let gaps = TOP_ROW_GAP * (statuses.len() - 1) as f32;
+        let max_width = natural_tag + gaps + status_total - 1.0;
+        let (tag_out, out) = fit_top_row(
+            tagline,
+            &statuses,
+            max_width,
+            TAGLINE_SIZE,
+            STATUS_SIZE,
+            TOP_ROW_GAP,
+        );
+        assert_eq!(
+            out,
+            statuses.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "略超宽时状态必须全部完整保留"
+        );
+        let expected_tag = ellipsize(tagline, natural_tag - 1.0, TAGLINE_SIZE);
+        assert_eq!(tag_out, expected_tag, "tagline 只应少 1px 预算");
+        assert!(tag_out.ends_with('…'));
+        assert!(
+            estimate_text_width(&tag_out, TAGLINE_SIZE) > max_width * 0.32 + 1.0,
+            "tagline 不应被压到 32% 上限: {}",
+            tag_out
+        );
+        let fitted = estimate_text_width(&tag_out, TAGLINE_SIZE) + gaps + status_total;
+        assert!(fitted <= max_width + 0.01);
+    }
+
+    /// 状态自然宽合计超过可用宽度：tagline 至多占 32%，短状态完整保留，
+    /// 剩余预算集中给长状态（与旧版所有状态平均分配的预算不同）。
+    #[test]
+    fn fit_top_row_waterfills_status_budget_after_keeping_short_status() {
+        let tagline = "ENJOY ME";
+        let short = "● Stopped";
+        let long = format!("● {}", "W".repeat(40));
+        let statuses = [short, long.as_str()];
+        let (tag_out, out) = fit_top_row(
+            tagline,
+            &statuses,
+            CONTENT_WIDTH,
+            TAGLINE_SIZE,
+            STATUS_SIZE,
+            TOP_ROW_GAP,
+        );
+        assert!(tag_out.ends_with('…'), "tagline 应截断: {tag_out}");
+        let tag_width = estimate_text_width(&tag_out, TAGLINE_SIZE);
+        assert!(
+            tag_width <= CONTENT_WIDTH * 0.32 + 0.01,
+            "tagline 应 ≤32% 预算: {tag_width} ({tag_out})"
+        );
+        assert_eq!(out[0], short, "短状态应完整保留");
+        let remaining = CONTENT_WIDTH - tag_width - TOP_ROW_GAP;
+        let share = remaining / 2.0;
+        let short_width = estimate_text_width(short, STATUS_SIZE);
+        assert!(short_width <= share, "测试前提：短状态自然宽 ≤ 均分份额");
+        let long_budget = remaining - short_width;
+        let expected_long = ellipsize(&long, long_budget, STATUS_SIZE);
+        assert_eq!(out[1], expected_long, "长状态应获得短状态剩余的全部预算");
+        let long_width = estimate_text_width(&out[1], STATUS_SIZE);
+        assert!(
+            long_width > share + 0.01,
+            "长状态预算应大于平均份额: {long_width} vs {share}"
+        );
+        let fitted = tag_width + TOP_ROW_GAP + short_width + long_width;
+        assert!(fitted <= CONTENT_WIDTH + 0.01);
+
+        // 两个状态都各自超过均分份额时，二者都截断且各占均分份额。
+        let both = [long.as_str(), long.as_str()];
+        let (tag_out, out) = fit_top_row(
+            tagline,
+            &both,
+            CONTENT_WIDTH,
+            TAGLINE_SIZE,
+            STATUS_SIZE,
+            TOP_ROW_GAP,
+        );
+        let share =
+            (CONTENT_WIDTH - estimate_text_width(&tag_out, TAGLINE_SIZE) - TOP_ROW_GAP) / 2.0;
+        assert_eq!(out[0], ellipsize(&long, share, STATUS_SIZE));
+        assert_eq!(out[1], ellipsize(&long, share, STATUS_SIZE));
+        assert!(out.iter().all(|s| s.ends_with('…')));
     }
 
     /// 合成大写宽字母底栏：左侧截断、右侧保留，合计不超预算。
@@ -1673,5 +1813,49 @@ mod tests {
             total <= CONTENT_WIDTH + 0.01,
             "底栏截断后仍超宽 {total:.1}: {left_out} | {right_out}"
         );
+    }
+
+    /// 底栏右侧不再被硬性限制在 50%：左短右长时右侧可用超过 50% 且左侧完整；
+    /// 左长右短时右侧完整、左侧截断；极端总宽仍不超 max。
+    #[test]
+    fn fit_footer_right_budget_expands_when_left_is_short() {
+        let size = FOOTER_FONT_SIZE;
+        // 左 ≈88px、右 ≈206px、max 292：总宽超出，左侧短于 50% 只为实际宽度让位。
+        let short_left = "M".repeat(9);
+        let long_right = "M".repeat(21);
+        let lw = estimate_text_width(&short_left, size);
+        let rw = estimate_text_width(&long_right, size);
+        assert!(lw + rw > CONTENT_WIDTH, "测试前提：组合需超宽");
+        let (left_out, right_out) = fit_footer(&short_left, &long_right, CONTENT_WIDTH, size);
+        assert_eq!(left_out, short_left, "左侧较短应保持完整");
+        let right_budget = CONTENT_WIDTH - lw - 4.0;
+        assert_eq!(
+            right_out,
+            ellipsize(&long_right, rw.min(right_budget), size),
+            "右侧预算应为 max - 左侧实际宽 - 4"
+        );
+        let right_width = estimate_text_width(&right_out, size);
+        assert!(
+            right_width > CONTENT_WIDTH * 0.5,
+            "左短右长时右侧应超过 50%: {right_width}"
+        );
+        assert!(estimate_text_width(&left_out, size) + right_width <= CONTENT_WIDTH + 0.01);
+
+        // 左长右短：右侧完整保留，左侧截断。
+        let long_left = "M".repeat(25);
+        let short_right = "M".repeat(5);
+        let (left_out, right_out) = fit_footer(&long_left, &short_right, CONTENT_WIDTH, size);
+        assert_eq!(right_out, short_right, "右侧较短应完整保留");
+        assert!(left_out.ends_with('…'), "超宽左侧应截断: {left_out}");
+        let total = estimate_text_width(&left_out, size) + estimate_text_width(&right_out, size);
+        assert!(total <= CONTENT_WIDTH + 0.01, "总宽应 ≤ max: {total}");
+
+        // 两侧都超长：右侧按左侧保留 ≤50% 的预算截断，左侧再用剩余预算截断，
+        // 总宽仍不超 max。
+        let very_long = "M".repeat(40);
+        let (left_out, right_out) = fit_footer(&very_long, &very_long, CONTENT_WIDTH, size);
+        let total = estimate_text_width(&left_out, size) + estimate_text_width(&right_out, size);
+        assert!(total <= CONTENT_WIDTH + 0.01, "极端组合仍超宽: {total}");
+        assert!(left_out.ends_with('…') && right_out.ends_with('…'));
     }
 }
