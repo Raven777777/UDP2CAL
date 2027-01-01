@@ -1002,7 +1002,10 @@ mod tests {
     use super::*;
     use crate::i18n;
 
-    const LANGS: [&str; 3] = ["en-US", "zh-CN", "ja-JP"];
+    /// 由内嵌语言表推导语言列表，避免测试硬编码遗漏新增语言。
+    fn langs() -> Vec<&'static str> {
+        i18n::embedded_codes()
+    }
 
     fn text(code: &str, key: &str) -> String {
         i18n::text_for(code, key).unwrap_or_else(|| panic!("{code} 缺少 key {key}"))
@@ -1145,7 +1148,7 @@ mod tests {
 
         // 真实 firewall_failed 长错误（三语均为真实模板 + 典型端口/系统错误）：
         // 多行但 ≤ 4 行，直接完整显示，不出现滚动条。
-        for code in LANGS {
+        for code in langs() {
             let msg = fill_template(
                 code,
                 "notice.firewall_failed",
@@ -1166,13 +1169,6 @@ mod tests {
             assert!(
                 est_height <= NOTICE_CONTENT_HEIGHT + 0.01,
                 "{code}: 估算高度 {est_height:.1} 超出内容区 {NOTICE_CONTENT_HEIGHT}"
-            );
-
-            let applying = text(code, "notice.applying_firewall");
-            assert_eq!(
-                estimate_wrapped_lines(&applying, width, size),
-                1,
-                "{code}: {applying}"
             );
         }
 
@@ -1243,7 +1239,7 @@ mod tests {
     /// 均原样显示、不省略，且估算宽 ≤ 292px。
     #[test]
     fn top_row_fits_all_languages_without_ellipsis() {
-        for code in LANGS {
+        for code in langs() {
             let tagline = text(code, "app.tagline");
             let statuses = [
                 text(code, "status.stopped"),
@@ -1290,7 +1286,7 @@ mod tests {
     /// 已连接延迟 + 反向开/关）均原样显示不省略，且估算宽 ≤ 292px。
     #[test]
     fn footer_real_combinations_fit_all_languages_without_ellipsis() {
-        for code in LANGS {
+        for code in langs() {
             let broadcast = fill_template(code, "footer.broadcast_addr", &[("port", "44044")]);
             let latency = fill_template(
                 code,
@@ -1339,7 +1335,7 @@ mod tests {
     /// 截断后仍 ≤ 292px；英文极端组合确实超出 292px，覆盖截断路径。
     #[test]
     fn footer_extreme_latency_ellipsizes_without_dropping_right_status() {
-        for code in LANGS {
+        for code in langs() {
             let left = fill_template(
                 code,
                 "footer.latency",
@@ -1384,7 +1380,7 @@ mod tests {
     #[test]
     fn button_labels_fit_budget() {
         assert!((BUTTON_TEXT_WIDTH - 80.0).abs() < 0.01);
-        for code in LANGS {
+        for code in langs() {
             for key in [
                 "ui.start",
                 "ui.stop",

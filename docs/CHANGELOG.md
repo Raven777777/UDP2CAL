@@ -7,6 +7,14 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-02 · Windows 端逐文件审计（i18n）
+
+- `windows/src/i18n.rs`：`fill` 改为对模板单遍扫描——仅在模板上匹配 `{name}`，命中直接写入参数值且不再扫描值（值里的 `{name}` 不会被后续参数二次替换，同时去掉每参数一次全串 `replace`），未知占位符与未闭合 `{` 原样保留，保留 `debug_assert!(!missing_arg(...))`；`parse` 丢弃空 key 与空 value 条目，使运行时 `t()` 对空译文回退英文/key；新增 `#[cfg(test)] pub(crate) fn embedded_codes()` 返回内嵌语言代码供测试推导语言列表（运行时公开 API 不变）。
+- 测试：新增 `lint_lang_text` 静态校验辅助（对重复 key、空值、缺 `=` 报告行号与 key）；新增 6 项单测——`parse_drops_empty_values`、`fill_does_not_rescan_substituted_values`、`fill_keeps_unclosed_and_empty_name_placeholders`、`lint_reports_duplicate_keys_and_empty_values`、`embedded_language_files_have_no_duplicate_keys_or_empty_values`、`every_language_key_is_referenced_in_source`（复用源码扫描，白名单含动态 engine key 与 `language.name`，报出多余死 key）。
+- 死 key 清理：三语删除 `error.firewall_rule`（全仓无引用）与 `notice.applying_firewall`（生产不再渲染，仅 `ui.rs` 测试引用）；`windows/src/ui.rs` 测试的 `LANGS` 常量改为 `i18n::embedded_codes()` 推导并移除对已删 key 的断言（生产 UI 逻辑不变）。
+- 文档同步：`docs/ARCHITECTURE.md` 多语言章节日志口径改为“日志前缀与诊断细节保持中文；用户可见错误提示按当前语言生成（写入日志时随 UI 语言）”，提示浮层描述删除已删 key 引用；`docs/FEATURES.md` 补充托盘“语言”子菜单与 `HKCU\Software\UDP2CAL\language`；`docs/BUGFIX.md` 追加审计表第 5 行。
+- 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets` 通过、`cargo clippy --offline --all-targets` 0 警告；`cargo test --offline` 通过（202 单测 + 2 集成，0 失败，连续 2 次一致；含新增 6 项 i18n 测试）；三语 key 集合与占位符一致性由既有单测覆盖。未做真机/实跑 GUI 验证。
+
 ### 2027-01-02 · Windows 端逐文件审计（logger）
 
 - `windows/src/logger.rs`：新增实时线程非阻塞延迟日志队列（仅 `ENABLED` debug 构建生效）：固定容量 64 条 `Mutex<VecDeque<String>>` + 丢弃计数 `AtomicU64`，`defer_line` 入队时生成时间戳并用 `try_lock`——拿不到锁或队列满绝不阻塞（满丢最旧、抢锁失败丢新条目并计数）；新增 `defer_logf!` 宏（与 `logf!` 相同的 `ENABLED` 门控，release 编译期零开销、实参不求值且不产生 unused 告警）；`flush_deferred()` 由 UI 线程调用，非阻塞取队列后在锁外逐行写文件并旁路 stderr（与 `write_line` 共用 `emit_line`），丢弃计数 >0 时追加 `[Logger] 延迟日志队列溢出，丢弃 N 条`。

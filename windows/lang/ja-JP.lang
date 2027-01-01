@@ -38,7 +38,6 @@ unit.ms = ms
 
 
 notice.tray_unavailable = トレイが使用できないため、ウィンドウを閉じると終了します
-notice.applying_firewall = ファイアウォール規則を適用しています…
 notice.start_timeout = ファイアウォール規則の適用がタイムアウトしました。再試行してください
 notice.start_interrupted = 開始が中断されました。再試行してください
 notice.config_save_failed = 設定の保存に失敗しました: {err}
@@ -64,7 +63,6 @@ error.auto_start_write = スタートアップのレジストリ値を書き込�
 error.auto_start_delete = スタートアップのレジストリ値を削除できませんでした: {err}
 error.firewall_cmd = ファイアウォールコマンドの実行に失敗しました: {err}
 error.firewall_timeout = ファイアウォール操作が {secs} 秒でタイムアウトしたため終了しました
-error.firewall_rule = ファイアウォール規則の追加に失敗しました（管理者権限が必要です）
 error.firewall_rule_detail = ファイアウォール規則の追加に失敗しました（管理者権限が必要です）: {detail}
 
 menu.expected_latency = 目標遅延

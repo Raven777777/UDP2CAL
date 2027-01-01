@@ -109,6 +109,8 @@ fn match_language_index(codes: &[&str], wanted: &str) -> Option<usize> {
 }
 
 /// 解析 `key = value`。值内部允许出现 `=`；`#` / `;` 开头的行是注释。
+/// 空 key 或空值条目直接丢弃：空译文不会阻断英文回退，运行时 `t()` 会继续
+/// 回退到英文或 key 本身（而不是返回空串）。
 fn parse(text: &str) -> HashMap<String, String> {
     text.trim_start_matches('\u{feff}')
         .lines()
@@ -116,7 +118,7 @@ fn parse(text: &str) -> HashMap<String, String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
-        .filter(|(key, _)| !key.is_empty())
+        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
         .collect()
 }
 
@@ -163,6 +165,15 @@ pub fn set_active(code: &str) {
         .unwrap_or(state.english);
 }
 
+/// 测试用：内嵌语言代码列表（不修改全局当前语言）。
+#[cfg(test)]
+pub(crate) fn embedded_codes() -> Vec<&'static str> {
+    embedded::EMBEDDED_LANGS
+        .iter()
+        .map(|(code, _)| *code)
+        .collect()
+}
+
 /// 测试用：按语言代码直接查内嵌文案，不修改全局当前语言（避免并行测试竞态）。
 #[cfg(test)]
 pub(crate) fn text_for(code: &str, key: &str) -> Option<String> {
@@ -194,11 +205,30 @@ fn fill(template: &str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
         !missing_arg(template, args),
         "tf 参数缺少模板占位符: {template}"
     );
-    let mut text = template.to_string();
-    for (name, value) in args {
-        text = text.replace(&format!("{{{name}}}"), &value.to_string());
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            // 未闭合 `{`：原样保留剩余文本。
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..end];
+        if let Some((_, value)) = args.iter().find(|(arg, _)| *arg == name) {
+            // 参数值直接写入，不再参与模板扫描，避免值里的 `{name}` 被二次替换。
+            out.push_str(&value.to_string());
+        } else {
+            // 未知占位符原样保留。
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = &after[end + 1..];
     }
-    text
+    out.push_str(rest);
+    out
 }
 
 /// 只扫描模板本身，避免把替换值里的 `{GUID}` 之类误判为未替换占位符。
@@ -220,6 +250,78 @@ fn missing_arg(template: &str, args: &[(&str, &dyn std::fmt::Display)]) -> bool 
 mod tests {
     use super::*;
 
+    /// 逐行静态校验语言文件：报告重复 key 与空值（`key =`）。
+    /// 解析规则与 `parse` 一致（注释/空行忽略，值内允许 `=`）。
+    fn lint_lang_text(text: &str) -> Result<HashMap<String, String>, Vec<String>> {
+        let mut map = HashMap::new();
+        let mut errors = Vec::new();
+        for (index, raw_line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line_no = index + 1;
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                errors.push(format!("第 {line_no} 行缺少 `=`：{line}"));
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty() {
+                errors.push(format!("第 {line_no} 行 key 为空"));
+                continue;
+            }
+            if value.is_empty() {
+                errors.push(format!("第 {line_no} 行 key `{key}` 为空值"));
+                continue;
+            }
+            if map.insert(key.to_string(), value.to_string()).is_some() {
+                errors.push(format!("第 {line_no} 行重复 key `{key}`"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(map)
+        } else {
+            Err(errors)
+        }
+    }
+
+    #[test]
+    fn lint_reports_duplicate_keys_and_empty_values() {
+        let errors = lint_lang_text("a = 1\nb = 2\na = 3\nc =\nd = x\n").unwrap_err();
+        assert_eq!(errors.len(), 2, "应恰好报告 2 个错误: {errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("第 3 行") && e.contains("重复") && e.contains("`a`")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("第 4 行") && e.contains("空值") && e.contains("`c`")),
+            "{errors:?}"
+        );
+        assert!(lint_lang_text("a = 1\nb = x=y\n").is_ok());
+    }
+
+    #[test]
+    fn embedded_language_files_have_no_duplicate_keys_or_empty_values() {
+        let mut failures = Vec::new();
+        for (code, text) in embedded::EMBEDDED_LANGS {
+            if let Err(errors) = lint_lang_text(text) {
+                for error in errors {
+                    failures.push(format!("{code}: {error}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "内嵌语言文件静态校验失败:\n{}",
+            failures.join("\n")
+        );
+    }
+
     #[test]
     fn parse_ignores_comments_blank_lines_and_bom() {
         let map = parse("\u{feff}# comment\n\n a = 1 \n; skip\nb = x=y\n");
@@ -229,9 +331,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_drops_empty_values() {
+        let map = parse("a =\nb = x\n");
+        assert!(!map.contains_key("a"), "空值条目应被丢弃: {map:?}");
+        assert_eq!(map.get("b").map(String::as_str), Some("x"));
+        // 空值被丢弃后，运行时 t() 的 `map.get(key)` 得到 None，会继续回退英文/key。
+        assert_eq!(map.get("a"), None);
+    }
+
+    #[test]
     fn fill_replaces_named_placeholders() {
         let text = fill("{a}-{b}-{a}", &[("a", &1), ("b", &"x")]);
         assert_eq!(text, "1-x-1");
+    }
+
+    #[test]
+    fn fill_does_not_rescan_substituted_values() {
+        assert_eq!(fill("{a}{b}", &[("a", &"{b}"), ("b", &"X")]), "{b}X");
+    }
+
+    #[test]
+    fn fill_keeps_unclosed_and_empty_name_placeholders() {
+        // 未闭合 `{`：保留剩余原文（`missing_arg` 遇到未闭合也提前结束，不触发断言）。
+        assert_eq!(fill("{a} tail {b", &[("a", &1)]), "1 tail {b");
+        // 空名 `{}` 不触发缺失参数断言，按未知占位符原样保留；
+        // 调试构建下带名字的未知占位符会被 `missing_arg` 的 debug_assert 拦截，
+        // release 构建下同样走此保留分支。
+        assert_eq!(fill("x{}y", &[("a", &1)]), "x{}y");
     }
 
     #[test]
@@ -434,6 +560,35 @@ mod tests {
             for key in &keys {
                 assert!(map.contains_key(key), "{code} 缺少源码引用的 key: {key}");
             }
+        }
+    }
+
+    /// 反向检查：每个内嵌语言里的所有 key 都必须被源码引用，防止再次残留死 key。
+    #[test]
+    fn every_language_key_is_referenced_in_source() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut referenced = std::collections::BTreeSet::new();
+        collect_source_keys(&src, &mut referenced);
+        // 动态 key（net.rs 的 `i18n::t(key)`）与 `State::load` 直接取用的语言名。
+        for key in [
+            "engine.decoder_failed",
+            "engine.device_failed",
+            "engine.audio_timeout",
+            "language.name",
+        ] {
+            referenced.insert(key.to_string());
+        }
+        for (code, text) in embedded::EMBEDDED_LANGS {
+            let map = parse(text);
+            let unused: Vec<&str> = map
+                .keys()
+                .filter(|key| !referenced.contains(key.as_str()))
+                .map(String::as_str)
+                .collect();
+            assert!(
+                unused.is_empty(),
+                "{code} 存在源码未引用的死 key: {unused:?}"
+            );
         }
     }
 

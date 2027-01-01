@@ -38,7 +38,6 @@ unit.ms = ms
 
 
 notice.tray_unavailable = Tray unavailable, closing the window will exit
-notice.applying_firewall = Applying firewall rule…
 notice.start_timeout = Applying firewall rules timed out. Please try again
 notice.start_interrupted = Start was interrupted. Please try again
 notice.config_save_failed = Failed to save settings: {err}
@@ -64,7 +63,6 @@ error.auto_start_write = Failed to write the startup registry value (possibly bl
 error.auto_start_delete = Failed to delete the startup registry value: {err}
 error.firewall_cmd = Failed to run the firewall command: {err}
 error.firewall_timeout = Firewall operation timed out after {secs}s; the process was terminated
-error.firewall_rule = Failed to add the firewall rule (administrator required)
 error.firewall_rule_detail = Failed to add the firewall rule (administrator required): {detail}
 
 menu.expected_latency = Expected latency

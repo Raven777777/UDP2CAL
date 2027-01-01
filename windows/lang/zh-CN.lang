@@ -38,7 +38,6 @@ unit.ms = ms
 
 
 notice.tray_unavailable = 托盘不可用，关闭窗口将直接退出
-notice.applying_firewall = 正在应用防火墙规则…
 notice.start_timeout = 应用防火墙规则超时，请重试
 notice.start_interrupted = 启动已中断，请重试
 notice.config_save_failed = 配置保存失败：{err}
@@ -64,7 +63,6 @@ error.auto_start_write = 写入自启注册表失败（可能被杀毒软件拦�
 error.auto_start_delete = 删除自启注册表失败: {err}
 error.firewall_cmd = 防火墙命令执行失败: {err}
 error.firewall_timeout = 防火墙操作超时（{secs} 秒），已终止
-error.firewall_rule = 防火墙规则添加失败（需要管理员权限）
 error.firewall_rule_detail = 防火墙规则添加失败（需要管理员权限）: {detail}
 
 menu.expected_latency = 预期延迟
