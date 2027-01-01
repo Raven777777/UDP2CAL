@@ -122,7 +122,7 @@ class AndroidBuildTest(unittest.TestCase):
 
 class GradleCacheHealTest(unittest.TestCase):
     def _make_cache(self, root):
-        transforms = Path(root) / "gradle-home" / "caches" / "8.9" / "transforms"
+        transforms = Path(root) / "gradle-home" / "caches" / "9.9.4" / "transforms"
         transforms.mkdir(parents=True)
         return transforms
 
@@ -190,7 +190,7 @@ class GradleRetryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "gradle-home"
-            transforms = home / "caches" / "8.9" / "transforms"
+            transforms = home / "caches" / "9.9.4" / "transforms"
             transforms.mkdir(parents=True)
             project = root / "android"
             project.mkdir()

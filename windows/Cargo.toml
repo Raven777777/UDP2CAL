@@ -23,10 +23,11 @@ iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-
 tokio = { version = "1.54", features = ["net", "sync", "rt", "time"] }
 cpal = "0.18"
 socket2 = "0.6"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Security",
     "Win32_Networking_WinSock",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_IO",
     "Win32_System_Threading",
     "Win32_System_Power",
@@ -41,7 +42,7 @@ windows = { version = "0.62", features = [
 ] }
 winreg = "0.56"
 audiopus = "0.3.0-rc.0"
-tray-icon = "0.26"
+tray-icon = "0.29"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 # 仅 windows/src/session/tests.rs 的 #[tokio::test] 需要；不进入生产依赖

@@ -18,8 +18,8 @@
 
 | 项目 | 要求 |
 |------|------|
-| JDK | 17~22 |
-| Android SDK | API 35 |
+| JDK | 17~27（推荐 21） |
+| Android SDK | API 37.2（compileSdk 37.2，Build-Tools 37.0.0） |
 | NDK | 27.0.12077973 |
 | Rust 工具链 | `cargo` 在 `PATH`（`build.bat` 的预检只认 `PATH`；`CARGO` 仅对直接调用 gradlew 生效），且已装交叉 target：`rustup target add aarch64-linux-android`；非 rustup 安装时脚本只警告宿主构建，交叉 target 仍须可用 |
 
@@ -31,7 +31,7 @@
 
 | 平台 | 最低版本 | 架构 | 说明 |
 |------|---------|------|------|
-| **Android** | **Android 10 (API 29)+** | arm64-v8a (64-bit) / armeabi-v7a (32-bit) | minSdk=29, targetSdk=35, 需要 `RECORD_AUDIO` 权限。Jetpack Compose UI |
+| **Android** | **Android 10 (API 29)+** | arm64-v8a (64-bit) / armeabi-v7a (32-bit) | minSdk=29, targetSdk=37, 需要 `RECORD_AUDIO` 权限。Jetpack Compose UI |
 | **Windows** | **Windows 10+** | x86_64 (64-bit) / i686 (32-bit) | 依赖 WASAPI 音频引擎 + VB-Cable 虚拟声卡；系统托盘和防火墙规则仅 Windows 可用 |
 
 ---
@@ -237,9 +237,9 @@ scripts/
 | CMake 报 `Compatibility with CMake < 3.5 has been removed` | CMake ≥ 4.0 的兼容性策略变更 | 脚本已自动设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`；手动构建时需自行设置 |
 | `icon.png` 缺失导致构建失败 | 图标被移动或重命名 | 恢复 `windows/icon.png`（EXE 资源图标）与项目根 `icon.png`（窗口/托盘，缺失即编译失败） |
 | Android 构建找不到 SDK / NDK | `local.properties` 路径错误 | 执行 `build.bat doctor --fix` 自动修正（`--fix` 写入 `local.properties` 失败会计入未解决问题并返回非 0，按提示手动处理） |
-| Gradle wrapper 版本不匹配 | 本地 gradle 缓存异常 | 脚本只校验 wrapper 文件是否存在；缺失时直接报错，需在 `android/` 下执行 `gradle wrapper --gradle-version 8.9`；版本异常时删除 `~/.gradle/caches` 后重试 |
+| Gradle wrapper 版本不匹配 | 本地 gradle 缓存异常 | 脚本只校验 wrapper 文件是否存在；缺失时直接报错，需在 `android/` 下执行 `gradle wrapper --gradle-version 9.9.4`；版本异常时删除 `~/.gradle/caches` 后重试 |
 | `Could not read workspace metadata from .../transforms/<hash>/metadata.bin` | Gradle transform 缓存条目损坏（缺 `metadata.bin`，daemon 残留旧索引） | 脚本会自动清理损坏条目、停止 daemon 并重试一次，无需手工清缓存；若手动复现，删除该 `transforms/<hash>` 目录后执行 `gradlew --stop` 再构建 |
-| `lintVitalAnalyzeRelease` 报 `IncompatibleClassChangeError: KaCallableMemberCall` | AGP 8.7 的 lint 与 Kotlin 2.0 分析 API 不兼容（Google issue 374783344），崩溃点为 `NullSafeMutableLiveData` 检查 | 已在 `app/build.gradle.kts` 禁用该检查；升级到 AGP 8.8.2+ 后可删除该行恢复 |
+| `lintVitalAnalyzeRelease` 报 `IncompatibleClassChangeError: KaCallableMemberCall` | 旧版 AGP 8.7 的 lint 与 Kotlin 2.0 分析 API 不兼容（Google issue 374783344），崩溃点为 `NullSafeMutableLiveData` 检查 | 已升级 AGP 9.5.3（内置 Kotlin 2.5.0）并移除禁用项，该检查已恢复；若回退 AGP 至 8.7 需重新禁用 |
 | `--proxy` 构建报 `'127.0.0.1' 不是内部或外部命令` | `-Dhttp.nonProxyHosts` 中的 `\|` 被 cmd 当作管道符 | 已修复（`scripts/udp2cal/proxy.py` 为该参数加引号）；旧脚本可改用 `--proxy direct` 绕过 |
 | `A problem occurred starting process 'command 'cargo''` | Gradle 继承了 Git Bash 的 POSIX `PATH`，Java 解析不了；或 `PATH` 里根本没有 cargo | 用 cmd 构建（`build.bat android`）并把 `cargo` 放进 `PATH`；`CARGO=<绝对路径>` 与 `~/.cargo/bin/cargo.exe` 回退只在直接调用 gradlew 时生效（Gradle 的 `cargoExe()`） |
 | `ld.lld: error: cannot open crtbegin_so.o` / `unable to find library -lc` | `RUSTFLAGS` 里的 `--sysroot` 指到了 `ndk/<ver>/sysroot`（不存在） | 改为 `ndk/<ver>/toolchains/llvm/prebuilt/windows-x86_64/sysroot`；`build.gradle.kts` 已修正 |

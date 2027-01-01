@@ -25,10 +25,17 @@ def _make_java(root: Path, version: str) -> Path:
 
 class SelectJavaTest(unittest.TestCase):
     def test_jdk_above_max_is_rejected(self):
-        for major in (23, 25):
+        for major in (28, 29):
             logger = FakeLogger()
             self.assertIsNone(envmod.select_java(logger, candidates=[_java(major)]))
             self.assertTrue(any("超出" in text for text in logger.texts("error")))
+
+    def test_jdk_within_new_gradle_range_is_accepted(self):
+        # Gradle 9.9.4 支持 JDK 17~27：25/27 不再被误拒
+        for major in (21, 25, 27):
+            self.assertEqual(
+                envmod.select_java(FakeLogger(), candidates=[_java(major)]).major, major
+            )
 
     def test_jdk_below_min_is_rejected(self):
         logger = FakeLogger()

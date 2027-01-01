@@ -115,7 +115,7 @@ pub(crate) fn install_tray(
             let _ = send_tray_command(&restore_sender, TrayCommand::Restore);
         }
     }));
-    tray_icon::menu::MenuEvent::set_event_handler(Some(
+    tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(
         move |event: tray_icon::menu::MenuEvent| {
             // 不在这里翻转 CheckMenuItem：muda 点击时已自动切换，
             // 勾选态改由应用成功生效后经 refresh_menu 按真实状态重建。
@@ -123,7 +123,7 @@ pub(crate) fn install_tray(
                 let _ = send_tray_command(&sender, command);
             }
         },
-    ));
+    )));
 
     let menu = build_menu(water_target_ms, language);
 

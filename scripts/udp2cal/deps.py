@@ -56,7 +56,7 @@ def ensure_gradle_wrapper(project_dir: Path, logger) -> bool:
         return True
 
     logger.error("{} 缺少 gradlew.bat 或 gradle/wrapper".format(project_dir.name))
-    logger.hint("请在 {} 下执行一次 `gradle wrapper --gradle-version 8.9`".format(project_dir.name))
+    logger.hint("请在 {} 下执行一次 `gradle wrapper --gradle-version 9.9.4`".format(project_dir.name))
     return False
 
 
@@ -330,7 +330,7 @@ def _is_under(path, parent) -> bool:
 def heal_daemon_registry(gradle_home, logger) -> int:
     """删除指向失效 JDK 的 Gradle daemon 注册表缓存。
 
-    Gradle 8.9 的 DaemonCompatibilitySpec.jvmCompatible 会对注册表里**每一条**
+    Gradle 9.x 的 DaemonCompatibilitySpec.jvmCompatible 会对注册表里**每一条**
     daemon 记录的 javaHome 做 `javaHome.exists() && Jvm.forHome(javaHome)`：
     目录还在、但 bin/java 已缺失（半卸载的 JDK）时 Jvm.forHome 抛
     JavaHomeException 并中断整个构建：

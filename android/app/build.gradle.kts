@@ -2,7 +2,7 @@ import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    // AGP 9+ 内置 Kotlin 支持，不再应用 org.jetbrains.kotlin.android
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -185,13 +185,14 @@ tasks.named("preBuild").configure { dependsOn(syncRustJniLibs) }
 
 android {
     namespace = "com.udp2cal.app"
-    compileSdk = 35
+    compileSdk = 37
+    compileSdkMinor = 2
     ndkVersion = ndkVersionStr
 
     defaultConfig {
         applicationId = "com.udp2cal.app"
         minSdk = 29
-        targetSdk = 35
+        targetSdk = 37
         versionCode = 15
         versionName = "1.5.6"
 
@@ -271,12 +272,6 @@ android {
         checkReleaseBuilds = true
         abortOnError = false
         warningsAsErrors = false
-        // NullSafeMutableLiveData 在 AGP 8.7 + Kotlin 2.0 下会崩：
-        //   IncompatibleClassChangeError: KaCallableMemberCall (interface → class)
-        // 属 lint 与 Kotlin 分析 API 的版本不兼容（Google issue 374783344），
-        // 与本项目代码无关——工程为纯 Compose，无任何 LiveData 使用。
-        // 待 AGP 升级到 8.8.2+（lint 31.8.2+）后删除此行即可恢复该检查。
-        disable += "NullSafeMutableLiveData"
     }
 
     compileOptions {
@@ -284,27 +279,25 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
+    // 内置 Kotlin 的 jvmTarget 默认跟随 compileOptions.targetCompatibility（17）
 
     buildFeatures {
         compose = true
     }
 
-    sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("rustJniLibs").get().asFile)
+    sourceSets["main"].jniLibs.directories.add(layout.buildDirectory.dir("rustJniLibs").get().asFile.absolutePath)
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2026.05.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.activity:activity-compose:1.9.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.0")
+    implementation("androidx.activity:activity-compose:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
 
     // 显式声明：NotificationCompat / ContextCompat / ServiceCompat 均来自 androidx.core，
     // 此前仅靠 Compose 的传递依赖引入，上游一旦裁剪就会直接编译失败。
-    implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.core:core-ktx:1.20.0")
 
     // 协议层 JVM 单测（ReorderBuffer 的乱序/重复/跳变时序与跨端常量一致性）
     testImplementation("junit:junit:4.13.2")

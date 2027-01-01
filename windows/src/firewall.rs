@@ -246,7 +246,7 @@ fn try_inspect_rules(exe: &str, audio_port: u16) -> Option<RuleInspection> {
             };
             // 防火墙规则名按大小写不敏感匹配（netsh 用任意大小写都能查到同一条），
             // 同名判定必须同样不敏感，否则大小写变体的重复规则会绕过防重复保护
-            if !name.to_string().eq_ignore_ascii_case(RULE_NAME) {
+            if !name.display().to_string().eq_ignore_ascii_case(RULE_NAME) {
                 continue;
             }
             same_name += 1;
@@ -272,12 +272,12 @@ fn read_rule_attrs(rule: &INetFwRule) -> Option<RuleAttrs> {
             dir_in: rule.Direction().ok()? == NET_FW_RULE_DIR_IN,
             protocol: rule.Protocol().ok()?,
             profiles: rule.Profiles().ok()?,
-            application: rule.ApplicationName().ok()?.to_string(),
-            service: rule.ServiceName().ok()?.to_string(),
-            local_ports: rule.LocalPorts().ok()?.to_string(),
-            remote_ports: rule.RemotePorts().ok()?.to_string(),
-            local_addresses: rule.LocalAddresses().ok()?.to_string(),
-            remote_addresses: rule.RemoteAddresses().ok()?.to_string(),
+            application: rule.ApplicationName().ok()?.display().to_string(),
+            service: rule.ServiceName().ok()?.display().to_string(),
+            local_ports: rule.LocalPorts().ok()?.display().to_string(),
+            remote_ports: rule.RemotePorts().ok()?.display().to_string(),
+            local_addresses: rule.LocalAddresses().ok()?.display().to_string(),
+            remote_addresses: rule.RemoteAddresses().ok()?.display().to_string(),
         })
     }
 }

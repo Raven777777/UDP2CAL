@@ -1,5 +1,5 @@
 # cargo-deny 配置：cargo deny check
-# 放行常见宽松许可证；忽略无修复的间接 unmaintained 依赖。
+# 放行常见宽松许可证；当前依赖树无 advisory 需要忽略（升级后已清空 ignore 列表）。
 # 运行：cargo deny check（在 windows/ 下）
 
 [licenses]
@@ -26,16 +26,7 @@ confidence-threshold = 0.8
 
 [advisories]
 version = 2
-ignore = [
-  # RUSTSEC-2026-0441: pin-utils 已归档，仅经 iced → wasmtimer 间接引入，上游无升级可用
-  "RUSTSEC-2026-0441",
-  # RUSTSEC-2024-0370: proc-macro-error 已停维，仅作 iced 依赖树的宏构建期依赖
-  "RUSTSEC-2024-0370",
-  # RUSTSEC-2024-0436: paste 已停维，仅作 iced 依赖树的宏构建期依赖
-  "RUSTSEC-2024-0436",
-  # RUSTSEC-2026-0192: ttf-parser 停维，经 iced/tiny-skia 字体排版路径间接引入
-  "RUSTSEC-2026-0192",
-]
+# 依赖升级后原忽略的 4 条 advisory 均不再命中，忽略列表已清空
 
 [sources]
 unknown-registry = "warn"

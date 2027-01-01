@@ -1,8 +1,8 @@
 """环境探测：JDK / Android SDK / Rust / CMake / MSVC / adb。
 
 JDK 选择规则是本模块的核心：
-    AGP 8.7.0 + Gradle 8.9 只能运行在 JDK 17~22 上。
-    低于 17 或高于 22 的 JDK（例如 JDK 25）会被标记为不兼容并跳过，
+    AGP 9.5.3 + Gradle 9.9.4 只能运行在 JDK 17~27 上。
+    低于 17 或高于 27 的 JDK（例如 JDK 28）会被标记为不兼容并跳过，
     而不是交给 Gradle 去崩在 "Unsupported class file major version"。
 """
 
@@ -200,7 +200,7 @@ def select_java(
     preferred: Optional[str] = None,
     candidates: Optional[List[JavaInfo]] = None,
 ) -> Optional[JavaInfo]:
-    """选出可用的 JDK；返回 None 表示需要用户安装 JDK 17~22。"""
+    """选出可用的 JDK；返回 None 表示需要用户安装 JDK 17~27。"""
     pool = list(candidates) if candidates is not None else detect_javas()
     if preferred:
         forced = _absolute(preferred)
@@ -210,7 +210,7 @@ def select_java(
             return None
         if not info.supported:
             logger.error(
-                "命令行指定的 JDK {} 超出 Gradle 8.9 支持范围（{}~{}），已拒绝使用".format(
+                "命令行指定的 JDK {} 超出 Gradle 9.9.4 支持范围（{}~{}），已拒绝使用".format(
                     info.major, config.JDK_MIN_MAJOR, config.JDK_MAX_MAJOR
                 )
             )
@@ -232,14 +232,14 @@ def select_java(
         highest = pool[0]
         if highest.major > config.JDK_MAX_MAJOR:
             logger.error(
-                "当前最高版本为 JDK {}，超出 Gradle 8.9 支持上限 {}，已拒绝使用".format(
+                "当前最高版本为 JDK {}，超出 Gradle 9.9.4 支持上限 {}，已拒绝使用".format(
                     highest.major, config.JDK_MAX_MAJOR
                 )
             )
             logger.hint("建议安装 JDK 17 或 21：winget install Microsoft.OpenJDK.21")
             return None
         logger.warn(
-            "未找到 JDK {}-{}；当前最高版本为 JDK {}，Gradle 8.9 存在启动失败风险".format(
+            "未找到 JDK {}-{}；当前最高版本为 JDK {}，Gradle 9.9.4 存在启动失败风险".format(
                 config.JDK_MIN_MAJOR, config.JDK_MAX_MAJOR, highest.major
             )
         )
@@ -412,5 +412,5 @@ def describe_javas(logger, javas: List[JavaInfo]) -> None:
         if item.supported:
             logger.ok("{}  [可用]".format(item.describe()))
         else:
-            reason = "低于下限" if item.major < config.JDK_MIN_MAJOR else "超出 Gradle 8.9 上限（最高支持 22）"
+            reason = "低于下限" if item.major < config.JDK_MIN_MAJOR else "超出 Gradle 9.9.4 上限（最高支持 {}）".format(config.JDK_MAX_MAJOR)
             logger.warn("{}  [跳过: {}]".format(item.describe(), reason))

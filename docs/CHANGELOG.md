@@ -7,6 +7,14 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-01 · 全量依赖升级与剪枝（Rust / Android / 构建脚本）
+
+- Rust（`windows/`、`protocol/`）：`cargo update` 升级 lockfile 全部 semver 兼容版本（tokio 1.55.1、serde 1.0.230、socket2 0.6.7 等，自动移除 proc-macro-error/paste/pin-utils 等过期传递依赖）；`windows` 0.62→0.101、`tray-icon` 0.26→0.29，适配 `IMMDevice::Activate` 所需的 `Win32_System_Com_StructuredStorage` 特性、`BSTR::display()` 替代 `to_string()`、muda `MenuEventHandler` 改用 `Arc`。`cargo machete` 无未使用依赖；`deny.toml` 清空已不再命中的 4 条 advisory ignore，`cargo deny check` 通过。
+- Android：AGP 8.7.0→9.5.3（迁移到内置 Kotlin，移除 `org.jetbrains.kotlin.android` 与 `kotlinOptions`，jvmTarget 默认跟随 `compileOptions` 17）、Kotlin/Compose 编译器插件 2.0.20→2.5.0、Gradle wrapper 8.9→9.9.4；Compose BOM 2026.05.00→2026.12.00、activity-compose 1.9.0→1.13.1、lifecycle-runtime-compose 2.8.0→2.11.1、core-ktx 1.16.0→1.20.0；compileSdk/targetSdk 35→37（`compileSdkMinor = 2`）、Build-Tools 35.0.0→37.0.0、`jniLibs.srcDir` 迁移为 `directories`。依赖要求 compileSdk 37.1+，本机新装 `platforms;android-37.2` 与 `build-tools;37.0.0`。移除 lint 中 `NullSafeMutableLiveData` 的临时禁用（AGP 9 已修复该崩溃）。
+- 构建脚本与文档：`config.py` 的 compile_sdk/build-tools 常量与 `JDK_MAX_MAJOR` 22→27（Gradle 9.9.4 支持 JDK 17~27），同步 `env.py`/`android.py`/`deps.py` 提示文案与 `docs/BUILD.md` 环境要求；`test_env.py` 更新 JDK 上限用例。
+- Python 脚本依赖（`scripts/wifitest/requirements.txt`、`scripts/vbctest/requirements.txt`）：声明为 `>=`/不限定版本，本机已安装 aiortc 1.18.1、qrcode 8.3.1、numpy 2.6.0、sounddevice 0.5.6，均为当前最新，无需改动。
+- 验证：Windows `cargo test`（176 单测 + 2 集成）、`protocol` `cargo test`（126 单测）通过；`cargo deny check` 通过；Android `clean assembleDebug testDebugUnitTest`（200 单测）与 `assembleRelease`（含 lintVitalRelease）通过；`python -m pytest scripts/tests -q` 183 项通过。
+
 ### 2027-01-01 · 修复多网卡/虚拟网卡/全局 TUN/IPv6 共存下局域网发现偶发失败
 
 - Windows 发现服务：通过 `IP_PKTINFO` + `WSARecvMsg` 获取请求到达的网卡索引，回复时用 `IP_UNICAST_IF` 钉住同一出口，避免多网卡/虚拟网卡/全局 TUN 下回复走错网卡或源地址错误；能力不可用或设置失败时记录日志并回退系统路由。新增 `Win32_Networking_WinSock`/`Win32_System_IO` 依赖特性。

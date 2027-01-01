@@ -31,8 +31,8 @@ ANDROID_TARGETS = {
         "dir": ROOT / "android",
         "prefix": "udp2cal",
         "label": "Modern (minSdk 29 / Android 10+)",
-        "compile_sdk": "android-35",
-        # AGP 8.7 的默认 NDK 版本；项目启用了 externalNativeBuild，必须存在
+        "compile_sdk": "android-37.2",
+        # 项目锁定的 NDK 版本（与 build.gradle.kts 的 ndkVersionStr 一致）；启用了 externalNativeBuild，必须存在
         "ndk": "27.0.12077973",
     },
 }
@@ -43,7 +43,7 @@ ANDROID_RUST_TARGETS = {
     "arm64-v8a": "aarch64-linux-android",
     "armeabi-v7a": "armv7-linux-androideabi",
 }
-ANDROID_BUILD_TOOLS = "35.0.0"
+ANDROID_BUILD_TOOLS = "37.0.0"
 ANDROID_CMAKE_VERSION = "3.22.1"
 
 # ---------------------------------------------------------------- Windows 构建
@@ -56,13 +56,13 @@ WINDOWS_TARGETS = {
 
 # ---------------------------------------------------------------- JDK 约束
 #
-# AGP 8.7.0 + Gradle 8.9 的实际支持区间：
-#   - Gradle 8.9 最高支持 Java 22，Java 23+ 无法启动
-#   - AGP 8.7 要求至少 JDK 17
-# 因此只接受 17 <= major <= 22，JDK 25 会被显式跳过。
+# AGP 9.5.3 + Gradle 9.9.4 的实际支持区间：
+#   - Gradle 9.9.4 支持 Java 17~27，Java 28+ 无法启动
+#   - AGP 9.5 要求至少 JDK 17
+# 因此只接受 17 <= major <= 27，JDK 28+ 会被显式跳过。
 
 JDK_MIN_MAJOR = 17
-JDK_MAX_MAJOR = 22
+JDK_MAX_MAJOR = 27
 
 JDK_SEARCH_PATTERNS = (
     r"C:\Program Files\Microsoft\jdk-*",

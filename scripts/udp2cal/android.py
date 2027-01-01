@@ -184,7 +184,7 @@ def preflight(ctx, logger) -> Optional[dict]:
     logger.ok("SDK: {}".format(sdk.root))
 
     if java.major < 21:
-        logger.detail("提示: Gradle 8.9 在 JDK 17/21 上均可运行")
+        logger.detail("提示: Gradle 9.9.4 支持 JDK 17~27（推荐 JDK 21）")
     return {"java": java, "sdk": sdk}
 
 
@@ -256,7 +256,7 @@ def build(ctx, logger) -> int:
             base_cmd += ["-I", str(init_script)]
 
     # 半卸载的 JDK 会在 ~/.gradle/daemon/*/registry.bin 里留下死记录：目录还在但
-    # bin/java 已缺失，Gradle 8.9 的 DaemonCompatibilitySpec.jvmCompatible 会对它
+    # bin/java 已缺失，Gradle 9.x 的 DaemonCompatibilitySpec.jvmCompatible 会对它
     # 调用 Jvm.forHome 并抛 JavaHomeException，直接构建失败。
     # 注册表只是缓存，构建前先清掉指向失效 JDK 的条目。
     gradle_home = _gradle_home()
