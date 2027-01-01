@@ -5,12 +5,14 @@
 //!   * 显示器关闭/系统空闲后，默认电源计划仍可能让系统进入低功耗或睡眠；
 //!   * 单纯提高优先级不等于音频调度，MMCSS 才能给出正确的实时配额。
 //!
-//! 这里把三类 API 包成成对获取/释放的守卫：[`ProcessPowerGuard`] 在进程
-//! 存活期间保持系统唤醒并关闭 EcoQoS 降频，退出时恢复；[`MmcssGuard`] 在
-//! 当前线程注册 "Pro Audio" 任务，线程结束时 `AvRevertMmThreadCharacteristics`。
+//! 这里用两个守卫覆盖三类 API：[`ProcessPowerGuard`] 统一管理电源类 API
+//! （`SetThreadExecutionState` 保持系统唤醒 + `SetProcessInformation` 关闭
+//! EcoQoS 降频），在进程存活期间生效、退出时恢复；[`MmcssGuard`] 只在当前
+//! 线程注册 "Pro Audio" 任务，线程结束时 `AvRevertMmThreadCharacteristics`。
 //!
-//! 所有失败路径只告警：策略/权限受限时回退到原有行为（默认优先级/默认电源
-//! 策略），不能因为这些优化让程序起不来。
+//! 所有失败路径只告警、不阻断启动：MMCSS 注册失败回退到
+//! `THREAD_PRIORITY_HIGHEST`（再失败告警并保持当前优先级）；电源类 API 失败
+//! 保持系统默认策略。
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Power::{
@@ -33,6 +35,9 @@ use crate::logf;
 pub struct ProcessPowerGuard {
     execution_state_set: bool,
     throttling_disabled: bool,
+    /// 使本类型 `!Send`/`!Sync`：必须在主线程创建并持有到进程退出，
+    /// 保证 Drop 与 acquire 在同一线程执行。
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl ProcessPowerGuard {
@@ -67,13 +72,16 @@ impl ProcessPowerGuard {
         };
         if !throttling_disabled {
             logf!("[Power] 关闭 EcoQoS 降频失败，后台运行时可能被降频");
-        } else {
+        } else if execution_state_set {
             logf!("[Power] 已保持系统唤醒并关闭 EcoQoS 降频");
+        } else {
+            logf!("[Power] 已关闭 EcoQoS 降频，但未能保持系统唤醒");
         }
 
         Self {
             execution_state_set,
             throttling_disabled,
+            _not_send: std::marker::PhantomData,
         }
     }
 }

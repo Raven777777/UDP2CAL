@@ -9,6 +9,16 @@
 
 ---
 
+## 2027-01-02 — Windows 端逐文件审计
+
+| # | 模块 | 现象 | 根因 | 修复 |
+|---|------|------|------|------|
+| 1 | Windows 电源守卫 | debug 日志在 `SetThreadExecutionState` 失败、仅 EcoQoS 关闭成功时仍打印“已保持系统唤醒并关闭 EcoQoS 降频”，误导排障；`ProcessPowerGuard` 未约束线程归属，若跨线程 Drop 会使绑定调用线程的 `ES_CONTINUOUS` 状态无法按预期恢复；模块文档把三类 API 写成各自成对且失败一律回退默认策略，与 MMCSS 实际回退 `THREAD_PRIORITY_HIGHEST` 不符 | `ProcessPowerGuard::acquire` 的成功日志只判断 `throttling_disabled`，未区分 `execution_state_set`；守卫类型可直接 `Send` 转移；模块头注释未跟随实现更新 | 成功日志改三分支：仅两者都成功才打印“已保持系统唤醒并关闭 EcoQoS 降频”，仅关闭 EcoQoS 成功时打印“已关闭 EcoQoS 降频，但未能保持系统唤醒”，关闭 EcoQoS 失败时保留原告警（`SetThreadExecutionState` 失败告警保留）；`ProcessPowerGuard` 增加 `PhantomData<*const ()>` 字段使其 `!Send`/`!Sync`，强制主线程创建并在同线程 Drop（唯一调用点 `windows/src/app.rs:749` 不变）；模块文档改为两个守卫覆盖三类 API，MMCSS 失败回退 `THREAD_PRIORITY_HIGHEST`（再失败告警并保持当前优先级）、电源类 API 失败保持系统默认策略，所有失败路径只告警不阻断启动；同步 `docs/ARCHITECTURE.md` 依赖版本与 Win32 特性清单（`windows` 0.101、`tray-icon` 0.29）。逻辑改动不改 Win32 调用顺序与守卫配对语义 |
+
+**验证**：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets` 通过；`cargo test --offline` 通过（176 单测 + 2 集成，0 失败）；`cargo clippy --offline --all-targets` 0 警告。Windows 端未在真机/实跑 GUI 日志路径上验证（日志分支为静态代码审查确认）。
+
+---
+
 ## 2027-01-01 — 多网卡/虚拟网卡/全局 TUN/IPv6 共存下局域网发现偶发失败
 
 | # | 模块 | 现象 | 根因 | 修复 |

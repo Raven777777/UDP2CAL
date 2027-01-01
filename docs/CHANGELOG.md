@@ -7,6 +7,14 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-02 · Windows 端逐文件审计（power）
+
+- `windows/src/power.rs`：`ProcessPowerGuard::acquire` 成功日志改为三分支——`SetThreadExecutionState` 失败但 EcoQoS 关闭成功时不再误报“已保持系统唤醒并关闭 EcoQoS 降频”，改为提示“已关闭 EcoQoS 降频，但未能保持系统唤醒”；原有两处失败告警保留。
+- `ProcessPowerGuard` 增加 `PhantomData<*const ()>` 字段标记 `!Send`/`!Sync`，强制在主线程创建并持有到进程退出（Drop 与 acquire 同线程释放 `SetThreadExecutionState(ES_CONTINUOUS)`）；调用点 `windows/src/app.rs` 的 `app::run` 无需改动。
+- 模块头注释修正：两个守卫覆盖三类 API（`ProcessPowerGuard` 管电源类、`MmcssGuard` 管 MMCSS）；MMCSS 注册失败回退 `THREAD_PRIORITY_HIGHEST`（再失败告警并保持当前优先级），电源类 API 失败保持系统默认策略，所有失败路径只告警、不阻断启动。
+- 文档同步：`docs/ARCHITECTURE.md` 运行时依赖表与关键依赖配置块按 `windows/Cargo.toml` 更新（`windows` 0.62→0.101 及完整 Win32 特性清单，新增 `Win32_Networking_WinSock`/`Win32_System_Com_StructuredStorage`/`Win32_System_IO`；`tray-icon` 0.26→0.29）。
+- 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets`（0 警告）均通过；`cargo test --offline` 通过（176 单测 + 2 集成，0 失败）。
+
 ### 2027-01-01 · 全量依赖升级与剪枝（Rust / Android / 构建脚本）
 
 - Rust（`windows/`、`protocol/`）：`cargo update` 升级 lockfile 全部 semver 兼容版本（tokio 1.55.1、serde 1.0.230、socket2 0.6.7 等，自动移除 proc-macro-error/paste/pin-utils 等过期传递依赖）；`windows` 0.62→0.101、`tray-icon` 0.26→0.29，适配 `IMMDevice::Activate` 所需的 `Win32_System_Com_StructuredStorage` 特性、`BSTR::display()` 替代 `to_string()`、muda `MenuEventHandler` 改用 `Arc`。`cargo machete` 无未使用依赖；`deny.toml` 清空已不再命中的 4 条 advisory ignore，`cargo deny check` 通过。

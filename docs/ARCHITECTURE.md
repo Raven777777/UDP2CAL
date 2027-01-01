@@ -162,9 +162,9 @@ v1.4.0 及之前的 `Udp2CalProtocol.kt` 是 `protocol/rtp.rs` + `protocol/proto
 | `cpal` | 0.18 | WASAPI 音频播放 | — |
 | `socket2` | 0.6 | 收发缓冲 / DSCP(EF) / SO_SNDBUF 调优 | — |
 | `audiopus` | 0.3.0-rc.0 | Opus 音频编解码 | — |
-| `windows` | 0.62 | Win32 API（单实例互斥、窗口控制、COM/WASAPI） | 仅显式列出的 Win32 命名空间（见下） |
+| `windows` | 0.101 | Win32 API（单实例互斥、窗口控制、COM/WASAPI） | 仅显式列出的 Win32 命名空间（见下） |
 | `winreg` | 0.56 | 注册表配置持久化 | — |
-| `tray-icon` | 0.26 | 系统托盘图标、右键菜单、双击恢复 | — |
+| `tray-icon` | 0.29 | 系统托盘图标、右键菜单、双击恢复 | — |
 | `image` | 0.25 | 运行时解码内嵌 `icon.png` 为 RGBA | `default-features = false`，仅 `png` |
 
 ### 关键依赖配置
@@ -182,12 +182,22 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-skia"] }
 tokio = { version = "1.54", features = ["net", "sync", "rt", "time"] }
-windows = { version = "0.62", features = [
-    "Win32_Security", "Win32_System_Com", "Win32_System_Threading",
-    "Win32_System_Power", "Win32_System_SystemInformation",
-    "Win32_NetworkManagement_WindowsFirewall", "Win32_System_Ole", "Win32_System_Variant",
-    "Win32_UI_WindowsAndMessaging", "Win32_Globalization",
-    "Win32_Foundation", "Win32_Media_Audio",
+windows = { version = "0.101", features = [
+    "Win32_Security",
+    "Win32_Networking_WinSock",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Globalization",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
 ] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
