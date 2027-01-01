@@ -7,9 +7,19 @@ use crate::logf;
 use crate::protocol;
 use crate::session::{self, AudioInitState, RTP_IDLE_RESET_MS, Session};
 use iced::futures::SinkExt;
+use std::ffi::c_void;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::windows::io::AsRawSocket;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use windows::Win32::Networking::WinSock::{
+    AF_INET, CMSGHDR, IN_PKTINFO, IP_PKTINFO, IP_UNICAST_IF, IPPROTO_IP,
+    LPWSAOVERLAPPED_COMPLETION_ROUTINE, SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKADDR, SOCKADDR_IN,
+    SOCKET, WSABUF, WSAGetLastError, WSAID_WSARECVMSG, WSAIoctl, WSAMSG, setsockopt,
+};
+use windows::Win32::System::IO::OVERLAPPED;
 
 // ══════════════════════════════════════════════
 // 广播状态机 (独立线程)
@@ -25,19 +35,275 @@ use std::time::{Duration, Instant};
 /// 网主机发一个 >缓冲 的数据报触发 `WSAEMSGSIZE`，进而把接收循环打瘫。
 const MAX_UDP_DATAGRAM: usize = 65_535;
 
+/// `WSARecvMsg` 扩展函数签名（MSWSock.h）：注意没有 `lpFlags` 参数，共 5 个。
+type WsaRecvMsgFn = unsafe extern "system" fn(
+    s: SOCKET,
+    lpmsg: *mut WSAMSG,
+    lpnumberofbytesrecvd: *mut u32,
+    lpoverlapped: *mut OVERLAPPED,
+    lpcompletionroutine: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
+) -> i32;
+
+/// 控制缓冲区按 8 字节对齐，满足 x64 上 WSACMSGHDR/IN_PKTINFO 的对齐要求。
+#[repr(C, align(8))]
+struct AlignedControlMsg([u8; 128]);
+
+/// 源地址缓冲（`SOCKADDR_STORAGE` 足够容纳 IPv4/IPv6，这里只解析 IPv4）。
+#[repr(C, align(8))]
+struct AlignedSockAddr([u8; 128]);
+
+fn wsa_last_error() -> io::Error {
+    io::Error::from_raw_os_error(unsafe { WSAGetLastError().0 })
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
+
+/// `WSA_CMSGDATA_ALIGN(sizeof(WSACMSGHDR))`：Windows 用 `MAX_NATURAL_ALIGNMENT`
+/// （x64 为 8，x86 为 4）对控制消息头做数据对齐。
+fn cmsg_data_offset() -> usize {
+    align_up(std::mem::size_of::<CMSGHDR>(), std::mem::size_of::<usize>())
+}
+
+/// 从 `WSARecvMsg` 返回的控制数据中取 `IP_PKTINFO.ipi_ifindex`。
+///
+/// 拆成纯函数便于单测：跳过不相关的 cmsg，遇到截断/非法长度立即停止，
+/// 不得越界读。返回的索引为 0 表示内核未给出有效网卡。
+fn parse_pktinfo_ifindex(control: &[u8]) -> Option<u32> {
+    let data_off = cmsg_data_offset();
+    let step_align = std::mem::align_of::<CMSGHDR>();
+    let mut off = 0usize;
+    while off + std::mem::size_of::<CMSGHDR>() <= control.len() {
+        let hdr = unsafe { std::ptr::read_unaligned(control.as_ptr().add(off) as *const CMSGHDR) };
+        if hdr.cmsg_len < data_off || off.saturating_add(hdr.cmsg_len) > control.len() {
+            break;
+        }
+        if hdr.cmsg_level == IPPROTO_IP.0
+            && hdr.cmsg_type == IP_PKTINFO
+            && hdr.cmsg_len >= data_off + std::mem::size_of::<IN_PKTINFO>()
+        {
+            let pkt = unsafe {
+                std::ptr::read_unaligned(control.as_ptr().add(off + data_off) as *const IN_PKTINFO)
+            };
+            if pkt.ipi_ifindex != 0 {
+                return Some(pkt.ipi_ifindex);
+            }
+        }
+        let next = off.saturating_add(align_up(hdr.cmsg_len, step_align));
+        if next <= off {
+            break;
+        }
+        off = next;
+    }
+    None
+}
+
+/// 解析 `WSARecvMsg` 填回的 IPv4 源地址。非法族/长度不足返回 None。
+fn parse_ipv4_source(storage: &[u8]) -> Option<SocketAddr> {
+    if storage.len() < std::mem::size_of::<SOCKADDR_IN>() {
+        return None;
+    }
+    let sa = unsafe { std::ptr::read_unaligned(storage.as_ptr() as *const SOCKADDR_IN) };
+    if sa.sin_family != AF_INET {
+        return None;
+    }
+    let port = u16::from_be(sa.sin_port);
+    let addr = unsafe { sa.sin_addr.S_un.S_addr };
+    // S_addr 按网络字节序存放：数值的本地字节序内存表示即点分十进制顺序。
+    let ip = Ipv4Addr::from(addr.to_ne_bytes());
+    Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+}
+
+/// 发现监听 socket 的薄封装。
+///
+/// 历史实现直接 `send_to(src)` 由系统路由表选出口：多网卡、虚拟网卡、全局 TUN
+/// 下回复可能被路由到错误的网卡或带错误源地址。这里在接收侧开启 `IP_PKTINFO`
+/// 记录请求到达的网卡索引，回复时用 `IP_UNICAST_IF` 把出口钉回同一网卡，源地址
+/// 由系统从该网卡选择。任何一步失败都回退到原始收发行为，不影响发现可用性。
+struct DiscoverySocket {
+    socket: UdpSocket,
+    /// 通过 `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER)` 取得的 `WSARecvMsg`。
+    recv_msg: Option<WsaRecvMsgFn>,
+    /// 当前已应用的 `IP_UNICAST_IF`（None 表示未指定/已复位）。
+    applied_unicast_if: Option<u32>,
+    pin_failed_logged: bool,
+}
+
+impl DiscoverySocket {
+    fn new(socket: UdpSocket) -> Self {
+        let mut this = Self {
+            socket,
+            recv_msg: None,
+            applied_unicast_if: None,
+            pin_failed_logged: false,
+        };
+        this.enable_pktinfo();
+        this
+    }
+
+    fn raw_socket(&self) -> SOCKET {
+        SOCKET(self.socket.as_raw_socket() as usize)
+    }
+
+    fn enable_pktinfo(&mut self) {
+        let raw = self.raw_socket();
+        let enable: i32 = 1;
+        let optval = unsafe {
+            std::slice::from_raw_parts(
+                &enable as *const i32 as *const u8,
+                std::mem::size_of::<i32>(),
+            )
+        };
+        let rc = unsafe { setsockopt(raw, IPPROTO_IP.0, IP_PKTINFO, Some(optval)) };
+        if rc != 0 {
+            logf!(
+                "[Discovery] 开启 IP_PKTINFO 失败（{}），回退系统路由回复",
+                wsa_last_error()
+            );
+            return;
+        }
+        let mut func: Option<WsaRecvMsgFn> = None;
+        let guid = WSAID_WSARECVMSG;
+        let mut bytes_returned = 0u32;
+        let rc = unsafe {
+            WSAIoctl(
+                raw,
+                SIO_GET_EXTENSION_FUNCTION_POINTER,
+                Some(&guid as *const _ as *const c_void),
+                std::mem::size_of_val(&guid) as u32,
+                Some(&mut func as *mut _ as *mut c_void),
+                std::mem::size_of::<Option<WsaRecvMsgFn>>() as u32,
+                &mut bytes_returned,
+                None,
+                None,
+            )
+        };
+        if rc != 0 {
+            logf!(
+                "[Discovery] 获取 WSARecvMsg 失败（{}），回退系统路由回复",
+                wsa_last_error()
+            );
+            return;
+        }
+        match func {
+            Some(f) => {
+                self.recv_msg = Some(f);
+                logf!("[Discovery] 已启用 IP_PKTINFO，按请求到达网卡回复");
+            }
+            None => logf!("[Discovery] WSARecvMsg 地址为空，回退系统路由回复"),
+        }
+    }
+
+    /// 接收一个数据报：返回（长度, 源地址, 到达网卡索引）。
+    fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<u32>)> {
+        let Some(recv_msg) = self.recv_msg else {
+            return self.socket.recv_from(buf).map(|(n, src)| (n, src, None));
+        };
+        let mut data_buf = WSABUF {
+            len: buf.len().min(u32::MAX as usize) as u32,
+            buf: windows::core::PSTR(buf.as_mut_ptr()),
+        };
+        let mut src_storage = AlignedSockAddr([0u8; 128]);
+        let mut control = AlignedControlMsg([0u8; 128]);
+        let mut msg = WSAMSG {
+            name: src_storage.0.as_mut_ptr() as *mut SOCKADDR,
+            namelen: src_storage.0.len() as i32,
+            lpBuffers: std::ptr::addr_of_mut!(data_buf),
+            dwBufferCount: 1,
+            Control: WSABUF {
+                len: control.0.len() as u32,
+                buf: windows::core::PSTR(control.0.as_mut_ptr()),
+            },
+            dwFlags: 0,
+        };
+        let mut received = 0u32;
+        let rc = unsafe {
+            recv_msg(
+                self.raw_socket(),
+                &mut msg,
+                &mut received,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if rc != 0 {
+            return Err(wsa_last_error());
+        }
+        let src_len = (msg.namelen.max(0) as usize).min(src_storage.0.len());
+        let src = parse_ipv4_source(&src_storage.0[..src_len])
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "无效的源地址"))?;
+        let control_len = (msg.Control.len as usize).min(control.0.len());
+        let ifindex = parse_pktinfo_ifindex(&control.0[..control_len]);
+        Ok((received as usize, src, ifindex))
+    }
+
+    /// 设置/复位出口网卡。`IP_UNICAST_IF` 取值按网络字节序。
+    fn apply_unicast_if(&mut self, ifindex: Option<u32>) -> bool {
+        if self.applied_unicast_if == ifindex {
+            return true;
+        }
+        let value = ifindex.map(u32::to_be).unwrap_or(0);
+        let rc = unsafe {
+            setsockopt(
+                self.raw_socket(),
+                IPPROTO_IP.0,
+                IP_UNICAST_IF,
+                Some(&value.to_ne_bytes()),
+            )
+        };
+        if rc != 0 {
+            if !self.pin_failed_logged {
+                self.pin_failed_logged = true;
+                logf!(
+                    "[Discovery] 设置 IP_UNICAST_IF 失败（{}），回退系统路由回复",
+                    wsa_last_error()
+                );
+            }
+            return false;
+        }
+        self.applied_unicast_if = ifindex;
+        true
+    }
+
+    /// 发送回复：优先钉在请求到达的网卡上；设置失败或发送失败时回退默认路由。
+    fn send_to_pinned(
+        &mut self,
+        buf: &[u8],
+        dest: SocketAddr,
+        ifindex: Option<u32>,
+    ) -> io::Result<usize> {
+        if let Some(idx) = ifindex {
+            self.apply_unicast_if(Some(idx));
+        } else if self.applied_unicast_if.is_some() {
+            self.apply_unicast_if(None);
+        }
+        match self.socket.send_to(buf, dest) {
+            Ok(n) => Ok(n),
+            Err(e) if self.applied_unicast_if.is_some() => {
+                let _ = self.apply_unicast_if(None);
+                self.socket.send_to(buf, dest).or(Err(e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// 编码并发送 DISCOVER_REPLY（发现服务使用）。
 fn send_discover_reply(
-    socket: &std::net::UdpSocket,
+    socket: &mut DiscoverySocket,
     buf: &mut [u8],
     device_id: &[u8; protocol::DEVICE_ID_SIZE],
     reply: &protocol::DiscoverReply,
-    dest: impl std::net::ToSocketAddrs,
+    dest: SocketAddr,
+    ifindex: Option<u32>,
 ) {
     let payload = reply.encode();
     if let Some(total) =
         protocol::build_control_to(buf, 0, protocol::TYPE_DISCOVER_REPLY, device_id, &payload)
     {
-        let _ = socket.send_to(&buf[..total], dest);
+        let _ = socket.send_to_pinned(&buf[..total], dest, ifindex);
     }
 }
 
@@ -58,6 +324,7 @@ pub(crate) fn start_broadcast_listener(session: Arc<Session>) {
                 }
             }
         };
+        let mut discovery = DiscoverySocket::new(socket);
         let mut buf = vec![0u8; MAX_UDP_DATAGRAM];
         let my_id = session.device_id();
         // 同上：设备名只分配一次，端口按请求实时读取。
@@ -77,8 +344,8 @@ pub(crate) fn start_broadcast_listener(session: Arc<Session>) {
             Instant::now(),
         );
         loop {
-            let recv = socket.recv_from(&mut buf);
-            let (amt, src) = match recv {
+            let recv = discovery.recv_from(&mut buf);
+            let (amt, src, arrived_ifindex) = match recv {
                 Ok(v) => v,
                 Err(e) => {
                     // 与主接收循环同口径：截断类/中断不睡，其余短暂退避并限频记录，
@@ -117,7 +384,14 @@ pub(crate) fn start_broadcast_listener(session: Arc<Session>) {
                 continue;
             }
             reply.listen_port = session.listen_port() as u16;
-            send_discover_reply(&socket, &mut buf, &my_id, &reply, src);
+            send_discover_reply(
+                &mut discovery,
+                &mut buf,
+                &my_id,
+                &reply,
+                src,
+                arrived_ifindex,
+            );
         }
     });
 }
@@ -477,11 +751,16 @@ fn process_rtp_datagram(
 mod tests {
     use super::{
         MAX_UDP_DATAGRAM, UdpRecvErrorKind, audio_state_outcome, classify_udp_recv_error,
-        format_listen_addr, rtp_activity_at, settle_audio_state, should_wake_decoder,
+        cmsg_data_offset, format_listen_addr, parse_ipv4_source, parse_pktinfo_ifindex,
+        rtp_activity_at, settle_audio_state, should_wake_decoder,
     };
     use crate::session::{AudioInitState, DISCOVERY_GLOBAL_REPLIES_PER_SEC, Session, TokenBucket};
     use std::io;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::time::{Duration, Instant};
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, CMSGHDR, IN_ADDR, IN_ADDR_0, IN_PKTINFO, IP_PKTINFO, IPPROTO_IP, SOCKADDR_IN,
+    };
 
     #[test]
     fn only_accepted_rtp_updates_idle_timestamp() {
@@ -623,5 +902,72 @@ mod tests {
         }
         assert!(!budget.try_take(t0), "全局回复上限必须挡住超出部分");
         assert!(budget.try_take(t0 + Duration::from_secs(1)));
+    }
+
+    fn write_pktinfo_cmsg(buf: &mut [u8], off: usize, ifindex: u32) -> usize {
+        let data_off = cmsg_data_offset();
+        let hdr = CMSGHDR {
+            cmsg_len: data_off + std::mem::size_of::<IN_PKTINFO>(),
+            cmsg_level: IPPROTO_IP.0,
+            cmsg_type: IP_PKTINFO,
+        };
+        let pkt = IN_PKTINFO {
+            ipi_addr: IN_ADDR::default(),
+            ipi_ifindex: ifindex,
+        };
+        unsafe {
+            std::ptr::write_unaligned(buf.as_mut_ptr().add(off) as *mut CMSGHDR, hdr);
+            std::ptr::write_unaligned(buf.as_mut_ptr().add(off + data_off) as *mut IN_PKTINFO, pkt);
+        }
+        off + hdr.cmsg_len
+    }
+
+    /// IP_PKTINFO 控制消息解析：正常取到网卡索引；截断/非法长度不越界。
+    #[test]
+    fn pktinfo_cmsg_extracts_arrival_ifindex() {
+        let mut control = [0u8; 64];
+        let used = write_pktinfo_cmsg(&mut control, 0, 17);
+        assert_eq!(parse_pktinfo_ifindex(&control[..used]), Some(17));
+
+        // 空/截断/长度不足都不应返回索引，也不能 panic
+        assert_eq!(parse_pktinfo_ifindex(&[]), None);
+        assert_eq!(parse_pktinfo_ifindex(&control[..used - 1]), None);
+        assert_eq!(parse_pktinfo_ifindex(&control[..8]), None);
+
+        // ifindex=0 视为内核未提供
+        let mut zero = [0u8; 64];
+        let used = write_pktinfo_cmsg(&mut zero, 0, 0);
+        assert_eq!(parse_pktinfo_ifindex(&zero[..used]), None);
+    }
+
+    /// 源地址解析：端口/地址字节序正确，非 IPv4 族拒绝。
+    #[test]
+    fn sockaddr_in_source_parses_port_and_address() {
+        let sa = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: 12345u16.to_be(),
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes([192, 168, 1, 9]),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        let mut bytes = [0u8; std::mem::size_of::<SOCKADDR_IN>()];
+        unsafe {
+            std::ptr::write_unaligned(bytes.as_mut_ptr() as *mut SOCKADDR_IN, sa);
+        }
+        assert_eq!(
+            parse_ipv4_source(&bytes),
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(192, 168, 1, 9),
+                12345
+            )))
+        );
+        assert_eq!(parse_ipv4_source(&bytes[..4]), None);
+        let mut wrong_family = bytes;
+        wrong_family[0] = 23;
+        wrong_family[1] = 0;
+        assert_eq!(parse_ipv4_source(&wrong_family), None);
     }
 }

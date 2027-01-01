@@ -306,6 +306,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 ### 局域网自动发现
 
 - Windows 端常驻监听 UDP 端口 44043（独立线程 `start_broadcast_listener`，绑定 `0.0.0.0:44043`），**仅对收到的 DISCOVER_REQ 单播回复**；历史上每秒向 `255.255.255.255:44043` 广播 `DISCOVER_REPLY` 的线程已移除（该广播无接收方）。
+- 多网卡/虚拟网卡/全局 TUN 适配：Windows 经 `WSARecvMsg` + `IP_PKTINFO` 读取请求到达的网卡索引，回复用 `IP_UNICAST_IF` 钉回同一出口与源地址；能力/设置失败回退系统路由并记日志。Android 按 `WifiNetworkBinder.candidateNetworks()` 逐个绑定 Wi-Fi 候选，同时向受限广播与各 IPv4 网段的子网定向广播发送 `DISCOVER_REQ`（`directedBroadcastV4`），绑定/发送失败逐项告警，候选均失败才回退默认路由。发现仍仅支持 IPv4，协议线格式不变。
 - **v3 控制包**：手机端 `TYPE_DISCOVER_REQ`（空负载）→ PC 回复 `TYPE_DISCOVER_REPLY`（`listen_port` + 设备名 ≤254 字节，UTF-8 不截断字符），回复源端口 44043。
 - **校验与限流顺序**：源地址必须为单播且端口非零 → 解析控制头 → `is_valid_discover_request`（类型 2、空负载、`device_id` 非全零）→ running/Busy 检查（Busy 不回复不扣令牌）→ 按源令牌（每源 5 次/秒，表上限 1024 项、条目 TTL 5 s、表满先清过期再淘汰最旧，无 30 s 周期清理）→ 全进程回复上限 64 次/秒。先校验后扣令牌，垃圾包不能烧掉合法源的配额。
 - `listen_port` 取自当前监听端口（`Session::listen_port`，用户修改后立即生效）

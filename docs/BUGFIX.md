@@ -9,6 +9,17 @@
 
 ---
 
+## 2027-01-01 — 多网卡/虚拟网卡/全局 TUN/IPv6 共存下局域网发现偶发失败
+
+| # | 模块 | 现象 | 根因 | 修复 |
+|---|------|------|------|------|
+| 1 | Windows 发现应答 | 多网卡、虚拟网卡（Hyper-V/WSL/VMware 等）或全局 TUN 环境下，Android 偶发收不到 DISCOVER_REPLY，发现列表为空/闪没 | `start_broadcast_listener` 仅绑定单个 `0.0.0.0:44043` socket，收到请求后直接 `send_to(src)` 由系统路由表选出口与源 IP：请求从 Wi-Fi 到达，但回复可能被路由进 TUN/虚拟网卡或带错误源地址，手机侧收不到 | 新增 `DiscoverySocket`：接收侧开启 `IP_PKTINFO`，经 `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER)` 取 `WSARecvMsg`（5 参数签名）读取控制消息中的到达网卡索引；回复侧用 `IP_UNICAST_IF`（网络字节序接口索引）把出口钉回请求到达的同一网卡，源地址由系统从该网卡选择；开启/取指针/设置/发送失败均记录日志并回退原路由回复。协议字节格式不变。纯 IPv4 发现策略不变（IPv6 仅规避干扰，不承诺纯 IPv6 发现） |
+| 2 | Android 发现发送/绑定 | 多 Wi-Fi 候选、VPN/TUN、绑定失败或受限广播被丢弃时偶发发现不到 PC，且无日志线索 | 只创建一个 socket、只向 `255.255.255.255` 发受限广播；`currentNetwork()` 只选一张 Wi-Fi、绑定失败静默继续用未绑定 socket；未发送子网定向广播；每轮接收超时随每个到达包重置，易被拖长 | `WifiNetworkBinder.candidateNetworks()` 枚举全部 Wi-Fi 候选（去重、系统默认优先、含 IPv4 的排前）并新增 `linkProperties()`；`DiscoveryManager` 按候选逐个绑定扫描，同时发送受限广播与各 IPv4 网段的子网定向广播（`directedBroadcastV4()`，/31、/32 与异常地址跳过），发送/绑定失败逐项告警，4 个候选均失败或无 Wi-Fi 时才回退默认路由并告警；每轮固定 500 ms 截止时间、3 轮重试，协程取消在轮次间及时生效。协议字节格式不变 |
+
+**验证**：Windows `cargo test --offline` 通过（176 单测 + 2 集成，含新增 `pktinfo_cmsg_extracts_arrival_ifindex`、`sockaddr_in_source_parses_port_and_address`）；本机多网卡 + `xray_tun` 环境真实广播回环验证收到 `ifindex=18` 且回复源地址为 WLAN `10.10.10.96`；Android `./gradlew :app:testDebugUnitTest --offline` 通过（含新增定向广播/目标合并单测）。未做双机实网真机验证。
+
+---
+
 ## 2026-12-28 — Android 17 反向音频无声（AudioTrack 起播阈值死锁）
 
 | # | 模块 | 现象 | 根因 | 修复 |

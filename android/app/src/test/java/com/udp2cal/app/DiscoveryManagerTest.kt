@@ -8,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -69,6 +70,58 @@ class DiscoveryManagerTest {
         // 全零 device_id 会让 ACK device_id 校验退化成通配，必须拒绝
         assertFalse(DiscoveryManager.isAcceptableDiscoverReply(44043, ByteArray(8)))
         assertFalse(DiscoveryManager.isAcceptableDiscoverReply(44043, ByteArray(0)))
+    }
+
+    @Test
+    fun directedBroadcastV4_computesSubnetBroadcast() {
+        assertArrayEquals(
+            byteArrayOf(192.toByte(), 168.toByte(), 1, 255.toByte()),
+            DiscoveryManager.directedBroadcastV4(
+                byteArrayOf(192.toByte(), 168.toByte(), 1, 10),
+                24,
+            )
+        )
+        assertArrayEquals(
+            byteArrayOf(169.toByte(), 254.toByte(), 255.toByte(), 255.toByte()),
+            DiscoveryManager.directedBroadcastV4(
+                byteArrayOf(169.toByte(), 254.toByte(), 80, 169.toByte()),
+                16,
+            )
+        )
+        assertArrayEquals(
+            byteArrayOf(10, 0, 0, 7),
+            DiscoveryManager.directedBroadcastV4(byteArrayOf(10, 0, 0, 5), 30)
+        )
+    }
+
+    @Test
+    fun directedBroadcastV4_rejectsPointToPointAndInvalidInputs() {
+        val addr = byteArrayOf(192.toByte(), 168.toByte(), 1, 10)
+        assertNull(DiscoveryManager.directedBroadcastV4(addr, 0))
+        assertNull(DiscoveryManager.directedBroadcastV4(addr, 31))
+        assertNull(DiscoveryManager.directedBroadcastV4(addr, 32))
+        assertNull(DiscoveryManager.directedBroadcastV4(addr, -1))
+        assertNull(DiscoveryManager.directedBroadcastV4(byteArrayOf(1, 2, 3), 24))
+        assertNull(DiscoveryManager.directedBroadcastV4(ByteArray(16), 24))
+        // 主机位全 1 的异常地址：广播等于自身，跳过
+        assertNull(
+            DiscoveryManager.directedBroadcastV4(
+                byteArrayOf(192.toByte(), 168.toByte(), 1, 255.toByte()),
+                24,
+            )
+        )
+    }
+
+    @Test
+    fun mergeDiscoveryTargets_keepsLimitedBroadcastFirstAndDeduplicates() {
+        val limited = InetAddress.getByName("255.255.255.255")
+        val directed1 = InetAddress.getByName("192.168.1.255")
+        val directed2 = InetAddress.getByName("10.0.0.255")
+        val merged = DiscoveryManager.mergeDiscoveryTargets(
+            limited,
+            listOf(limited, directed1, directed2, directed1),
+        )
+        assertEquals(listOf(limited, directed1, directed2), merged)
     }
 
     @Test

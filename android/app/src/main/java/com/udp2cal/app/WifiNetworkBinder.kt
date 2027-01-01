@@ -2,11 +2,13 @@ package com.udp2cal.app
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.util.Log
 import java.net.DatagramSocket
+import java.net.Inet4Address
 
 /**
  * 默认路由/传输层判定事实（纯数据，便于 JVM 单测）。
@@ -167,6 +169,49 @@ object WifiNetworkBinder {
             Log.w(TAG, "查询 Wi-Fi 网络失败：${e.message}")
             null
         }
+    }
+
+    /**
+     * 返回所有可尝试的 Wi-Fi 候选网络（去重）：系统默认 Wi-Fi → 回调上报的在线
+     * Wi-Fi → 其余在线网络中的 Wi-Fi，并把含 IPv4 地址的网络排在前面。
+     *
+     * 发现广播按候选顺序逐个尝试：多 Wi-Fi 网络（含 VPN 下的底层 Wi-Fi、Wi-Fi
+     * Direct 等）或回调时序导致首选网络不对时，仍可在后续候选中发现。
+     */
+    fun candidateNetworks(exclude: Set<Network> = emptySet()): List<Network> {
+        val cm = connectivity ?: return emptyList()
+        return try {
+            val ordered = LinkedHashSet<Network>()
+            fun add(network: Network?) {
+                if (network != null && network !in exclude && isWifi(cm, network)) {
+                    ordered.add(network)
+                }
+            }
+            add(cm.activeNetwork)
+            wifiNetworks.forEach(::add)
+            cm.allNetworks.forEach(::add)
+            ordered.sortedByDescending { hasIpv4(cm, it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "枚举 Wi-Fi 候选网络失败：${e.message}")
+            emptyList()
+        }
+    }
+
+    /** 查询网络链路属性（发现时用于计算子网定向广播地址）；失败返回 null。 */
+    fun linkProperties(network: Network): LinkProperties? {
+        val cm = connectivity ?: return null
+        return try {
+            cm.getLinkProperties(network)
+        } catch (e: Exception) {
+            Log.w(TAG, "查询网络链路属性失败：${e.message}")
+            null
+        }
+    }
+
+    private fun hasIpv4(cm: ConnectivityManager, network: Network): Boolean = try {
+        cm.getLinkProperties(network)?.linkAddresses?.any { it.address is Inet4Address } == true
+    } catch (_: Exception) {
+        false
     }
 
     /**

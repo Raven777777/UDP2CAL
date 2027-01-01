@@ -7,6 +7,13 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-01 · 修复多网卡/虚拟网卡/全局 TUN/IPv6 共存下局域网发现偶发失败
+
+- Windows 发现服务：通过 `IP_PKTINFO` + `WSARecvMsg` 获取请求到达的网卡索引，回复时用 `IP_UNICAST_IF` 钉住同一出口，避免多网卡/虚拟网卡/全局 TUN 下回复走错网卡或源地址错误；能力不可用或设置失败时记录日志并回退系统路由。新增 `Win32_Networking_WinSock`/`Win32_System_IO` 依赖特性。
+- Android 发现：`WifiNetworkBinder.candidateNetworks()`/`linkProperties()` 提供全部 Wi-Fi 候选与链路属性；按候选逐个绑定 socket，同时发送受限广播与各 IPv4 网段子网定向广播（`directedBroadcastV4`），绑定/发送失败记录告警，候选均失败才回退默认路由；每轮固定 500ms 接收窗口并支持及时取消。
+- 发现协议 `DISCOVER_REQ`/`DISCOVER_REPLY` 线格式不变，新旧端互通；IPv6 仅规避干扰，不新增纯 IPv6 发现。
+- 验证：Windows `cargo test --offline`（176 单测 + 2 集成）通过，本机多网卡 + `xray_tun` 环境真实广播回环验证通过（`ifindex=18`，回复源地址 `10.10.10.96`）；Android `:app:testDebugUnitTest --offline` 通过（未做真机实网验证）。
+
 ### 2027-01-01 · Android 首页启停拨动开关、胶囊字体边距统一与刷新胶囊常驻
 
 - 首页「启动服务」通栏按钮改为与高级设置「1kHz 测试音」同款 `SettingSwitchRow`：标题固定「启动服务」，开关状态绑定服务运行状态，运行中标题用 `primary` 色，目标非法且未运行时整行禁用；开启仍走 `onUserRetry()` + `onStart()`，关闭调用 `onStop()`。
