@@ -6,11 +6,8 @@ use super::Session;
 use crate::audio;
 use crate::decoder;
 use crate::diag::{
-    AUDIO_LEVEL_DB, DECODE_BUCKETS, DECODE_DEVICE_MS, DECODE_DU_PPM_BITS, DECODE_FF_PPM_BITS,
-    DECODE_JB_WATER_MS, DECODE_PIPE_MS, DECODE_SIGMA_PPM_BITS, DECODE_WATER_TARGET_MS,
-    DEVICE_LATENCY_MS, DRIFT_ADJUST_BITS, FEC_FRAMES, LATENCY_MS, STEP_BEFORE_MS, STEP_EVENT,
-    STEP_EVENT_LIMITED, STEP_EVENT_TRIMMED, STEP_SKIPPED, STEP_TRIMS, STEP_WANT, STEP_WATER_MS,
-    STEP_WINDOW_TRIMS,
+    AUDIO_LEVEL_DB, DRIFT_ADJUST_BITS, DecodeSnapshot, FEC_FRAMES, LATENCY_MS, StepEvent,
+    has_pending_step_event, publish_decode_snapshot, publish_step_event,
 };
 use crate::logf;
 use crate::power;
@@ -447,7 +444,7 @@ impl DecodeCtx {
             let decision =
                 self.step
                     .decide(before_water, snap.pipe_ms, can_trim, self.water_target);
-            let mut hit: Option<(u32, u32, u32, bool)> = None;
+            let mut hit: Option<(u32, u32, u32, u32, bool)> = None;
             if decision.frames > 0 {
                 let mut trimmed = 0u32;
                 if !decision.limited {
@@ -472,7 +469,16 @@ impl DecodeCtx {
                         trimmed += 1;
                     }
                 }
-                hit = Some((before_total, decision.frames, trimmed, decision.limited));
+                // 与 `before_total` 同一算法：裁剪循环结束后的占槽总水位，
+                // 在 `jb.pull` 之前取值（[Step] 日志 before→after 口径一致）。
+                let after_total = jb.occupancy_ms().saturating_add(snap.pipe_ms);
+                hit = Some((
+                    before_total,
+                    after_total,
+                    decision.frames,
+                    trimmed,
+                    decision.limited,
+                ));
             }
 
             let r = jb.pull(snap.ring_ms, snap.pipe_ms, &mut self.payload);
@@ -514,25 +520,29 @@ impl DecodeCtx {
         // 阶跃吸收的统计只写原子量，由 UI 线程在 `diag::log_periodic_stats`
         // 里落盘：解码线程每 10 s 同步写日志，在慢盘/轮转时会阻塞超过
         // PCM 环的 40 ms，造成周期性的可闻欠载。水位一律用**总水位**
-        // （jb + pipe）口径，与判据一致；否则“跳了 120 ms 只掉 76 ms”
-        // 会把人带坑里。限额分支每 60 s 窗口只放行一条。
-        if let Some((before, want, skipped, limited)) = step_hit {
+        // （占槽 + 解码环 + 声卡）口径，与判据一致；before/after 同一算法，
+        // after 在裁剪循环结束、`jb.pull` 之前取值；否则“跳了 120 ms
+        // 只掉 76 ms”会把人带坑里。限额分支每 60 s 窗口只放行一条。
+        // 未读事件存在时不覆盖（由 `publish_step_event` 统一保证）。
+        if let Some((before, after, want, skipped, limited)) = step_hit {
             if limited {
-                if self.step.take_limited_log() {
-                    STEP_BEFORE_MS.store(before, Ordering::Relaxed);
-                    STEP_WINDOW_TRIMS.store(self.step.trims_in_window(), Ordering::Relaxed);
-                    STEP_EVENT.store(STEP_EVENT_LIMITED, Ordering::Release);
+                // 未读事件存在时不消费节流令牌，留到下次窗口/下次 tick 再试；
+                // 否则一个未读的裁剪事件会让限额日志永久丢失。
+                if !has_pending_step_event() && self.step.take_limited_log() {
+                    let _ = publish_step_event(StepEvent::Limited {
+                        before_ms: before,
+                        window_trims: self.step.trims_in_window(),
+                    });
                 }
-            } else if skipped > 0
-                // 限额事件每个窗口只出现一次，不能被随后的裁剪事件覆盖
-                && STEP_EVENT.load(Ordering::Relaxed) != STEP_EVENT_LIMITED
-            {
-                STEP_BEFORE_MS.store(before, Ordering::Relaxed);
-                STEP_WANT.store(want, Ordering::Relaxed);
-                STEP_SKIPPED.store(skipped, Ordering::Relaxed);
-                STEP_WATER_MS.store(water, Ordering::Relaxed);
-                STEP_TRIMS.store(trims, Ordering::Relaxed);
-                STEP_EVENT.store(STEP_EVENT_TRIMMED, Ordering::Release);
+            } else if skipped > 0 {
+                // 返回 false 表示已有未读事件，静默丢弃本次（不覆盖未读事件）
+                let _ = publish_step_event(StepEvent::Trimmed {
+                    skipped,
+                    want,
+                    before_ms: before,
+                    water_ms: after,
+                    trims,
+                });
             }
         }
 
@@ -632,26 +642,25 @@ impl DecodeCtx {
         ff: f64,
         arrival: Option<Instant>,
     ) {
-        DECODE_JB_WATER_MS.store(jb_water, Ordering::Relaxed);
-        DECODE_PIPE_MS.store(pipe_ms, Ordering::Relaxed);
-        DECODE_WATER_TARGET_MS.store(self.water_target, Ordering::Relaxed);
-        DECODE_DEVICE_MS.store(self.aw.device_latency_ms(), Ordering::Relaxed);
-        DECODE_DU_PPM_BITS.store(du.to_bits(), Ordering::Relaxed);
-        DECODE_FF_PPM_BITS.store(ff.to_bits(), Ordering::Relaxed);
-        DECODE_SIGMA_PPM_BITS.store(
-            self.device_rate_est.sigma_ppm().to_bits(),
-            Ordering::Relaxed,
-        );
-        DECODE_BUCKETS.store(self.device_rate_est.buckets() as u32, Ordering::Relaxed);
+        let device_ms = self.aw.device_latency_ms();
+        publish_decode_snapshot(&DecodeSnapshot {
+            jb_water_ms: jb_water,
+            pipe_ms,
+            water_target_ms: self.water_target,
+            device_ms,
+            du_ppm: du * 1e6,
+            ff_ppm: ff * 1e6,
+            sigma_ppm: self.device_rate_est.sigma_ppm(),
+            buckets: self.device_rate_est.buckets() as u32,
+        });
 
         // ── 总延迟估算 ──
         // `audible_ts` 已经扣掉了“PCM 环 + 声卡排队”对应的媒体量，
         // 因此 now − arrival(audible_ts) **本身**就是听感延迟，不能再加
         // device_latency（旧公式把声卡等待算了两遍）。
-        // `DEVICE_LATENCY_MS` 每次都写；`LATENCY_MS` 只在查到 `audible_ts` 的
-        // 到达记录时更新——查不到（重同步/记录已被覆盖）时保持上次值，
-        // 按规范“跳过本次估算”，不能伪造 0 让 UI 闪一下。
-        DEVICE_LATENCY_MS.store(self.aw.device_latency_ms(), Ordering::Relaxed);
+        // 声卡延迟已随上方 `DecodeSnapshot` 每次发布；`LATENCY_MS` 只在查到
+        // `audible_ts` 的到达记录时更新——查不到（重同步/记录已被覆盖）时
+        // 保持上次值，按规范“跳过本次估算”，不能伪造 0 让 UI 闪一下。
         if let Some(at) = arrival {
             let age_ms = at.elapsed().as_millis().min(u32::MAX as u128) as u32;
             LATENCY_MS.store(age_ms, Ordering::Relaxed);
@@ -991,6 +1000,9 @@ mod tests {
 
     #[test]
     fn latency_keeps_last_value_when_arrival_is_missing() {
+        let _guard = crate::diag::DIAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut ctx = DecodeCtx::for_test(Session::for_test());
         LATENCY_MS.store(77, Ordering::Relaxed);
         ctx.publish_pipeline_stats(10, 10, 0.0, 0.0, None);

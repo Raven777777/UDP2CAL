@@ -618,6 +618,8 @@ impl Session {
     pub(crate) fn reset_to_ready(&self) {
         let generation = self.with_p2p(|st| self.clear_binding_locked(st));
         self.finish_reset(generation);
+        // 会话边界：丢弃上一会话的电平/延迟/阶跃/解码快照与未消费的反向窗口
+        crate::diag::reset_session_state(self);
     }
 
     /// 当前绑定仍是指定代号且会话仍在运行。
@@ -650,6 +652,8 @@ impl Session {
         });
         if let Some(generation) = expired {
             self.finish_reset(generation);
+            // 会话边界：超时回到 Ready 同样复位上一会话的诊断态（此时已在 p2p 锁外）。
+            crate::diag::reset_session_state(self);
             true
         } else {
             false
@@ -1338,6 +1342,11 @@ impl Session {
         // 提交后先复核：UI 可能在临界区外刚刚停止/复位并递增了代号。
         if !self.is_generation_current(outcome.generation) {
             return;
+        }
+        // 新绑定 / forward_ssrc 变化是新会话边界（含超时后重连）：复位上一会话的诊断态。
+        // 已在 p2p 临界区外；`reset_session_state` 内的快照发布/阶跃复位均线程安全。
+        if outcome.new_session {
+            crate::diag::reset_session_state(self);
         }
         // 反向编码器配置只描述 Windows → Android；内容相同则不下发（避免每秒重置编码器）
         self.reverse_shared.update_config(new_config);

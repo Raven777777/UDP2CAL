@@ -7,6 +7,17 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-02 · Windows 端逐文件审计（diag）
+
+- `windows/src/diag.rs`：新增 `StepEvent`（`Trimmed`/`Limited`）与 `has_pending_step_event`/`publish_step_event`/`take_step_event` 握手——未读事件存在时不写字段并返回 `false`，读方读完全部字段后才把事件清为 NONE，避免后到事件覆盖未读事件；事件发布/取走/复位统一由内部 `StepLock` 自旋互斥（`AtomicBool` CAS，无分配不进内核，临界区仅数次原子读写；`has_pending_step_event` 只读无锁 Acquire），避免解码线程与复位并发破坏多原子字段；解码快照改为 `DecodeSnapshot` + seqlock（`DECODE_SEQ` 奇偶序号：写者用 `compare_exchange_weak` CAS 偶→奇获得写者权，成功 `AcqRel`/失败 `Relaxed` 重读、遇奇 `spin_loop`，字段 Relaxed 写，写后偶数 `Release`；读方 Acquire 复核），解码线程与 `reset_session_state` 可并发调用；声卡延迟并入解码快照 `device_ms` 并删除独立静态量；`log_periodic_stats` 对 `LATENCY_MS`/`DRIFT_ADJUST_BITS` 各只加载一次，`[Audio] 延迟` 与 `[Latency]` 两行声卡字段统一取 `decode_snapshot()` 的 `snap.device_ms`，`[Latency]` 改用一致快照、“解码”标签改为“解码+声卡”（`pipe_ms` 为 ring+dev 合并向上取整），`[Step]`/`[RTP] 丢包≈` 文案与实现口径对齐（丢包分子主要是未到达，迟到/重复/溢出不抬高它，旁边计数为累计值）；新增 `reset_session_state` 清零电平/延迟/漂移/FEC/阶跃字段/解码快照并丢弃未消费反向统计窗口，保留进程累计 `RTP_RX_PACKETS`/`RTP_RX_DROPPED`。
+- `windows/src/session/audio.rs`：`StepEvent::Trimmed` 的 after 值改为裁剪循环结束、`jb.pull` 之前按同一算法计算的 `occupancy_ms + pipe_ms`（与判据同口径）；限额分支仅在无未读事件时才消费 `take_limited_log()` 节流令牌，删除旧 `STEP_EVENT` 特判；`publish_pipeline_stats` 保持签名不变，内部构造 `DecodeSnapshot`（`du_ppm`/`ff_ppm`/`sigma_ppm` 以 f64 值）调用 `publish_decode_snapshot`，声卡延迟随快照发布，不再单独写原子量。
+- `windows/src/session/mod.rs`：`reset_session_state` 由 `reset_to_ready`（`finish_reset` 后）、`check_peer_timeout`（`finish_reset` 后、p2p 锁外）与 `handle_control` 的 `outcome.new_session` 分支（`is_generation_current` 复核后、p2p 锁外）调用，覆盖启动/停止/超时/引擎错误/新绑定与 `forward_ssrc` 变化；`reset_media_timeline` 的调用点均在 p2p 临界区内，不在其中复位。
+- `windows/src/app.rs`：`finish_start` 在 `reset_to_ready` 后重置 `last_stats_log`，保证启动后首个 30 s 统计窗口覆盖完整时长；`finish_start` 含注册表写与 VB-Cable 探测，未新增单测（该赋值由静态复核覆盖）。
+- `protocol/rtp/jitter.rs`：修正 `expected_packets`/`lost_estimate` 文档（差额主要对应未到达包；重复/迟到/槽满溢出/超窗溢出不抬高差额；重同步重置基准而 `stats.*` 为进程累计）；新增 6 项单测覆盖缺序号、重复包、槽满溢出、超窗溢出、重同步保留累计计数与 `pull_trim` 后占槽/总水位下降。
+- 测试：`windows/src/diag.rs` 新增 5 项（事件握手不覆盖、`reset_session_state` 复位且保留 RTP 累计接收、解码快照往返，以及 `decode_snapshot_concurrent_publish_never_tears`、`step_event_concurrent_publish_reset_never_tears` 两项多写者并发无撕裂回归）；`windows/src/session/audio.rs` 的 `[Step]` 裁剪后水位由 `jitter.rs::jb_pull_trim_lowers_occupancy_and_total_water` 在协议层验证（完整 `DecodeCtx` 阶跃路径需 1.5 s 确认窗口且 `StepAbsorber` 状态私有，未单独驱动）。
+- 文档同步：`docs/LATENCY_CALIBRATION.md` 示例行改为 `解码+声卡` 并说明 `[Step]` 口径；`docs/PROTOCOL_V3_RTP.md` §7.10.2 同步 Windows 接入点的事件握手/总水位口径；`docs/ARCHITECTURE.md` 同步日志水位分解标签；`docs/BUGFIX.md` 追加审计表第 3 行。
+- 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets`（0 警告）；`cargo test --offline` 通过（182 单测 + 2 集成，0 失败）；`protocol` `cargo fmt --check`（退出码 0）、`cargo clippy --offline --all-targets`（0 警告）、`cargo test --offline` 通过（132 单测，0 失败）。未做真机/实跑 GUI 验证。
+
 ### 2027-01-02 · Windows 端逐文件审计（hires）
 
 - `windows/src/hires.rs`：`wait_until` 在 `checked_duration_since` 后增加 `remaining.is_zero()` 分支，`deadline == now` 时立即返回，不再多武装一次定时器；`SetWaitableTimerEx` 成功返回后立即复查 `Instant::now() >= deadline`，命中则直接返回该时刻，避免算完剩余时长到武装之间被抢占时负 due 相对武装时刻把抢占延迟叠加到截止时间之后（武装失败回退分支不变）；SAFETY 注释旧参数名 `ptimerstate` 更正为 `lpDueTime`（局部 `due`）。
@@ -140,7 +151,7 @@
 
 ### Windows 接收端 / 控制面 / 发现 / 防火墙
 
-- 解码：`decode/conceal/decode_fec` 输出只给 480 样本；调用前校验帧样本数恰 480（拒绝 2.5/5/20/40 ms）；`ring_ms`/`pipe_ms` 改用 `frames_to_ms_ceil` 向上取整；`WaterSnapshot` 在 `jb.pull` 前同一时刻取快照；设备延迟改“写入后”口径（`buffered_before + need_frames + stream_latency`），`audible = played_after - device_latency_post`，`LATENCY_MS = now - arrival(audible_ts)` 不再叠加 `DEVICE_LATENCY_MS`，无采样时跳过 `LATENCY_MS` 更新保持旧值；设备时钟采样 seqlock 成对发布；FEC 前瞻/trim 解码移出 jitter 锁，trim 解码失败补 `conceal`；`Pull::Wait` 兜底轮询 4→20 ms；`underrun` 仅活跃播放时累计；`FEC_FRAMES` 仅统计真实 LBRR 且解码成功、上一包非 CELT-only 的帧；`decode` 失败、`decode_fec` 失败或 PLC 之后上一包模式记为未知，保守不计 FEC，直到下一次成功解码恢复。
+- 解码：`decode/conceal/decode_fec` 输出只给 480 样本；调用前校验帧样本数恰 480（拒绝 2.5/5/20/40 ms）；`ring_ms`/`pipe_ms` 改用 `frames_to_ms_ceil` 向上取整；`WaterSnapshot` 在 `jb.pull` 前同一时刻取快照；设备延迟改“写入后”口径（`buffered_before + need_frames + stream_latency`），`audible = played_after - device_latency_post`，`LATENCY_MS = now - arrival(audible_ts)` 不再叠加声卡延迟，无采样时跳过 `LATENCY_MS` 更新保持旧值；设备时钟采样 seqlock 成对发布；FEC 前瞻/trim 解码移出 jitter 锁，trim 解码失败补 `conceal`；`Pull::Wait` 兜底轮询 4→20 ms；`underrun` 仅活跃播放时累计；`FEC_FRAMES` 仅统计真实 LBRR 且解码成功、上一包非 CELT-only 的帧；`decode` 失败、`decode_fec` 失败或 PLC 之后上一包模式记为未知，保守不计 FEC，直到下一次成功解码恢复。
 - 发送：`next_slot_after_send` 仅当发送完成跨过整周期（`completed > slot + gap`）才重锚，否则保持 10 ms 网格；`PendingDiscontinuities` 按帧边界兑现 `DATA_DISCONTINUITY`（静音段同样记录）；`LoopbackCapture` 在 `SetEventHandle` 失败时用无 `EVENTCALLBACK` flags 重建 client；采集侧 `endpoint_switch_detected`/连续读错不重置 `last_frame_at`；`ReverseSender::stop` 2.5 s 有界等待后分离、`Drop` 仅置取消标志不 join；`RestartQueue` 合并最新重启请求并以 `generation/restart_epoch` 丢弃过期任务，仅 `worker_active` 为真时 `pending` 才算在途，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 识别并重新调度；`stop_before_generation` 区分新会话；CONNECT 参数变更限流（突发 4、稳定 2/s，超限整包丢弃），不变保活不限流；非单播/端口 0 源拒绝，反向目标由同一单播源派生。
 - 发现：移除 Windows 周期 `DISCOVER_REPLY` 广播线程，仅保留 44043 常驻监听单播应答；处理顺序改为源校验→控制头→请求校验→running/Busy→按源令牌（1024 项/TTL 5 s/表满淘汰最旧，去 30 s 周期清理）→全进程 64 次/秒上限；Android 校验回复源端口 44043 与设备 ID 非零；底栏 `footer.broadcasting` 改名 `footer.discoverable`（可被发现）。
 - 接收循环：主/发现 UDP 接收缓冲 65535；`classify_udp_recv_error`（EMSGSIZE/中断不睡、CONNRESET 10 ms、其它 50 ms）；500 ms `StatusUpdate` 覆盖所有路径，仅 accepted/reset RTP 唤醒解码线程，无包推 0 码率/当前电平。
@@ -448,7 +459,7 @@
 - `protocol/rtp.rs` 新增 `expected_packets()` / `lost_estimate()`：序号跨度 − 成功入槽数，
   每次重同步重置基准（新增回归测试 `jb_lost_estimate_counts_sequence_holes`）。
 - Windows `[RTP]` 行新增 `丢包≈lost/expected（x%）`；分子含“没到达”与“到达但未入槽”（迟到/溢出/重复，各自计数在旁边），
-  这样才谈得上按丢包率调水位/开 FEC。
+  这样才谈得上按丢包率调水位/开 FEC。（2027-01-02 校正：该描述与实现不符——按现行实现，迟到/重复/溢出不抬高该差额，差额主要对应未到达包，详见 [BUGFIX.md](BUGFIX.md) 2027-01-02 第 3 行）
 - `[Reverse]` 行旁新增一条条件告警：本地丢样/编码超限非 0 才打印（此前埋在 30 s 汇总行末尾等于看不见）。
 - Android 反向卡片新增「抖动缓冲」一行：`迟到 · 溢出 · PLC(峰值) · 重同步`，每秒刷新，反向停止时清空。
 

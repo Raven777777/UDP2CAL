@@ -942,7 +942,7 @@ jb.contiguous_ms   = 从 next_ts 起连续可解码的帧 × 10
 | `ring_ms >= DECODE_LIMIT_MS` | 解码缓冲到上限 → 暂停生产 |
 | `occupancy_ms + pipe_ms` | 阶跃吸收的积压判据 |
 
-`device_latency_ms` 由 Windows 音频回调按**写入后**口径发布：`buffered_before + 本回调 need_frames + stream_latency`（等价于 cpal `playback − callback` 再加本批时长；`stream_latency` 为回调事件延迟）。这样 `played_after − device_latency_post` 正好等于回调开始时的可听位置，且 `ring + device_latency` 在“数据从环搬进驱动”这一步守恒。没有新的采样时**跳过本次估算**、保持上一次 `LATENCY_MS` 值（不伪造 0），`DEVICE_LATENCY_MS` 每轮仍按当前值发布。Android 没有等价的独立 PCM 环，`ring_ms` 用 `written − playbackHead`，设备延迟按 0 处理，避免同一段缓冲被计算两次。
+`device_latency_ms` 由 Windows 音频回调按**写入后**口径发布：`buffered_before + 本回调 need_frames + stream_latency`（等价于 cpal `playback − callback` 再加本批时长；`stream_latency` 为回调事件延迟）。这样 `played_after − device_latency_post` 正好等于回调开始时的可听位置，且 `ring + device_latency` 在“数据从环搬进驱动”这一步守恒。没有新的采样时**跳过本次估算**、保持上一次 `LATENCY_MS` 值（不伪造 0），声卡延迟（`DecodeSnapshot::device_ms`）每轮仍按当前值发布。Android 没有等价的独立 PCM 环，`ring_ms` 用 `written − playbackHead`，设备延迟按 0 处理，避免同一段缓冲被计算两次。
 
 **欠载（`underrun`）与 FEC 统计口径**：
 - `underrun` 只在解码线程处于**活跃播放**（`playback_active`，即已进入 PLAYING 且正在出声）时累计；空闲、预缓冲或停止期间音频回调补静音不计入。
@@ -1120,7 +1120,7 @@ PLC/解码器状态自然覆盖，听感成本低于在实时路径引入 WSOLA 
 
 **接入点**（两端都在拉取之前判定，日志前缀 `[Step]`）：
 
-- Windows：`windows/src/session/audio.rs` 解码循环，`jb.pull` 之前；`[Latency]` 行的 `阶跃裁剪 N 帧` 是累计消费帧数（每 30 s 一条）。
+- Windows：`windows/src/session/audio.rs` 解码循环，`jb.pull` 之前；事件经 `diag::StepEvent` 交给 UI 线程输出 `[Step]`（未读事件存在时不覆盖；限额分支仅在无未读事件时消费 `take_limited_log()` 节流令牌），水位口径为占槽总水位（`occupancy_ms + pipe_ms`），裁剪后值在裁剪循环结束、`jb.pull` 之前计算；`[Latency]` 行的 `阶跃裁剪 N 帧` 是累计消费帧数（每 30 s 一条）。
 - Android：`android/.../service/ReverseLink.kt` 的 `reversePlayLoop`，`jitter.pull` 之前，
   在 `linkLock` 内。
 

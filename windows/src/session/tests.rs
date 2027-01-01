@@ -217,6 +217,9 @@ fn reverse_restart_is_immediate_when_stale_but_dead_retries_are_limited() {
 
 #[test]
 fn ui_stop_does_not_wait_for_the_restart_lock() {
+    let _guard = crate::diag::DIAG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // 回归：restart 持锁同步 join 旧线程时（驱动挂起可达数秒），UI 停止
     // 若阻塞等锁会整窗冻结。它必须只抬高停止阈值后立即返回。
     let session = Session::for_test();
@@ -250,6 +253,9 @@ fn ui_stop_does_not_wait_for_the_restart_lock() {
 
 #[test]
 fn session_reset_clears_binding_and_bumps_jitter_epoch() {
+    let _guard = crate::diag::DIAG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let session = Session::for_test();
     let src: SocketAddr = "192.0.2.10:50000".parse().unwrap();
     let now = Instant::now();
@@ -644,7 +650,12 @@ async fn assert_no_ack(client: &tokio::net::UdpSocket, ctx: &str) {
 }
 
 #[tokio::test]
+// 全局诊断状态隔离：整测试持有锁，与并发读写 diag 全局量的持锁测试互斥
+#[allow(clippy::await_holding_lock)]
 async fn handle_control_ready_binds_valid_connect_and_acks() {
+    let _guard = crate::diag::DIAG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let session = Session::for_test();
     session.set_running(true);
     let server = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
@@ -814,7 +825,12 @@ async fn handle_control_keepalive_refreshes_last_connect_without_restart() {
 }
 
 #[tokio::test]
+// 全局诊断状态隔离：整测试持有锁，与并发读写 diag 全局量的持锁测试互斥
+#[allow(clippy::await_holding_lock)]
 async fn handle_control_forward_ssrc_change_resets_timeline_and_rotates_reverse_ssrc() {
+    let _guard = crate::diag::DIAG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let peer_id = [7u8; protocol::DEVICE_ID_SIZE];
     let server = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
     let client = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
@@ -911,6 +927,9 @@ async fn handle_control_same_forward_ssrc_with_reverse_port_zero_stops_reverse()
 
 #[test]
 fn peer_timeout_releases_binding_stops_reverse_and_clears_retry_state() {
+    let _guard = crate::diag::DIAG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let session = Session::for_test();
     let src: SocketAddr = "192.0.2.10:50000".parse().unwrap();
     let now = Instant::now();

@@ -978,6 +978,9 @@ impl AppState {
 
         self.session.set_running(true);
         self.session.reset_to_ready();
+        // 让启动后的第一个 30 s 统计窗口覆盖完整时长：沿用旧会话的
+        // `last_stats_log` 会让首条日志在 0.5 s 时以“30s”名义打印。
+        self.last_stats_log = Instant::now();
         self.is_running = true;
         self.reset_connection_stats();
 

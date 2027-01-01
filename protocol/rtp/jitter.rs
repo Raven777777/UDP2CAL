@@ -299,7 +299,7 @@ impl JitterBuffer {
         self.next_seq
     }
 
-    /// 期望包数（自上次重同步/复位起）：发送端序号跨度。
+    /// 期望包数（自上次重同步/复位起）：自 `base_seq` 起的发送端序号跨度。
     ///
     /// 发送端的序号每发一个 RTP 包才 +1（RFC 3550；DTX / 发送失败不占号），
     /// 所以 `highest_seq − base_seq + 1` 就是这段时间里发送端真正发过的包数。
@@ -310,14 +310,19 @@ impl JitterBuffer {
         self.highest_seq.saturating_sub(self.base_seq) + 1
     }
 
-    /// 估计丢包数（自上次重同步/复位起）：`期望包数 − 成功入槽包数`。
+    /// 估计丢包数（自上次重同步/复位起）：`expected − (inserted − base_inserted)`。
     ///
-    /// 差额包含**没到达**的包，也包含到达了但没能入槽的包（迟到 `stats.late`、
-    /// 超窗 `stats.overflow`、重复 `stats.duplicate`）——要区分“网络真丢”与
-    /// “本地丢弃”就看那几个计数。重同步会重置基准，所以它描述的是**当前
-    /// 时间线**，不是进程生命周期。
+    /// 差额主要对应**没到达**的包；到达了但没能入槽的包不会抬高它：
+    /// * 重复包（`stats.duplicate`）与迟到包（`stats.late`）直接丢弃，
+    ///   不推进 `highest_seq`，也不增加 `inserted`；
+    /// * 槽满溢出（丢最旧非队首包 + 新包入槽）时 `inserted` 与
+    ///   `expected_packets()`（序号跨度）同增，差额不变；
+    /// * 超窗溢出（`ext_seq >= next_seq + MAX_REORDER_PACKETS`）的包既
+    ///   不推进 `highest_seq` 也不入槽，两个量同样都不变。
     ///
-    /// 分母用 [`Self::expected_packets`]；两者都为 0 时不要相除。
+    /// 重同步会重置基准，所以它描述的是**当前时间线**；旁边的 `stats.*`
+    /// 是进程累计值，不清零。分母用 [`Self::expected_packets`]；两者都为 0
+    /// 时不要相除。
     pub fn lost_estimate(&self) -> u64 {
         self.expected_packets()
             .saturating_sub(self.stats.inserted.saturating_sub(self.base_inserted))
@@ -1079,6 +1084,86 @@ mod tests {
         jb.reset();
         assert_eq!(jb.expected_packets(), 0);
         assert_eq!(jb.lost_estimate(), 0);
+    }
+
+    #[test]
+    fn jb_lost_estimate_counts_missing_sequence_number() {
+        let mut jb = JitterBuffer::new();
+        insert(&mut jb, 0, 0, true, 1);
+        insert(&mut jb, 1, 480, false, 2);
+        // 跳过 seq=2：跨度 4、入槽 3 → 丢 1
+        insert(&mut jb, 3, 1440, false, 4);
+        assert_eq!(jb.expected_packets(), 4);
+        assert_eq!(jb.lost_estimate(), 1);
+    }
+
+    #[test]
+    fn jb_lost_estimate_ignores_duplicate_packets() {
+        let mut jb = JitterBuffer::new();
+        insert(&mut jb, 0, 0, true, 1);
+        insert(&mut jb, 1, 480, false, 2);
+        let before = jb.lost_estimate();
+        assert_eq!(insert(&mut jb, 1, 480, false, 9), InsertResult::Dropped);
+        assert_eq!(jb.stats.duplicate, 1);
+        assert_eq!(jb.lost_estimate(), before, "重复包不得抬高丢包估计");
+    }
+
+    #[test]
+    fn jb_lost_estimate_ignores_slot_full_overflow() {
+        let mut jb = JitterBuffer::new();
+        // 顺序插入 66 帧：第 65 帧起槽满，触发 drop_oldest_non_next
+        for i in 0..66u16 {
+            let r = insert(&mut jb, i, 480 * i as u32, i == 0, i as u8);
+            assert_ne!(r, InsertResult::Resync);
+        }
+        assert!(jb.stats.overflow > 0, "应已触发槽满溢出");
+        assert_eq!(jb.expected_packets(), 66);
+        assert_eq!(
+            jb.lost_estimate(),
+            0,
+            "槽满丢旧+新包入槽时 inserted 与 expected 同增，不得抬高丢包估计"
+        );
+    }
+
+    #[test]
+    fn jb_lost_estimate_ignores_out_of_window_packet() {
+        let mut jb = JitterBuffer::new();
+        for i in 0..4u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8);
+        }
+        // seq 恰好落在重排窗口之外（下一包 = next_seq + 64），时间戳仍在窗口内：
+        // 走“超窗溢出”单包丢弃分支，不推进 highest_seq、不入槽。
+        let out_of_window_seq = jb.next_seq() as u16 + MAX_REORDER_PACKETS as u16;
+        assert_eq!(
+            insert(&mut jb, out_of_window_seq, 480 * 4, false, 99),
+            InsertResult::Dropped
+        );
+        assert_eq!(jb.stats.overflow, 1);
+        assert_eq!(jb.expected_packets(), 4);
+        assert_eq!(jb.lost_estimate(), 0, "超窗溢出不得抬高丢包估计");
+    }
+
+    #[test]
+    fn jb_resync_resets_loss_estimate_but_keeps_cumulative_stats() {
+        let mut jb = JitterBuffer::new();
+        for i in 0..4u16 {
+            insert(&mut jb, i, 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        // 播掉两帧，使下一个旧包被判迟到
+        assert_eq!(pull_tags(&mut jb, 0, 2), vec![1, 2]);
+        assert_eq!(insert(&mut jb, 1, 480, false, 9), InsertResult::Dropped);
+        assert_eq!(jb.stats.late, 1);
+        let late_before = jb.stats.late;
+
+        // M=1 且时间戳跳变 500 ms > RESYNC_GAP_SAMPLES：重同步重置基准
+        let resume_ts = 960 + 24_000;
+        assert_eq!(
+            insert(&mut jb, 50, resume_ts, true, 10),
+            InsertResult::Resync
+        );
+        assert_eq!(jb.expected_packets(), 1, "从新基准起算");
+        assert_eq!(jb.lost_estimate(), 0);
+        assert_eq!(jb.stats.late, late_before, "旁边的累计计数不得因重同步清零");
     }
 
     #[test]
@@ -1918,6 +2003,34 @@ mod tests {
         assert_eq!(jb.stats.plc_frames, 0);
         assert_eq!(jb.epoch, epoch);
         assert_eq!(pull_tags(&mut jb, 0, 1), vec![6]);
+    }
+
+    /// 对应 Windows `[Step]` 日志的裁剪后总水位：`pull_trim` 裁剪 N 帧后
+    /// `occupancy_ms` 下降 N×10 ms；调用方口径 `occupancy_ms + pipe_ms`
+    /// 在 pipe 不变时同步下降（裁剪后 ≤ 裁剪前），`before`/`after` 同一算法。
+    #[test]
+    fn jb_pull_trim_lowers_occupancy_and_total_water() {
+        let mut jb = JitterBuffer::new();
+        for i in 0..16u16 {
+            insert(&mut jb, 100 + i, 4800 + 480 * i as u32, i == 0, i as u8 + 1);
+        }
+        let mut buf = [0u8; OPUS_MAX_PAYLOAD];
+        assert_eq!(jb.pull(DECODE_LIMIT_MS, 0, &mut buf), Pull::Wait);
+        assert!(jb.is_playing());
+        assert_eq!(jb.pull(0, 0, &mut buf), Pull::Packet { len: 1, ts: 4800 });
+        // 模拟调用方同一时刻的 pipe（解码环 + 声卡）；裁剪前后保持不变
+        let pipe_ms = 30u32;
+        let before_total = jb.occupancy_ms().saturating_add(pipe_ms);
+        let trim_frames = 4u32;
+        for _ in 0..trim_frames {
+            assert!(matches!(jb.pull_trim(&mut buf), Pull::Packet { .. }));
+        }
+        let after_total = jb.occupancy_ms().saturating_add(pipe_ms);
+        assert_eq!(
+            jb.occupancy_ms(),
+            before_total - pipe_ms - trim_frames * FRAME_MS
+        );
+        assert!(after_total <= before_total);
     }
 
     #[test]
