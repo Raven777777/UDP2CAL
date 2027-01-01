@@ -7,6 +7,17 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-02 · Windows 端逐文件审计（session/audio）
+
+- `windows/src/session/audio.rs`：FEC 前瞻移入 `pull_and_trim` 的 jitter 锁内，与 `pull` 同一快照完成——`Pull::Plc` 且 `fec_peek_allowed` 为真时在锁内用 `self.payload` 执行 `peek_current`（`Plc` 路径 `pull` 不写 `out`，不覆盖 `payload`），前瞻长度随 `PullOutcome.fec_peek_len` 带出；`write_pull` 不再二次加锁 `session.jitter()`，锁外只做 `decode_fec`/PLC，避免锁外窗口内网络线程 rebase/reset 后把新时间线包当作旧时间线 LBRR 解码，同时省去每次 FEC 的第二次加锁。
+- `windows/src/session/audio.rs`：`rebuild_output_if_failed` 在旧流回收（`Drop` 最多阻塞 2.5 s）之后、触碰共享状态之前再次复核音频代次：先 `mem::replace` 取出旧流并 `drop`，复核通过才 `set_playback_active(false)`/`jitter().reset()`/更新 `device_rate`/`reset_estimators(true)`/写 Ready/打“已重建”日志；过期直接返回 false（新流随 `DecodeCtx` drop 释放）。`None` 失败分支在失败日志与 `DeviceFailed` 状态写入前同样复核代次，过期不打误导性“重建失败”日志也不写状态。
+- `windows/src/session/audio.rs`：空闲与 epoch 边界清理 RMS 统计窗口——`handle_idle` 首次进入空闲时清 `rms_sum`/`rms_count`/`last_stats`（与 `AUDIO_LEVEL_DB=-60 dB` 一致），`reset_on_epoch_change` 检测到 epoch 变化时同步清理（与 `reset_estimators` 分层：后者只清漂移/接缝/欠载），新会话/恢复首窗不再发布上一段播放的电平。
+- `windows/src/session/audio.rs`：空闲等待改为函数内循环 `park_timeout(50 ms)`，仅当 `session.running()` 为真或音频代次过期才 break；音频回调每批 `unpark()` 不再把空闲解码线程驱动成 ~100 Hz 空转。一次性清理仅在首次进入（`!self.idle`）执行。
+- `windows/src/session/audio.rs`：`reset_on_epoch_change` 清理顺序与 `handle_idle` 一致——先 `set_playback_active(false)` 关闭欠载计数门控，再 `flush()` 冲刷环并重置统计窗口。
+- `windows/src/session/audio.rs`：裁剪 tick 的 `audible_ts` 改用裁剪循环结束之后、本次 `jb.pull` 之前的播放头（被裁帧已推进时间线但 PCM 被丢弃，不作为可听点），避免 `arrival_of` 指到更早帧造成 `LATENCY_MS` 瞬时高估；`water_snapshot` 仍在裁剪前同一时刻生成，水位守恒不变。
+- 测试：`session/audio.rs` 新增 6 项单测——`pull_and_trim_peeks_fec_payload_within_jitter_lock`（中段洞 PLC 在锁内前瞻到 ts=1440 下一包 `Some(5)` 且 `payload` 为下一包负载、peek 不消费）、`entering_idle_clears_rms_window_and_playback_gate`、`handle_idle_ignores_unparks_and_timeout_until_running_changes`（跨越 50 ms 超时轮询仍不提前返回）、`handle_idle_wakes_promptly_when_running_changes`、`epoch_change_clears_rms_window_and_playback_gate`（含 `playback_active` 复位与新旧窗口电平）、`trim_uses_post_trim_playhead_for_audible_ts`（构造 12 帧裁剪并验证到达记录指向裁剪后播放头）。
+- 文档同步：`docs/LATENCY_CALIBRATION.md` 修正 `water_ms = jb.water_ms() + pipe_ms`（`pipe_ms` 为 ring+dev 向上取整）与 `LATENCY_MS`/`device_ms` 实际口径（`LATENCY_MS` 仅在 `arrival_of(audible_ts)` 查不到时跳过，`device_ms` 每轮发布 `aw.device_latency_ms()`）；`docs/ARCHITECTURE.md` 同步水位公式、FEC 锁内前瞻、空闲等待、重建代次复核、RMS 清理与裁剪播放头语义；`docs/FEATURES.md` 同步 FEC 锁内快照说明；`docs/BUGFIX.md` 追加审计表第 16 行并更新验证数字。
+
 ### 2027-01-02 · Windows 端逐文件审计（session）
 
 - `windows/src/session/mod.rs`：反向重启 worker 隔离单次处理 panic——`reverse_restart_worker` 对 `restart_reverse_sender(req)` 使用 `std::panic::catch_unwind(std::panic::AssertUnwindSafe(...))`，`Err(_)` 时记录 `[Reverse] 重启处理异常，恢复队列状态` 并按 `RestartOutcome::Stale` 走统一收尾（清 `active`、递增 `restart_epoch`、循环继续/退出），`worker_active` 与 `active` 正确归零、后续重启/保活可再调度；所有锁统一 `lock().unwrap_or_else(|e| e.into_inner())`（含 `reverse_sender_alive`，不再 `.lock().ok()` 丢弃导致误报 sender_dead）。新增仅测试注入 `force_restart_worker_panic`（`restart_reverse_sender` 持 `restart` 锁后、改动槽位前自清并 panic）。

@@ -910,7 +910,7 @@ ratio  = 源采样率/设备采样率 × (1 + adjust)
 **控制用的总水位**：
 
 ```text
-water_ms    = jb.water_ms() + ring_ms + device_latency_ms
+water_ms    = jb.water_ms() + pipe_ms          # Windows 接收侧（pipe_ms 见下）
 jb.water_ms = 0                                        # 未 started 或刚 reset（highest_ts < next_ts）
             = ((jb.highest_ts() − jb.next_ts()) / 480 + 1) × 10   # 上限 64 帧
 ring_ms     = ceil(环内已解码帧数 × 1000 / device_rate)
@@ -942,7 +942,7 @@ jb.contiguous_ms   = 从 next_ts 起连续可解码的帧 × 10
 | `ring_ms >= DECODE_LIMIT_MS` | 解码缓冲到上限 → 暂停生产 |
 | `occupancy_ms + pipe_ms` | 阶跃吸收的积压判据 |
 
-`device_latency_ms` 由 Windows 音频回调按**写入后**口径发布：`buffered_before + 本回调 need_frames + stream_latency`（等价于 cpal `playback − callback` 再加本批时长；`stream_latency` 为回调事件延迟）。这样 `played_after − device_latency_post` 正好等于回调开始时的可听位置，且 `ring + device_latency` 在“数据从环搬进驱动”这一步守恒。没有新的采样时**跳过本次估算**、保持上一次 `LATENCY_MS` 值（不伪造 0），声卡延迟（`DecodeSnapshot::device_ms`）每轮仍按当前值发布。Android 没有等价的独立 PCM 环，`ring_ms` 用 `written − playbackHead`，设备延迟按 0 处理，避免同一段缓冲被计算两次。
+`device_latency_ms` 由 Windows 音频回调按**写入后**口径发布：`buffered_before + 本回调 need_frames + stream_latency`（等价于 cpal `playback − callback` 再加本批时长；`stream_latency` 为回调事件延迟）。这样 `played_after − device_latency_post` 正好等于回调开始时的可听位置，且 `ring + device_latency` 在“数据从环搬进驱动”这一步守恒。Windows 总水位按 `jb.water_ms() + pipe_ms` 计算（`pipe_ms = ceil((ring_frames + device_latency_frames) × 1000 / device_rate)`，一次向上取整）；`LATENCY_MS` 仅在查到 `audible_ts` 的到达记录时更新（查不到时跳过本次估算、保持上次值，不伪造 0），声卡延迟（`DecodeSnapshot::device_ms`）每轮按 `aw.device_latency_ms()` 发布（无采样时可为 0）。Android 没有等价的独立 PCM 环，`ring_ms` 用 `written − playbackHead`，设备延迟按 0 处理，避免同一段缓冲被计算两次。
 
 **欠载（`underrun`）与 FEC 统计口径**：
 - `underrun` 只在解码线程处于**活跃播放**（`playback_active`，即已进入 PLAYING 且正在出声）时累计；空闲、预缓冲或停止期间音频回调补静音不计入。
@@ -1153,7 +1153,7 @@ cpal 输出回调（只 pop PCM、填静音、更新 played_frames）
 - PCM 环容量至少 200 ms；建议 16384 帧（约 341 ms）或按设备缓冲调整。
 - 解码线程只在环有空间时解码，且生产门控为 **`ring_ms < DECODE_LIMIT_MS`**（`frames_to_ms_ceil` 口径，`DECODE_LIMIT_MS=40` 是实际时长上界；到顶 `>= 40 ms` 就暂停生产）。水位 target 是 PI 设定值，**不是**每帧生产门控；不得无限预解码。
 - 解码输出缓冲只给一帧（480 采样/声道）；调用 `decode_float` 前先校验包帧样本数恰为 480，2.5/5/20/40 ms 等非 10 ms 帧直接拒绝，避免污染 libopus 后续状态。
-- FEC 前瞻（`peek_current`）与 trim 解码在抖动缓冲锁**外**执行（先只读拷贝负载并释放锁）；trim 解码失败补一帧 `conceal`，保持解码器时间线连续。
+- Windows 接收侧 FEC 前瞻（`peek_current`）在 `pull_and_trim` 的同一抖动缓冲锁内与 `pull` 同一快照完成（只读拷贝负载），锁外只做 Opus `decode_fec`/PLC，避免锁外二次加锁期间 rebase/reset 把新时间线包当作旧时间线 LBRR；Android 按其实现（锁外只读 peek）。trim 解码在抖动缓冲锁外执行，失败补一帧 `conceal`，保持解码器时间线连续。
 - 设备时钟采样以 seqlock（成对奇偶序号）发布，解码线程读到一致快照才喂前馈；`device_clock_sample()` 无采样时跳过本次前馈，不混入 `Instant::now()`。
 - `WaterSnapshot` 在 `jb.pull` 之前同一时刻取 `jb.water_ms()`、`ring_frames`、`dev_frames`，并用向上取整换算 ms（§7.10）。`underrun` 仅在 `playback_active` 时累计；`FEC_FRAMES` 仅统计真实携带 LBRR、解码成功且上一包非 CELT-only 的帧；`decode`/`decode_fec` 失败或 PLC 后模式置未知，保守不计 FEC 直到下一次成功解码。
 - Windows 主/发现接收缓冲为最大 UDP 数据报 65535 字节；接收错误按 `classify_udp_recv_error` 分类：`WSAEMSGSIZE`/中断不睡眠，`WSAECONNRESET` 短退避 10 ms，其它 50 ms。500 ms 周期 `StatusUpdate` 在所有路径（含超时/丢弃 RTP）末尾执行；无新包时推送 0 码率/当前电平。仅被接纳或超时 reset 的 RTP 唤醒解码线程。

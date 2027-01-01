@@ -164,7 +164,9 @@ struct PullOutcome {
     water: u32,
     arrival: Option<Instant>,
     playing: bool,
-    fec_ok: bool,
+    /// `Pull::Plc` 时已在 jitter 锁内前瞻到的下一包负载长度（已拷入
+    /// `DecodeCtx::payload`）；`None` 表示不允许前瞻或下一包未到。
+    fec_peek_len: Option<usize>,
 }
 
 /// 解码线程的长期状态与运行循环。
@@ -320,13 +322,14 @@ impl DecodeCtx {
         self.underrun_at = None;
     }
 
-    /// 未运行时复位一次状态并按 50 ms 兜底轮询；返回 true 表示本 tick 应继续。
+    /// 未运行时进入空闲等待；返回 true 表示已离开本函数，应由 `run` 顶部
+    /// 复核运行态/代次后继续。
     fn handle_idle(&mut self) -> bool {
         if self.session.running() {
             self.idle = false;
             return false;
         }
-        // 未运行：回调整批补静音不计欠载
+        // 未运行：回调整批补静音不计欠载；先关欠载计数门控再冲刷环。
         self.aw.set_playback_active(false);
         if !self.idle {
             self.idle = true;
@@ -334,11 +337,24 @@ impl DecodeCtx {
             self.reset_estimators(false);
             self.dec.reset();
             self.aw.flush();
+            // 清空 RMS 统计窗口：空闲期不发布，恢复/新会话首窗不得沿用
+            // 上一段播放的累积（与空闲电平 -60 dB 口径一致）。
+            self.rms_sum = 0.0;
+            self.rms_count = 0;
+            self.last_stats = Instant::now();
             self.last_packet_at = Instant::now();
             self.idle_feedback = false;
             AUDIO_LEVEL_DB.store((-60.0f32).to_bits(), Ordering::Relaxed);
         }
-        std::thread::park_timeout(Duration::from_millis(50));
+        // 空闲等待：只响应运行态或音频代次变化。音频回调每轮都会 unpark
+        // 解码线程，但空闲期没有生产需求——不能把 spurious unpark 当成
+        // tick 以 ~100 Hz 空转；50 ms 只是兜底轮询。
+        loop {
+            std::thread::park_timeout(Duration::from_millis(50));
+            if self.session.running() || !self.session.is_audio_gen_current(self.audio_gen) {
+                break;
+            }
+        }
         true
     }
 
@@ -379,13 +395,21 @@ impl DecodeCtx {
         match rebuilt {
             Some(a) => {
                 // 打开新流期间可能已有新代次 Start：过期则丢弃新流并退出，
-                // 不触碰共享抖动缓冲/估计器/状态（新流在 `a` 中，return 时
-                // 随局部变量 drop 释放）。
+                // 不再触碰任何共享状态（新流在 `a` 中，return 时随局部变量
+                // drop 释放）。
                 if !self.session.is_audio_gen_current(self.audio_gen) {
                     drop(a);
                     return false;
                 }
-                self.aw = a;
+                // 旧流回收（Drop 最多阻塞 2.5 s）放在共享状态修改之前；
+                // 阻塞期间可能已有新代次 Start，回收结束必须立即复核代次：
+                // 过期直接返回（self.aw 持新流，随线程退出 DecodeCtx drop
+                // 释放），不得 reset jitter/估计器、写状态或打“已重建”日志。
+                let old = std::mem::replace(&mut self.aw, a);
+                drop(old);
+                if !self.session.is_audio_gen_current(self.audio_gen) {
+                    return false;
+                }
                 self.aw.set_playback_active(false);
                 // 重建期间解码线程停止 pull，但网络线程仍在持续入包：
                 // 不清空会留下一个“旧播放头 … 最新包”之间永不闭合的空洞，
@@ -401,6 +425,11 @@ impl DecodeCtx {
                 true
             }
             None => {
+                // 失败日志与状态写入前复核代次：过期时新代次已开启，
+                // 不得写入误导性的“重建失败”日志或覆盖新代次状态。
+                if !self.session.is_audio_gen_current(self.audio_gen) {
+                    return false;
+                }
                 defer_logf!("[Audio] 输出流重建失败；请检查音频设备/服务后重新开始");
                 self.session
                     .set_audio_state_if_gen(self.audio_gen, AudioInitState::DeviceFailed);
@@ -417,9 +446,14 @@ impl DecodeCtx {
             self.last_epoch = epoch;
             self.dec.reset();
             self.reset_estimators(false);
-            self.aw.flush();
-            // 播放头被清空：重同步后的预缓冲期不计欠载
+            // 与 `handle_idle` 一致：先关欠载计数门控，再冲刷环/清零统计。
             self.aw.set_playback_active(false);
+            self.aw.flush();
+            // 清空 RMS 统计窗口：新会话首窗不得发布上一段播放的电平
+            //（`reset_estimators` 只复位漂移/接缝/欠载，不含音量统计）。
+            self.rms_sum = 0.0;
+            self.rms_count = 0;
+            self.last_stats = Instant::now();
         }
     }
 
@@ -437,13 +471,12 @@ impl DecodeCtx {
         current_ratio: f64,
     ) -> PullOutcome {
         let mut trim_count = 0usize;
-        let (pull, snap, newest_ts, arrival, trims, step_hit, playing, fec_ok) = {
+        let (pull, snap, newest_ts, arrival, trims, step_hit, playing, fec_peek_len) = {
             let mut jb = self.session.jitter();
-            // 播放头在 pull / 裁剪之前取值：它们都会推进 next_ts，
-            // 用推进后的值扣 queued_media 会把可听点算新一帧。
-            let play_ts = jb.next_ts();
             // 同一时刻快照：jb 水位取 pull 之前，与 ring/dev 配对；pull 消费的一帧
             // 随后写进环，总水位守恒（见 WaterSnapshot）。
+            // `queued_media` 在裁剪前生成：被裁帧已推进媒体时间线但 PCM 被丢弃，
+            // 不应计为在途可听量。
             let snap = water_snapshot(
                 jb.water_ms(),
                 ring_frames,
@@ -506,10 +539,20 @@ impl DecodeCtx {
                 ));
             }
 
+            // 播放头在裁剪循环之后、本次 `pull` 之前取值：被裁帧已推进时间线
+            // 但 PCM 被丢弃，不能作为可听点；`pull` 自身还要推进一帧（消费
+            // 本帧或 PLC 补洞），那才是下一个尚未入环的媒体帧。
+            let play_ts = jb.next_ts();
             let r = jb.pull(snap.ring_ms, snap.pipe_ms, &mut self.payload);
-            let fec_ok = match r {
-                protocol::rtp::Pull::Plc { ts } => fec_peek_allowed(ts, jb.next_ts()),
-                _ => false,
+            // FEC 前瞻必须与 `pull` 在同一把 jitter 锁内完成：锁外重新加锁
+            // 期间网络线程可能 rebase/reset，会把新时间线的包当作旧时间线
+            // LBRR 解码。`Plc` 路径 `pull` 不写 `out`（不覆盖 `self.payload`），
+            // `peek_current` 只读拷贝负载；锁外只剩 Opus `decode_fec`。
+            let fec_peek_len = match r {
+                protocol::rtp::Pull::Plc { ts } if fec_peek_allowed(ts, jb.next_ts()) => {
+                    jb.peek_current(&mut self.payload)
+                }
+                _ => None,
             };
             let highest = jb.highest_ts();
             let audible_ts = play_ts.saturating_sub(snap.queued_media);
@@ -521,7 +564,7 @@ impl DecodeCtx {
                 jb.stats.step_trims,
                 hit,
                 jb.is_playing(),
-                fec_ok,
+                fec_peek_len,
             )
         };
         // 锁已释放：按原播放顺序把被裁掉的帧喂给解码器推进状态
@@ -578,7 +621,7 @@ impl DecodeCtx {
             water,
             arrival,
             playing,
-            fec_ok,
+            fec_peek_len,
         }
     }
 
@@ -693,8 +736,9 @@ impl DecodeCtx {
     }
 
     /// 按 pull 结果解码/PLC/静音并写入 PCM 环；统计顺序与接缝电平由
-    /// [`PcmOut`] 统一维护。
-    fn write_pull(&mut self, pull: protocol::rtp::Pull, fec_ok: bool) {
+    /// [`PcmOut`] 统一维护。`fec_peek_len` 为 `pull_and_trim` 锁内已拷入
+    /// `self.payload` 的前瞻包长度。
+    fn write_pull(&mut self, pull: protocol::rtp::Pull, fec_peek_len: Option<usize>) {
         let mut out = PcmOut {
             aw: &mut self.aw,
             silence: &self.silence_frame,
@@ -728,15 +772,10 @@ impl DecodeCtx {
                 // in-band FEC 时 libopus 会自动退化成 PLC，故不会更差。
                 // 现实中这正好覆盖"包迟到/被 AP 攒批挤掉"的短洞：
                 // 过去每洞必 PLC（30 ms 听起来就是一下音量塌陷）。
-                // 锁外解码：peek 只读负载，拷完立刻释放 jitter 锁再 decode_fec，
-                // 避免 Opus 解码期间网络线程无法入槽。
-                let peek_len = if fec_ok {
-                    let jb = self.session.jitter();
-                    jb.peek_current(&mut self.payload)
-                } else {
-                    None
-                };
-                let (fec_n, carries_lbrr) = match peek_len {
+                // peek 已在 `pull_and_trim` 的 jitter 锁内与 `pull` 同一快照
+                // 完成（负载已拷入 `self.payload`）；锁外只做 Opus
+                // `decode_fec`/PLC，避免解码期间网络线程无法入槽。
+                let (fec_n, carries_lbrr) = match fec_peek_len {
                     Some(len) => {
                         // 上一包为 CELT-only 时 libopus 会退化为 PLC（即使本包带
                         // LBRR），由解码器按上一包模式判定是否真的可计 FEC。
@@ -841,8 +880,7 @@ impl DecodeCtx {
             self.publish_pipeline_stats(outcome.jb_water, outcome.pipe_ms, du, ff, outcome.arrival);
 
             let playing = outcome.playing;
-            let fec_ok = outcome.fec_ok;
-            self.write_pull(outcome.pull, fec_ok);
+            self.write_pull(outcome.pull, outcome.fec_peek_len);
             // 只有解码线程处于播放态时回调的欠载才计数（预缓冲/空闲为 false）
             self.aw.set_playback_active(playing);
 
@@ -941,6 +979,17 @@ mod tests {
     use super::*;
     use crate::diag::LATENCY_MS;
     use std::sync::atomic::Ordering;
+
+    fn insert_test_packet(session: &Session, seq: u16, ts: u32, payload: &[u8]) {
+        let pkt = protocol::rtp::RtpPacket {
+            marker: false,
+            seq,
+            timestamp: ts,
+            ssrc: 0x1234_5678,
+            payload,
+        };
+        let _ = session.jitter().insert(&pkt);
+    }
 
     #[test]
     fn frames_to_ms_rounds_up_so_gates_use_actual_duration() {
@@ -1063,5 +1112,231 @@ mod tests {
         let v = LATENCY_MS.load(Ordering::Relaxed);
         // 只断言下界：elapsed 依真实时钟，并行调度/抢占超过 10 ms 会让上界假失败
         assert!(v >= 50, "查到后应正常更新（应不早于 50 ms）：{v}");
+    }
+
+    #[test]
+    fn pull_and_trim_peeks_fec_payload_within_jitter_lock() {
+        let session = Session::for_test();
+        let mut ctx = DecodeCtx::for_test(session.clone());
+        {
+            let p0 = [0x11u8; 3];
+            let p1 = [0x22u8; 4];
+            let p2 = [0x33u8; 5];
+            insert_test_packet(&session, 0, 0, &p0);
+            insert_test_packet(&session, 1, 480, &p1);
+            // 缺少 ts=960 这一帧，ts=1440 是它的 LBRR 载体
+            insert_test_packet(&session, 2, 1440, &p2);
+        }
+        // 前两轮消费真实包并进入 playing，把播放头推进到 ts=960 的洞前
+        let o1 = ctx.pull_and_trim(0, 0, 1.0);
+        assert!(matches!(
+            o1.pull,
+            protocol::rtp::Pull::Packet { len: 3, .. }
+        ));
+        assert_eq!(o1.fec_peek_len, None);
+        let o2 = ctx.pull_and_trim(0, 0, 1.0);
+        assert!(matches!(
+            o2.pull,
+            protocol::rtp::Pull::Packet { len: 4, .. }
+        ));
+        assert_eq!(o2.fec_peek_len, None);
+
+        // 中段洞 PLC：pull 推进到 ts=1440，同一锁内前瞻到下一包负载
+        let o3 = ctx.pull_and_trim(0, 0, 1.0);
+        assert!(matches!(o3.pull, protocol::rtp::Pull::Plc { ts: 960 }));
+        assert_eq!(o3.fec_peek_len, Some(5), "锁内应前瞻到下一包长度");
+        assert_eq!(
+            &ctx.payload[..5],
+            &[0x33u8; 5],
+            "payload 应为下一包（ts=1440）负载"
+        );
+        // 前瞻不消费，下一轮 pull 仍能取到该真实包
+        let o4 = ctx.pull_and_trim(0, 0, 1.0);
+        assert!(matches!(
+            o4.pull,
+            protocol::rtp::Pull::Packet { len: 5, ts: 1440 }
+        ));
+        assert_eq!(o4.fec_peek_len, None);
+    }
+
+    #[test]
+    fn entering_idle_clears_rms_window_and_playback_gate() {
+        let _guard = crate::diag::DIAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = Session::for_test();
+        let mut ctx = DecodeCtx::for_test(session.clone());
+        ctx.rms_sum = 999.0;
+        ctx.rms_count = 480;
+        ctx.last_stats = Instant::now() - Duration::from_millis(500);
+        ctx.aw.set_playback_active(true);
+        AUDIO_LEVEL_DB.store(0.0f32.to_bits(), Ordering::Relaxed);
+
+        // 10 ms 后切回运行态并唤醒：避免等满 50 ms 兜底轮询
+        let main = std::thread::current();
+        let s = Arc::clone(&session);
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            s.set_running(true);
+            main.unpark();
+        });
+        let t0 = Instant::now();
+        assert!(ctx.handle_idle());
+        let elapsed = t0.elapsed();
+        waker.join().unwrap();
+
+        assert!(
+            elapsed >= Duration::from_millis(5),
+            "不得在清理后立即返回: {elapsed:?}"
+        );
+        assert!(ctx.idle);
+        assert!(!ctx.aw.playback_active(), "进入空闲必须先关欠载计数门控");
+        assert_eq!(ctx.rms_sum, 0.0);
+        assert_eq!(ctx.rms_count, 0);
+        let level = f32::from_bits(AUDIO_LEVEL_DB.load(Ordering::Relaxed));
+        assert_eq!(level, -60.0, "空闲电平应为 -60 dB");
+    }
+
+    #[test]
+    fn handle_idle_ignores_unparks_and_timeout_until_running_changes() {
+        let _guard = crate::diag::DIAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = Session::for_test();
+        let mut ctx = DecodeCtx::for_test(session.clone());
+        let main = std::thread::current();
+        let s = Arc::clone(&session);
+        let ticker = std::thread::spawn(move || {
+            // 模拟音频回调的 spurious unpark，期间跨越 50 ms 超时轮询
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(5));
+                main.unpark();
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            s.set_running(true);
+            main.unpark();
+        });
+        let t0 = Instant::now();
+        assert!(ctx.handle_idle());
+        let elapsed = t0.elapsed();
+        ticker.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "spurious unpark 或 50 ms 超时不得让空闲提前返回: {elapsed:?}"
+        );
+        assert!(session.running());
+        assert!(ctx.idle);
+    }
+
+    #[test]
+    fn handle_idle_wakes_promptly_when_running_changes() {
+        let _guard = crate::diag::DIAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = Session::for_test();
+        let mut ctx = DecodeCtx::for_test(session.clone());
+        let main = std::thread::current();
+        let s = Arc::clone(&session);
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            s.set_running(true);
+            main.unpark();
+        });
+        let t0 = Instant::now();
+        assert!(ctx.handle_idle());
+        let elapsed = t0.elapsed();
+        waker.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(45),
+            "运行态变化应即时唤醒而非等满 50 ms: {elapsed:?}"
+        );
+        // 回到 run 顶部：运行态下 handle_idle 复位标志并返回 false
+        assert!(!ctx.handle_idle());
+        assert!(!ctx.idle);
+    }
+
+    #[test]
+    fn epoch_change_clears_rms_window_and_playback_gate() {
+        let _guard = crate::diag::DIAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = Session::for_test();
+        let mut ctx = DecodeCtx::for_test(session.clone());
+        ctx.rms_sum = 0.5 * 0.5 * 480.0;
+        ctx.rms_count = 480;
+        ctx.last_stats = Instant::now() - Duration::from_millis(500);
+        ctx.aw.set_playback_active(true);
+        AUDIO_LEVEL_DB.store(123.0f32.to_bits(), Ordering::Relaxed);
+
+        // jitter reset 递增 epoch，触发新会话/重同步清理
+        session.jitter().reset();
+        ctx.reset_on_epoch_change();
+        assert_eq!(ctx.rms_sum, 0.0);
+        assert_eq!(ctx.rms_count, 0);
+        assert!(!ctx.aw.playback_active(), "epoch 切换先关欠载门控再 flush");
+
+        // 旧累积已清且窗口起点重置：不会发布旧电平
+        ctx.publish_periodic_stats();
+        assert_eq!(
+            f32::from_bits(AUDIO_LEVEL_DB.load(Ordering::Relaxed)),
+            123.0,
+            "窗口重置后不得发布旧累积电平"
+        );
+
+        // 新窗口正常累计并发布（0.5 RMS ≈ -6.02 dB）
+        ctx.rms_sum = 0.5 * 0.5 * 480.0;
+        ctx.rms_count = 480;
+        ctx.last_stats = Instant::now() - Duration::from_millis(150);
+        ctx.publish_periodic_stats();
+        let level = f32::from_bits(AUDIO_LEVEL_DB.load(Ordering::Relaxed));
+        assert!(
+            (level - (-6.02)).abs() < 0.05,
+            "新窗口电平应正常发布: {level}"
+        );
+        assert_eq!(ctx.rms_sum, 0.0);
+        assert_eq!(ctx.rms_count, 0);
+    }
+
+    #[test]
+    fn trim_uses_post_trim_playhead_for_audible_ts() {
+        // 裁剪会发布 [Step] 事件（全局诊断状态），与其他 diag 测试串行
+        let _guard = crate::diag::DIAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = Session::for_test();
+        let mut ctx = DecodeCtx::for_test(session.clone());
+        let payload = [0x11u8; 1];
+        // 30 帧 = 300 ms 总水位（目标 120 + 余量 100 以上）
+        for i in 0..=12u32 {
+            insert_test_packet(&session, i as u16, i * 480, &payload);
+        }
+        // 让后段包的到达时刻明显晚于前段（old play_ts=480 属于前段）
+        std::thread::sleep(Duration::from_millis(120));
+        for i in 13..=29u32 {
+            insert_test_packet(&session, i as u16, i * 480, &payload);
+        }
+
+        // 首轮：消费 ts=0 并进入 playing，StepAbsorber 完成基准登记
+        let o0 = ctx.pull_and_trim(0, 0, 1.0);
+        assert!(matches!(o0.pull, protocol::rtp::Pull::Packet { ts: 0, .. }));
+        // 注入“持续超额已满 1.5 s”的确认起点（decide_at 自身用过去时刻，
+        // 本次调用 elapsed 为 0 只登记 over_since 不算一次裁剪）
+        let past = Instant::now() - Duration::from_millis(3000);
+        let d = ctx.step.decide_at(300, 0, true, ctx.water_target, past);
+        assert_eq!(d, protocol::rtp::StepDecision::NONE);
+        assert_eq!(d.frames, 0);
+
+        // 第二轮：裁剪 12 帧（ts 480..5760），播放头推进到 ts=6240 再 pull
+        let o1 = ctx.pull_and_trim(0, 0, 1.0);
+        assert!(matches!(
+            o1.pull,
+            protocol::rtp::Pull::Packet { ts: 6240, len: 1 }
+        ));
+        let arrival = o1.arrival.expect("裁剪后应能查到可听帧到达记录");
+        assert!(
+            arrival.elapsed() < Duration::from_millis(80),
+            "audible_ts 应指向裁剪后的播放头（ts=6240，最近到达），而非旧 play_ts=480: {:?}",
+            arrival.elapsed()
+        );
     }
 }

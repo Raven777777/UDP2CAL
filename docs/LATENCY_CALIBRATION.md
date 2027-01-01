@@ -10,7 +10,7 @@
 
 | 量 | 含义 | 获取方式 |
 | --- | --- | --- |
-| `water_ms` | 抖动缓冲 + 解码环 + 声卡缓冲（控制口径） | `jb.water_ms() + ring_ms + device_latency_ms`（`ring_ms`/`pipe_ms` 用 `frames_to_ms_ceil` 向上取整） |
+| `water_ms` | 抖动缓冲 + 解码环 + 声卡缓冲（控制口径） | `jb.water_ms() + pipe_ms`，其中 `pipe_ms = frames_to_ms_ceil(ring_frames + dev_frames, device_rate)`（向上取整） |
 | `device_latency_ms` | 数据填进声卡缓冲到真正发声的时间 | cpal `timestamp().playback − .callback` 再加本回调 `need_frames` 的时长（**写入后**口径：`buffered_before + need_frames + stream_latency`） |
 | `total_latency` | 正在播放的那一帧“到达本机”到“出声”的时长 | `now − arrival(audible_ts)` |
 
@@ -35,11 +35,12 @@ total_latency = now − arrival(audible_ts)          # 不要再 + device_latenc
 发送端必须在采集/读取/编码/发送各段分别打点（见 `PROTOCOL_V3_RTP.md` §8.1）。
 
 `WaterSnapshot` 在 `jb.pull` 之前的同一时刻同时取 `jb.water_ms()`、`ring_frames`、`dev_frames`；
-`ring_ms`/`pipe_ms` 向上取整（`DECODE_LIMIT_MS=40`、`PLC_LEAD_MS=20` 成为实际时长上界）。
+`water_ms = jb.water_ms() + pipe_ms`，`pipe_ms = frames_to_ms_ceil(ring_frames + dev_frames, device_rate)`
+（向上取整，`DECODE_LIMIT_MS=40`、`PLC_LEAD_MS=20` 成为实际时长上界）。
 Android 没有独立的 PCM 环：`ring_ms` 取 `written − playbackHead`，`device_latency_ms`
 按 0 处理，避免重复计算；播放头读数失败时宁可打日志并保持旧值，也不要伪造 0。
-Windows 没有新的设备时钟采样时**跳过本次 `LATENCY_MS` 更新**（保持上次值，不伪造 0），
-声卡延迟（`DecodeSnapshot::device_ms`）每轮仍写。
+Windows 的 `LATENCY_MS` **仅在 `arrival_of(audible_ts)` 查不到时跳过更新**（重同步/到达记录已被覆盖时保持上次值，不伪造 0；可听点换算本身只用 `played_frames`/设备延迟，不依赖新的设备时钟采样）；
+声卡延迟（`DecodeSnapshot::device_ms`）每轮都发布 `aw.device_latency_ms()`（无采样时可为 0）。
 
 ---
 
@@ -62,7 +63,7 @@ Windows 没有新的设备时钟采样时**跳过本次 `LATENCY_MS` 更新**（
 | 设备前馈长期贴 ±20000ppm | 不是钟差（钟差不会这么大），检查时间线是否被重建 |
 | `σ` 长期很大（>200ppm）或桶数不涨 | 设备进度观测不足；前馈未发布，只剩慢 PI |
 | 反馈量长期顶满而前馈≈0 | 前馈窗口没攒够，或水位被外部因素持续推走 |
-| `声卡 0ms` | 该后端未提供时间戳/尚无有效采样；换 WASAPI 共享/独占后再看（无采样时 `LATENCY_MS` 跳过更新，不伪造 0） |
+| `声卡 0ms` | 该后端未提供时间戳/尚无有效采样（`device_ms` 每轮发布 `aw.device_latency_ms()`，无采样可为 0）；换 WASAPI 共享/独占后再看（`LATENCY_MS` 仅在 `arrival_of(audible_ts)` 查不到时跳过更新，不伪造 0） |
 | `水位` | 用 `frames_to_ms_ceil` 向上取整；`WaterSnapshot` 在 `jb.pull` 前同一时刻取三量 |
 | `阶跃裁剪` 稳态持续增长 | 目标对该环境偏低或存在持续积压，先重定目标（§5.1） |
 
@@ -84,8 +85,9 @@ WASAPI 的 `IAudioClock` 是驱动自己的采样计数，cpal 回调里的
 `played_frames` 前移同样多，二者守恒。精度通常在 1 ms 量级，日常使用就用它。
 
 验收：日志里 `声卡 N ms` 落在 10–40 ms（含共享模式引擎周期；本机实测约 36–42 ms）。
-若后端无时间戳/采样不足，`LATENCY_MS` 跳过本次更新保留上次值，声卡延迟（`DecodeSnapshot::device_ms`）
-仍按当前值发布（不伪造 0）；此时应换后端或接受该误差。
+若后端无时间戳/采样不足，`DecodeSnapshot::device_ms` 每轮按 `aw.device_latency_ms()` 发布（无采样可为 0）；
+`LATENCY_MS` 仅在 `arrival_of(audible_ts)` 查不到时跳过本次更新保留上次值（重同步/记录被覆盖；不伪造 0）；
+此时应换后端或接受该误差。
 
 ### 3.2 手段 B：环回线（推荐，±2 ms）
 
@@ -122,7 +124,7 @@ WASAPI 的 `IAudioClock` 是驱动自己的采样计数，cpal 回调里的
 
 | 观测量 | 期望 | 不满足时 |
 | --- | --- | --- |
-| `device_latency_ms` | 10–40 ms（10 ms 缓冲 + 引擎/混音周期；本机共享模式实测 36–42 ms） | 无采样时 `LATENCY_MS` 跳过更新、`device_ms` 保持当前值；换后端或接受该误差 |
+| `device_latency_ms` | 10–40 ms（10 ms 缓冲 + 引擎/混音周期；本机共享模式实测 36–42 ms） | 无采样时 `device_ms` 每轮仍发布 `aw.device_latency_ms()`（可为 0），`LATENCY_MS` 仅在 `arrival_of(audible_ts)` 查不到时跳过更新（保持上次值）；换后端或接受该误差 |
 | 水位变化 Δ 与录音延迟变化 Δ 一致 | \|差\| ≤ 5 ms | 检查是否把 `played_frames` 与 `water_ms` 混用，或重复加了 `device_latency` |
 | 稳态 `total_latency` | 接收端目标 120 ms 上下；端到端另加发送/网络 | 明显超出先看水位，再看声卡缓冲 |
 | 反馈量（10 s 内） | \|Δu\| 收敛到 100 ppm 以内 | 一直顶满说明前馈没工作或目标不可达，检查 `σ`/桶数 |
