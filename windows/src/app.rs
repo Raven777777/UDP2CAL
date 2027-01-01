@@ -1075,12 +1075,26 @@ impl AppState {
             }
             Message::ToggleAutoStart(enabled) => {
                 // 写入失败必须回滚开关并告知用户，避免"开关假亮"
+                let previous = self.config.is_auto_start();
                 match self.config.set_auto_start(enabled) {
-                    Ok(()) => {
-                        if self.persist_config().is_ok() {
-                            self.clear_info_notice();
+                    Ok(()) => match self.persist_config() {
+                        Ok(()) => self.clear_info_notice(),
+                        Err(e) => {
+                            // 保存失败：Config::save 已回滚配置字段，这里把 Run 值与
+                            // 配置 auto_start 一并恢复为切换前状态，避免界面/配置与
+                            // 实际自启不一致。persist_config 写入的 Error 保留。
+                            if let Err(rollback_err) = self.config.set_auto_start(previous) {
+                                logf!(
+                                    "[Config] 自启保存失败后回滚失败（保存错误: {e}; 回滚错误: {rollback_err}）"
+                                );
+                                // 与已有 config_save_failed Error 合并展示，不覆盖。
+                                set_notice(
+                                    &mut self.notice,
+                                    Notice::raw(rollback_err, NoticeLevel::Error),
+                                );
+                            }
                         }
-                    }
+                    },
                     Err(e) => {
                         set_notice(&mut self.notice, Notice::raw(e, NoticeLevel::Error));
                     }
@@ -1314,21 +1328,23 @@ impl AppState {
                     ));
                     return Task::none();
                 }
-                // 监听地址必须是本机地址；空/非法值会让 bind 直接失败
-                let ip = self.ip_input.trim().to_string();
-                if ip.is_empty() {
+                // 监听地址必须是本机地址；空/非法值会让 bind 直接失败。
+                // 与配置加载共用 normalize_listen_ip，接受合法 IP 字面量、
+                // localhost（忽略大小写）与合法多段主机名。
+                let raw_ip = self.ip_input.trim();
+                if raw_ip.is_empty() {
                     self.notice =
                         Some(Notice::template("notice.ip_empty", NoticeLevel::Error, &[]));
                     return Task::none();
                 }
-                if ip.parse::<std::net::IpAddr>().is_err() && ip != "localhost" {
+                let Some(ip) = config::normalize_listen_ip(raw_ip) else {
                     self.notice = Some(Notice::template(
                         "notice.ip_invalid",
                         NoticeLevel::Error,
-                        &[("ip", ip.clone())],
+                        &[("ip", raw_ip.to_string())],
                     ));
                     return Task::none();
-                }
+                };
 
                 // 端口变化必须先落实防火墙规则，再提交配置/启动监听。
                 // netsh/COM 放到后台线程执行，避免普通权限/规则不匹配时

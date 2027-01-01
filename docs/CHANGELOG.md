@@ -7,6 +7,19 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-02 · Windows 端逐文件审计（config）
+
+- `windows/src/config.rs`：`set_auto_start` 抽出 `apply_auto_start_transaction`/`apply_auto_start_keys`（可注入配置写入函数），Run 值与配置键 `auto_start` 作为同一事务写入：开启先写 Run 再写配置 1、关闭先删 Run 再写配置 0，任一失败按 `get_raw_value` 快照恢复 Run 与配置旧值（原先缺失则删除），回滚失败仅记日志；内存 `self.auto_start` 仅两项都成功后更新；保留 `error.auto_start_open`/`error.exe_path`/`error.auto_start_write`/`error.auto_start_delete` 本地化错误映射（exe 路径在任何写入前取得）；`create_subkey` 语义不变。
+- `windows/src/config.rs`：新增并导出 `pub(crate) fn normalize_listen_ip`（trim；空/非法返回 `None`；合法 IPv4/IPv6 字面量优先且不受 40 字符限制；`localhost` 忽略大小写；≤40 字符多段 `[A-Za-z0-9-]` 主机名且每段不以 `-` 开头/结尾），`sanitize_listen_ip` 改为 `normalize_listen_ip(raw).unwrap_or_else(|| DEFAULT_LISTEN_IP.to_string())`，与启动校验共用同一口径。
+- `windows/src/config.rs`：注册表合法设备 ID 分支新增 `sync_device_id_file_if_needed(path, id, file)`，回退文件缺失或与注册表 ID 不同时 best-effort 写入 16 位 hex 回退文件（失败仅 `logf!` 告警，不影响返回 ID），同值时不重写。
+- `windows/src/i18n.rs`：新增 `pub fn normalize_code`——trim 后按内嵌语言表精确/主语言前缀匹配（忽略大小写、支持 `-`/`_`）返回规范代码，未知或空白返回空串（跟随系统）；`set_active` 行为不变（未知显式码仍回退系统再英文）。
+- `windows/src/config.rs`：抽出 `load_language_from`，`load_language` 与 `Config::load` 读到的 `language` 均经 `i18n::normalize_code` 归一（保存时 `self.language` 已是规范值）。
+- `windows/src/app.rs`：`ToggleAutoStart` 记录切换前状态 `previous`，`set_auto_start` 成功后 `persist_config` 若失败则调用 `set_auto_start(previous)` 尽力恢复 Run 值与配置 `auto_start`；回滚失败 `logf!` 记录真实错误并经 `set_notice` 追加/合并 Error（保留 `config_save_failed`）；成功路径保持 `clear_info_notice()`。启动校验改用 `config::normalize_listen_ip`，保留 `notice.ip_empty`，非法值用 `notice.ip_invalid` 提示并展示 trim 后原文。
+- `windows/lang/{en-US,zh-CN,ja-JP}.lang`：`notice.ip_invalid` 文案改为涵盖主机名（key 与 `{ip}` 占位符不变）。
+- 测试：config 新增 5 项单测（`normalize_listen_ip_matches_start_validation_cases`、`sync_device_id_file_if_needed_backfills_and_detects_write_failure`、`auto_start_transaction_writes_and_clears_run_and_config`、`auto_start_transaction_rolls_back_on_config_write_failure`、`load_language_from_normalizes_registry_value`），i18n 新增 1 项 `normalize_code_returns_canonical_code_or_empty_follow_system`；自启测试使用临时注册表子键并在 Drop 中清理，不触碰真实 `Run`/`Software\UDP2CAL`；三语占位符一致性继续由既有测试覆盖。
+- 文档同步：`docs/ARCHITECTURE.md` 配置持久化/关键状态表与多语言章节补充共享监听地址校验、自启同事务回滚、设备 ID 回填与注册表语言归一；`docs/FEATURES.md` 同步界面语言与注册表持久化说明；`docs/BUGFIX.md` 追加审计表第 6 行并更新验证数字。
+- 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets` 通过、`cargo clippy --offline --all-targets` 0 警告；`cargo test --offline` 通过（208 单测 + 2 集成，0 失败，连续 2 次一致；含新增 6 项 config/i18n 单测）。未做真机/实跑 GUI 验证；`set_auto_start` 真实注册表路径与 app 层回滚链为静态复核，事务回滚通过临时注册表键与可注入配置写入函数覆盖。
+
 ### 2027-01-02 · Windows 端逐文件审计（i18n）
 
 - `windows/src/i18n.rs`：`fill` 改为对模板单遍扫描——仅在模板上匹配 `{name}`，命中直接写入参数值且不再扫描值（值里的 `{name}` 不会被后续参数二次替换，同时去掉每参数一次全串 `replace`），未知占位符与未闭合 `{` 原样保留，保留 `debug_assert!(!missing_arg(...))`；`parse` 丢弃空 key 与空 value 条目，使运行时 `t()` 对空译文回退英文/key；新增 `#[cfg(test)] pub(crate) fn embedded_codes()` 返回内嵌语言代码供测试推导语言列表（运行时公开 API 不变）。

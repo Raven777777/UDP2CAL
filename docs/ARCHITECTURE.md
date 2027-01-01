@@ -329,9 +329,9 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 ### 配置持久化
 
 - 配置存储在注册表 `HKCU\Software\UDP2CAL`；`Config::save` 为多键事务，失败时按旧值回滚。
-- 监听 IP、端口在点击「启动」时保存；启动校验 `listen_ip` 经 `sanitize_listen_ip`：先按 IP 字面量判定（合法 IPv4/IPv6 直接接受，IPv6 文本最长 45 字符含内嵌 IPv4 形式，不受主机名长度限制）；只有**非 IP** 才套用“`localhost` 或 ≤40 字符、多段 `[A-Za-z0-9-]`（每段不以 `-` 开头/结尾）主机名”限制，非法回退 `0.0.0.0`。
+- 监听 IP、端口在点击「启动」时保存；`config.rs::normalize_listen_ip` 为加载与启动共用的校验：先按 IP 字面量判定（合法 IPv4/IPv6 直接接受，IPv6 文本最长 45 字符含内嵌 IPv4 形式，不受主机名长度限制）；只有**非 IP** 才套用“`localhost`（忽略大小写）或 ≤40 字符、多段 `[A-Za-z0-9-]`（每段不以 `-` 开头/结尾）主机名”限制。加载 `sanitize_listen_ip` 非法回退 `0.0.0.0`，启动校验空值提示 `notice.ip_empty`、非法提示 `notice.ip_invalid`（IP 或主机名）。
 - 设备 ID 首次运行时自动生成（8 字节 u64，固定按 16 位 hex 读写）。读取兼容注册表 `REG_QWORD`/`REG_DWORD`/`REG_DWORD_BIG_ENDIAN`/`REG_BINARY(8)`/`REG_SZ`/`REG_EXPAND_SZ`；通用字符串（`REG_SZ`/`REG_EXPAND_SZ`）仅 `0x` 前缀或含 `a-f`/`A-F` 的串按十六进制解析，16 位纯数字仍按十进制（兼容历史十进制 REG_SZ，避免升级后设备 ID 漂移）；类型异常/读取失败回退文件 `%LOCALAPPDATA%\UDP2CAL\device_id`（严格按 16 位无前缀 hex 解析，可带 `0x`）。
-- 开机自启开关保存到 `HKCU\...\Run` 键 + 配置键；`set_auto_start` 用 `create_subkey`（Run 键可能不存在），成功后更新内存状态。
+- 开机自启开关保存到 `HKCU\...\Run` 键 + 配置键 `auto_start`；`set_auto_start` 用 `create_subkey`（Run 键可能不存在），把 Run 值与配置值作为同一事务写入（任一失败按旧值快照回滚，内存仅在两者都成功后更新）；`ToggleAutoStart` 在随后 `persist_config` 失败时回滚 Run/配置到切换前状态并保留/合并 Error 提示。
 - 反向串流开关在停止时切换并保存到注册表，Win 重启后自动恢复
 - 接收目标水位（“预期延迟”）保存为 `water_target_ms`；0 表示未设置，回退
   `UDP2CAL_WATER_TARGET_MS` / 默认 120
@@ -494,7 +494,7 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
 | `WaterSnapshot` / `playback_active` / `device_clock_sample` | `session/audio.rs`、`audio.rs` | 同一时刻水位快照；活跃播放标志（欠载计数门控）；设备时钟采样 seqlock 成对发布 |
 | `PendingDiscontinuities` | `capture.rs` | 采集 `DATA_DISCONTINUITY` 在帧边界兑现为 `M=1`（含静音段） |
 | `LoopbackCapture` 回退 | `capture.rs` | `SetEventHandle` 失败时释放 client，以无 `EVENTCALLBACK` flags 重建走轮询 |
-| `Config` 事务/设备 ID | `config.rs` | `save` 回滚、`set_auto_start` 用 `create_subkey` 后更新内存；`DeviceIdValue` + 文件回退 `%LOCALAPPDATA%\UDP2CAL\device_id`；`sanitize_listen_ip` 先判 IP 字面量再套主机名限制；`REG_SZ` 仅 `0x`/含 `a-f` 按 hex，16 位纯数字仍十进制，回退文件严格 16 位 hex |
+| `Config` 事务/设备 ID | `config.rs` | `save` 回滚；`set_auto_start` 将 Run 值与配置 `auto_start` 同事务写入失败回滚、成功后才更新内存；`DeviceIdValue` + 文件回退 `%LOCALAPPDATA%\UDP2CAL\device_id`（注册表合法时 `sync_device_id_file_if_needed` 补齐回退文件）；`normalize_listen_ip` 供 `sanitize_listen_ip` 与 `app.rs` 启动校验共用（先判 IP 字面量再套主机名限制）；`load_language`/`Config::load` 经 `i18n::normalize_code` 归一注册表 `language`；`REG_SZ` 仅 `0x`/含 `a-f` 按 hex，16 位纯数字仍十进制，回退文件严格 16 位 hex |
 | `firewall::rule_matches` / `verify_added_rule` / `wait_bounded` | `firewall.rs` | 纯谓词校验全部规则属性（含 `remote_ports` 不限、`service` 为空）；添加后复核唯一完全匹配，失败按 COM 快照恢复旧规则；`netsh` 子进程 `NETSH_TIMEOUT=6 s` 有界轮询（25 ms），超时 kill+wait 返回 `error.firewall_timeout` |
 
 ### 关键并发与生命周期命名（Android）
@@ -538,7 +538,7 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
 
 - **Windows**：`windows/lang/*.lang`（UTF-8、`key = value`、`{name}` 占位符）由
   `build.rs` 扫描后在编译期 `include_str!` 进 exe，保持单文件分发。运行时按
-  `HKCU\Software\UDP2CAL\language`（空串 = 跟随系统）选择；托盘「语言」子菜单可即时切换。
+  `HKCU\Software\UDP2CAL\language`（空串 = 跟随系统；加载经 `i18n::normalize_code` 归一为规范语言码，未知/空白归一为空串跟随系统）选择；托盘「语言」子菜单可即时切换。
   新增语言 = 放入一个 `.lang` 文件并重新编译，无需改 Rust 代码。
 - **Android**：`res/values/`（英文默认）+ `res/values-<tag>/strings.xml`。
   `AppLocale` 通过 `attachBaseContext` 覆盖 locale（本地化 Context 按基准 Context/语言/locale 缓存），Service 侧用 `AppLocale.s()` 取词；

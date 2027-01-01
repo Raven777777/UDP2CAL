@@ -165,6 +165,21 @@ pub fn set_active(code: &str) {
         .unwrap_or(state.english);
 }
 
+/// 把配置中的语言码归一为内嵌语言的规范代码（精确或主语言前缀匹配，
+/// 忽略大小写，支持 `-`/`_` 分隔）。空白或无法识别的显式代码返回空串
+/// （= 跟随系统）。仅用于配置归一；`set_active` 的未知代码回退语义不变。
+pub fn normalize_code(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let state = read();
+    match state.find(trimmed) {
+        Some(index) => state.langs[index].code.clone(),
+        None => String::new(),
+    }
+}
+
 /// 测试用：内嵌语言代码列表（不修改全局当前语言）。
 #[cfg(test)]
 pub(crate) fn embedded_codes() -> Vec<&'static str> {
@@ -432,6 +447,23 @@ mod tests {
                 *expected,
                 "wanted={wanted:?}"
             );
+        }
+    }
+
+    #[test]
+    fn normalize_code_returns_canonical_code_or_empty_follow_system() {
+        for (raw, expected) in [
+            (" zh-CN ", "zh-CN"),
+            ("ZH-cn", "zh-CN"),
+            ("zh_CN", "zh-CN"),
+            ("zh-TW", "zh-CN"),
+            ("ja", "ja-JP"),
+            ("en-GB", "en-US"),
+            ("fr-FR", ""),
+            ("  ", ""),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_code(raw), expected, "raw={raw:?}");
         }
     }
 

@@ -71,22 +71,24 @@ const DEFAULT_LISTEN_IP: &str = "0.0.0.0";
 /// 主机名形式监听地址的最大长度：注册表是外部输入，超长垃圾串不得原样进 UI/绑定。
 const MAX_LISTEN_HOST_LEN: usize = 40;
 
-/// 收紧注册表 `listen_ip`：只接受合法 IPv4/IPv6 字面量、`localhost`（与
-/// `app.rs` 启动校验一致），或 ≤ 40 字符、每段仅 `[A-Za-z0-9-]` 且不以 `-`
-/// 开头/结尾的多段主机名；其余拒绝并归一为默认 `0.0.0.0`。
+/// 校验并规范化监听地址：合法 IPv4/IPv6 字面量、`localhost`（忽略大小写）
+/// 或 ≤ 40 字符、每段仅 `[A-Za-z0-9-]` 且不以 `-` 开头/结尾的多段主机名；
+/// 不合法（含空串）返回 `None`。`app.rs` 启动校验与 [`sanitize_listen_ip`]
+/// 共用本函数，避免加载与启动口径不一致。
 ///
+/// 返回 trim 后的输入原样（IP 字面量与主机名均保留用户输入的大小写）。
 /// IP 字面量必须先于长度限制判定：合法 IPv6 文本最长 45 字符（如带内嵌
 /// IPv4 的全长地址），先按 40 字符截断会把合法地址误判为垃圾并回退默认值。
-fn sanitize_listen_ip(raw: &str) -> String {
+pub(crate) fn normalize_listen_ip(raw: &str) -> Option<String> {
     let ip = raw.trim();
     if ip.is_empty() {
-        return DEFAULT_LISTEN_IP.to_string();
+        return None;
     }
     if ip.parse::<std::net::IpAddr>().is_ok() {
-        return ip.to_string();
+        return Some(ip.to_string());
     }
     if ip.len() > MAX_LISTEN_HOST_LEN {
-        return DEFAULT_LISTEN_IP.to_string();
+        return None;
     }
     let is_localhost = ip.eq_ignore_ascii_case("localhost");
     let labels_ok = ip.split('.').all(|label| {
@@ -98,13 +100,18 @@ fn sanitize_listen_ip(raw: &str) -> String {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     });
-    // 单标签任意主机名（如 18 个 W）会被界面地址栏截断成过宽文本，且
-    // app.rs 也只认 localhost 或 IP 字面量；主机名仅接受多段 FQDN 形式。
+    // 单标签任意主机名（如 18 个 W）会被界面地址栏截断成过宽文本；
+    // 主机名仅接受多段 FQDN 形式（localhost 例外）。
     if is_localhost || (labels_ok && ip.contains('.')) {
-        ip.to_string()
+        Some(ip.to_string())
     } else {
-        DEFAULT_LISTEN_IP.to_string()
+        None
     }
+}
+
+/// 收紧注册表 `listen_ip`：不合法或空值归一为默认 `0.0.0.0`。
+fn sanitize_listen_ip(raw: &str) -> String {
+    normalize_listen_ip(raw).unwrap_or_else(|| DEFAULT_LISTEN_IP.to_string())
 }
 
 impl Default for Config {
@@ -276,6 +283,16 @@ fn write_device_id_file(id: u64) -> Result<(), String> {
     write_device_id_file_at(&device_id_file_path(), id)
 }
 
+/// 注册表 ID 合法时补齐回退文件：仅当回退文件缺失或与注册表 ID 不同才写入。
+/// 返回 `true` 表示确实写入了文件，`false` 表示已一致无需重写。
+fn sync_device_id_file_if_needed(path: &Path, id: u64, file: Option<u64>) -> Result<bool, String> {
+    if file == Some(id) {
+        return Ok(false);
+    }
+    write_device_id_file_at(path, id)?;
+    Ok(true)
+}
+
 fn persist_device_id_registry(id: u64) -> Result<(), String> {
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(REG_PATH)
@@ -323,7 +340,14 @@ fn resolve_device_id(reg: DeviceIdValue) -> u64 {
         let file = read_device_id_file();
         let (id, source) = choose_device_id(reg, file, generate_device_id_value);
         match source {
-            DeviceIdSource::Registry => id,
+            DeviceIdSource::Registry => {
+                // 升级用户或旧版本可能没有回退文件：补齐它，注册表读数一旦异常
+                // 仍可恢复原 ID。失败不影响本次返回的合法注册表 ID。
+                if let Err(e) = sync_device_id_file_if_needed(&device_id_file_path(), id, file) {
+                    logf!("[Config] 同步设备 ID 回退文件失败: {e}");
+                }
+                id
+            }
             DeviceIdSource::File => {
                 // 曾因注册表写入失败落到文件：本次尝试写回，成功后后续启动直接读注册表
                 if let Err(e) = persist_device_id_registry(id) {
@@ -344,12 +368,17 @@ fn resolve_device_id(reg: DeviceIdValue) -> u64 {
     })
 }
 
+/// 从配置键读取并规范化界面语言（未知/空白归一为空串 = 跟随系统）。
+fn load_language_from(key: &RegKey) -> String {
+    i18n::normalize_code(&get_string(key, "language", ""))
+}
+
 /// 只读取界面语言：单实例提示发生在完整配置加载之前，避免第二实例
 /// 触发设备 ID 生成/写入。
 pub fn load_language() -> String {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(REG_PATH, KEY_READ)
-        .map(|key| get_string(&key, "language", ""))
+        .map(|key| load_language_from(&key))
         .unwrap_or_default()
 }
 
@@ -397,7 +426,7 @@ impl Config {
             device_id: resolve_device_id(stored_id),
             reverse_enabled: get_dword(&path, "reverse_enabled", 0),
             water_target_ms: sanitize_water_target(get_dword(&path, "water_target_ms", 0)),
-            language: get_string(&path, "language", ""),
+            language: load_language_from(&path),
         }
     }
 
@@ -430,33 +459,122 @@ impl Config {
         }
     }
 
-    /// 写入/删除开机自启项。
+    /// 写入/删除开机自启项（`HKCU\...\Run` 与配置键 `auto_start` 同事务）。
+    /// 任一写入失败都会把已写项回滚到旧值；内存状态仅两者都成功后更新。
     /// 返回 Err 表示注册表写入失败（调用方必须据此回滚 UI 开关）。
     pub fn set_auto_start(&mut self, enable: bool) -> Result<(), String> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         // 必须用 create_subkey：Run 键可能不存在（新用户配置/被精简系统移除），
-        // 只 open 会让首次开启自启永远失败。内存状态只在注册表操作成功后更新，
-        // 失败时保持与注册表一致。
+        // 只 open 会让首次开启自启永远失败。
         let (run_key, _) = hkcu
             .create_subkey(RUN_KEY_PATH)
             .map_err(|e| i18n::tf("error.auto_start_open", &[("err", &e)]))?;
-
-        if enable {
-            let exe =
-                std::env::current_exe().map_err(|e| i18n::tf("error.exe_path", &[("err", &e)]))?;
-            run_key
-                .set_value(RUN_VALUE, &auto_start_command(&exe))
-                .map_err(|e| i18n::tf("error.auto_start_write", &[("err", &e)]))?;
-            self.auto_start = 1;
+        // exe 路径必须在任何写入前取得，失败时注册表保持原状。
+        let exe = if enable {
+            Some(std::env::current_exe().map_err(|e| i18n::tf("error.exe_path", &[("err", &e)]))?)
         } else {
-            match run_key.delete_value(RUN_VALUE) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(i18n::tf("error.auto_start_delete", &[("err", &e)])),
-            }
-            self.auto_start = 0;
-        }
+            None
+        };
+        let (cfg_key, _) = hkcu
+            .create_subkey(REG_PATH)
+            .map_err(|e| i18n::tf("error.auto_start_open", &[("err", &e)]))?;
+        self.apply_auto_start_keys(&run_key, &cfg_key, enable, exe.as_deref(), |key, value| {
+            key.set_value("auto_start", &value)
+        })
+    }
+
+    /// 可测试版本：接收已打开的 Run/配置键与可注入的配置值写入函数。
+    /// 仅当 Run 键与配置值都写入成功后才更新内存 `self.auto_start`。
+    fn apply_auto_start_keys(
+        &mut self,
+        run_key: &RegKey,
+        cfg_key: &RegKey,
+        enable: bool,
+        exe: Option<&Path>,
+        write_cfg: impl FnOnce(&RegKey, u32) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        apply_auto_start_transaction(run_key, cfg_key, enable, exe, write_cfg)
+            .map_err(|err| err.localized_message())?;
+        self.auto_start = if enable { 1 } else { 0 };
         Ok(())
+    }
+}
+
+/// 自启事务错误：保留底层 io 错误与现有本地化文案的映射关系。
+#[derive(Debug)]
+enum AutoStartError {
+    ExePath(std::io::Error),
+    RunWrite(std::io::Error),
+    RunDelete(std::io::Error),
+    ConfigWrite(std::io::Error),
+}
+
+impl AutoStartError {
+    fn localized_message(&self) -> String {
+        match self {
+            Self::ExePath(e) => i18n::tf("error.exe_path", &[("err", e)]),
+            Self::RunWrite(e) | Self::ConfigWrite(e) => {
+                i18n::tf("error.auto_start_write", &[("err", e)])
+            }
+            Self::RunDelete(e) => i18n::tf("error.auto_start_delete", &[("err", e)]),
+        }
+    }
+}
+
+/// 同一事务写 Run 值与配置键 `auto_start`：
+/// - 开启：先写 Run 值，再写配置 1；任一失败按快照回滚两项。
+/// - 关闭：先删 Run 值，再写配置 0；配置写失败恢复 Run 旧值与配置旧值。
+fn apply_auto_start_transaction(
+    run_key: &RegKey,
+    cfg_key: &RegKey,
+    enable: bool,
+    exe: Option<&Path>,
+    write_cfg: impl FnOnce(&RegKey, u32) -> std::io::Result<()>,
+) -> Result<(), AutoStartError> {
+    let old_run = run_key.get_raw_value(RUN_VALUE).ok();
+    let old_cfg = cfg_key.get_raw_value("auto_start").ok();
+    if enable {
+        let Some(exe) = exe else {
+            return Err(AutoStartError::ExePath(std::io::Error::other(
+                "缺少可执行文件路径",
+            )));
+        };
+        run_key
+            .set_value(RUN_VALUE, &auto_start_command(exe))
+            .map_err(AutoStartError::RunWrite)?;
+        if let Err(e) = write_cfg(cfg_key, 1) {
+            logf!("[Config] 自启配置值写入失败（{e}），回滚 Run 与配置值");
+            restore_registry_value(run_key, RUN_VALUE, old_run.as_ref());
+            restore_registry_value(cfg_key, "auto_start", old_cfg.as_ref());
+            return Err(AutoStartError::ConfigWrite(e));
+        }
+    } else {
+        match run_key.delete_value(RUN_VALUE) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(AutoStartError::RunDelete(e)),
+        }
+        if let Err(e) = write_cfg(cfg_key, 0) {
+            logf!("[Config] 自启配置值写入失败（{e}），回滚 Run 与配置值");
+            restore_registry_value(run_key, RUN_VALUE, old_run.as_ref());
+            restore_registry_value(cfg_key, "auto_start", old_cfg.as_ref());
+            return Err(AutoStartError::ConfigWrite(e));
+        }
+    }
+    Ok(())
+}
+
+/// 尽力恢复注册表值的旧快照（原先不存在则删除）；回滚自身失败只记日志。
+fn restore_registry_value(key: &RegKey, name: &str, old: Option<&RegValue<'static>>) {
+    let result = match old {
+        Some(value) => key.set_raw_value(name, value),
+        None => match key.delete_value(name) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    if let Err(e) = result {
+        logf!("[Config] 回滚注册表值 {name} 失败: {e}");
     }
 }
 
@@ -850,5 +968,278 @@ mod tests {
         })
         .unwrap();
         assert_eq!(key.get_value::<u32, _>("keep").unwrap(), 11);
+    }
+
+    #[test]
+    fn normalize_listen_ip_matches_start_validation_cases() {
+        let host40 = format!("{}.{}", "a".repeat(20), "b".repeat(19));
+        let ipv6_45 = "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255";
+        assert_eq!(host40.len(), 40);
+        assert_eq!(ipv6_45.len(), 45);
+        let cases: Vec<(&str, Option<&str>)> = vec![
+            (" 127.0.0.1 ", Some("127.0.0.1")),
+            ("::1", Some("::1")),
+            (ipv6_45, Some(ipv6_45)),
+            ("LOCALHOST", Some("LOCALHOST")),
+            (" my-host.example.com ", Some("my-host.example.com")),
+            (host40.as_str(), Some(host40.as_str())),
+            ("bad host", None),
+            ("singlelabel", None),
+            ("-bad.example.com", None),
+            ("a..b", None),
+            ("", None),
+            ("   ", None),
+        ];
+        for (raw, expected) in cases {
+            let normalized = normalize_listen_ip(raw);
+            assert_eq!(normalized.as_deref(), expected, "raw={raw:?}");
+            match &normalized {
+                Some(value) => assert_eq!(sanitize_listen_ip(raw), *value, "raw={raw:?}"),
+                None => assert_eq!(sanitize_listen_ip(raw), "0.0.0.0", "raw={raw:?}"),
+            }
+        }
+        // 超 40 字符主机名拒绝
+        let too_long = format!("{}.{}", "a".repeat(20), "b".repeat(20));
+        assert_eq!(normalize_listen_ip(&too_long), None);
+        assert_eq!(sanitize_listen_ip(&too_long), "0.0.0.0");
+        assert_eq!(
+            normalize_listen_ip("ffff:ffff:ffff:ffff:ffff:ffff:192.168.1.1x"),
+            None
+        );
+    }
+
+    #[test]
+    fn sync_device_id_file_if_needed_backfills_and_detects_write_failure() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "udp2cal-config-sync-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("nested").join(DEVICE_ID_FILE);
+
+        let id = 0x0123_4567_89ab_cdefu64;
+        // 回退文件缺失：写入 16 位 hex 并返回 true
+        assert_eq!(sync_device_id_file_if_needed(&path, id, None), Ok(true));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{id:016x}\n")
+        );
+        assert_eq!(read_device_id_file_at(&path), Some(id));
+
+        // 内容不同：覆盖为注册表 ID
+        let old = 0x1111_2222_3333_4444u64;
+        write_device_id_file_at(&path, old).unwrap();
+        assert_eq!(
+            sync_device_id_file_if_needed(&path, id, Some(old)),
+            Ok(true)
+        );
+        assert_eq!(read_device_id_file_at(&path), Some(id));
+
+        // 已一致：返回 false 且不触碰文件（哨兵内容保持不变）
+        std::fs::write(&path, "sentinel\n").unwrap();
+        assert_eq!(
+            sync_device_id_file_if_needed(&path, id, Some(id)),
+            Ok(false)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel\n");
+
+        // 写失败：目标路径是已存在目录 / 父路径是文件 -> Err 且不 panic
+        let blocked = dir.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(sync_device_id_file_if_needed(&blocked, id, None).is_err());
+        let parent_file = dir.join("not-a-dir");
+        std::fs::write(&parent_file, "x").unwrap();
+        assert!(
+            sync_device_id_file_if_needed(&parent_file.join(DEVICE_ID_FILE), id, None).is_err()
+        );
+    }
+
+    #[test]
+    fn auto_start_transaction_writes_and_clears_run_and_config() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        struct Cleanup(String, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+                let _ = hkcu.delete_subkey_all(&self.0);
+                let _ = hkcu.delete_subkey_all(&self.1);
+            }
+        }
+
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = format!(
+            "Software\\UDP2CAL-test-autostart-{}-{}",
+            std::process::id(),
+            n
+        );
+        let run_path = format!("{base}-run");
+        let cfg_path = format!("{base}-cfg");
+        let _cleanup = Cleanup(run_path.clone(), cfg_path.clone());
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (run_key, _) = hkcu.create_subkey(&run_path).unwrap();
+        let (cfg_key, _) = hkcu.create_subkey(&cfg_path).unwrap();
+
+        let mut config = Config::default();
+        let exe = Path::new(r"C:\Program Files\UDP2CAL\udp2cal.exe");
+        config
+            .apply_auto_start_keys(&run_key, &cfg_key, true, Some(exe), |key, value| {
+                key.set_value("auto_start", &value)
+            })
+            .unwrap();
+        assert_eq!(config.auto_start, 1);
+        assert_eq!(
+            run_key.get_value::<String, _>(RUN_VALUE).unwrap(),
+            r#""C:\Program Files\UDP2CAL\udp2cal.exe""#
+        );
+        assert_eq!(cfg_key.get_value::<u32, _>("auto_start").unwrap(), 1);
+
+        config
+            .apply_auto_start_keys(&run_key, &cfg_key, false, None, |key, value| {
+                key.set_value("auto_start", &value)
+            })
+            .unwrap();
+        assert_eq!(config.auto_start, 0);
+        let err = run_key.get_value::<String, _>(RUN_VALUE).unwrap_err();
+        assert!(
+            err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(2),
+            "关闭自启后 Run 值应删除: {err}"
+        );
+        assert_eq!(cfg_key.get_value::<u32, _>("auto_start").unwrap(), 0);
+    }
+
+    #[test]
+    fn auto_start_transaction_rolls_back_on_config_write_failure() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        struct Cleanup(String, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+                let _ = hkcu.delete_subkey_all(&self.0);
+                let _ = hkcu.delete_subkey_all(&self.1);
+            }
+        }
+
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = format!(
+            "Software\\UDP2CAL-test-autostart-fail-{}-{}",
+            std::process::id(),
+            n
+        );
+        let run_path = format!("{base}-run");
+        let cfg_path = format!("{base}-cfg");
+        let _cleanup = Cleanup(run_path.clone(), cfg_path.clone());
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (run_key, _) = hkcu.create_subkey(&run_path).unwrap();
+        let (cfg_key, _) = hkcu.create_subkey(&cfg_path).unwrap();
+        let exe = Path::new(r"C:\Program Files\UDP2CAL\udp2cal.exe");
+        let old_cmd = r#""C:\Old\udp2cal.exe""#;
+
+        // 场景 1：开启时配置值写入失败 → Run 旧值与配置旧值都恢复，内存不变
+        run_key.set_value(RUN_VALUE, &old_cmd.to_string()).unwrap();
+        cfg_key.set_value("auto_start", &0u32).unwrap();
+        let mut config = Config {
+            auto_start: 1,
+            ..Config::default()
+        };
+        let res = config.apply_auto_start_keys(&run_key, &cfg_key, true, Some(exe), |_, _| {
+            Err(std::io::Error::other("induced cfg write failure"))
+        });
+        assert!(res.is_err());
+        assert_eq!(config.auto_start, 1, "失败时内存状态不得更新");
+        assert_eq!(
+            run_key.get_value::<String, _>(RUN_VALUE).unwrap(),
+            old_cmd,
+            "Run 值必须恢复为旧值"
+        );
+        assert_eq!(cfg_key.get_value::<u32, _>("auto_start").unwrap(), 0);
+
+        // 场景 2：Run 原先不存在时，开启失败后 Run 值应恢复为缺失
+        run_key.delete_value(RUN_VALUE).unwrap();
+        cfg_key.set_value("auto_start", &1u32).unwrap();
+        let mut config = Config {
+            auto_start: 1,
+            ..Config::default()
+        };
+        let res = config.apply_auto_start_keys(&run_key, &cfg_key, true, Some(exe), |_, _| {
+            Err(std::io::Error::other("induced cfg write failure"))
+        });
+        assert!(res.is_err());
+        assert!(
+            run_key.get_value::<String, _>(RUN_VALUE).is_err(),
+            "原先缺失的 Run 值回滚后仍应缺失"
+        );
+        assert_eq!(
+            cfg_key.get_value::<u32, _>("auto_start").unwrap(),
+            1,
+            "配置旧值必须恢复"
+        );
+
+        // 场景 3：关闭时配置值写入失败 → 已删除的 Run 旧值恢复，内存不变
+        run_key.set_value(RUN_VALUE, &old_cmd.to_string()).unwrap();
+        cfg_key.set_value("auto_start", &1u32).unwrap();
+        let mut config = Config {
+            auto_start: 1,
+            ..Config::default()
+        };
+        let res = config.apply_auto_start_keys(&run_key, &cfg_key, false, None, |_, _| {
+            Err(std::io::Error::other("induced cfg write failure"))
+        });
+        assert!(res.is_err());
+        assert_eq!(config.auto_start, 1, "失败时内存状态不得更新");
+        assert_eq!(
+            run_key.get_value::<String, _>(RUN_VALUE).unwrap(),
+            old_cmd,
+            "关闭失败时 Run 旧值必须恢复"
+        );
+        assert_eq!(cfg_key.get_value::<u32, _>("auto_start").unwrap(), 1);
+    }
+
+    #[test]
+    fn load_language_from_normalizes_registry_value() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.0);
+            }
+        }
+
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let subkey = format!("Software\\UDP2CAL-test-lang-{}-{}", std::process::id(), n);
+        let _cleanup = Cleanup(subkey.clone());
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(&subkey)
+            .unwrap();
+
+        assert_eq!(load_language_from(&key), "", "缺失 language 键跟随系统");
+        for (raw, want) in [
+            (" zh-CN ", "zh-CN"),
+            ("ZH-cn", "zh-CN"),
+            ("zh_CN", "zh-CN"),
+            ("zh-TW", "zh-CN"),
+            ("ja", "ja-JP"),
+            ("en-GB", "en-US"),
+            ("fr-FR", ""),
+            ("  ", ""),
+        ] {
+            key.set_value("language", &raw.to_string()).unwrap();
+            assert_eq!(load_language_from(&key), want, "raw={raw:?}");
+        }
     }
 }
