@@ -7,6 +7,14 @@
 
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
 
+### 2027-01-02 · Windows 端逐文件审计（decoder）
+
+- `windows/src/decoder.rs`：`use audiopus::coder::{Decoder, GenericCtl}`；`OpusDecoder::reset` 不再 `Decoder::new` + `set_complexity` 重建实例，改为 `self.decoder.reset_state()` 原地调用 libopus `OPUS_RESET_STATE`（清空全部解码状态含 Deep PLC 的 LPCNet/PLC 状态，保留之前设置的 `complexity`，无分配）；失败经 `crate::defer_logf!("[Decoder] 重置解码器状态失败: {e}")` 记录（解码线程路径无同步 `logf!`）；无论成功与否无条件将 `last_decoded_celt_only` 置 `None`；更新注释说明 `OPUS_RESET_STATE` 语义。
+- `windows/src/decoder.rs`：修正 `decode_fec` 文档——返回 `None` 表示该包未通过 10 ms 帧长校验（未触碰 libopus 状态）或 libopus 解码失败，调用方应自行补 `conceal()`，`conceal()` 也失败才走静音（对应 `session/audio.rs` 的 `fec_n.or_else(|| self.dec.conceal())` 语义，原文误称“连退化 PLC 都失败”）；失败路径清模式记录的说明保持不变。
+- 测试：`windows/src/decoder.rs` 新增 4 项单测——`reset_clears_state_and_fec_eligibility_and_can_decode_again`（reset 清模式记录与 libopus 上一包时长、`conceal()` 仍为 480、随后合法 10 ms 包可解码并恢复 FEC 资格）、`compact_dtx_silence_packets_decode_as_one_10ms_frame`（1 字节 `[0x00]`/`[0x40]` 与 2 字节 `[0x40,0x00]` 精简静音包通过 10 ms 门禁，`decode`/`decode_fec` 均返回 480 并推进 10 ms）、`multiframe_10ms_packet_is_rejected_without_touching_decoder`（用 `Repacketizer` 把两帧合法 10 ms 包合并为 code 1 多帧包，断言 `samples_per_frame=480`、`nb_frames=2`、`nb_samples=960`，`decode`/`decode_fec` 返回 `None` 且 `last_packet_duration` 保持 480）、`empty_packet_is_rejected_without_touching_decoder`（空包返回 `None`，libopus 时长与后续 PLC/解码不受影响；模式记录按既有失败路径契约清为未知）。
+- 文档同步：`docs/ARCHITECTURE.md` 解码器/FEC 行补充 `reset()` 经 `OPUS_RESET_STATE` 原生重置（保留 Deep PLC complexity）、`decode_fec` 返回 `None` 时的调用方 `conceal` 兜底与空包/多帧包前置拒绝；`docs/BUGFIX.md` 追加审计表第 7 行并更新验证数字。
+- 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets` 通过、`cargo clippy --offline --all-targets` 0 警告；`cargo test --offline` 通过（212 单测 + 2 集成，0 失败，连续 2 次一致；含新增 4 项 decoder 单测）。未做真机/实跑 GUI 验证；`reset_state()` 失败分支（`defer_logf!` 日志 + 无条件下清模式记录）无注入点，仅静态复核。
+
 ### 2027-01-02 · Windows 端逐文件审计（config）
 
 - `windows/src/config.rs`：`set_auto_start` 抽出 `apply_auto_start_transaction`/`apply_auto_start_keys`（可注入配置写入函数），Run 值与配置键 `auto_start` 作为同一事务写入：开启先写 Run 再写配置 1、关闭先删 Run 再写配置 0，任一失败按 `get_raw_value` 快照恢复 Run 与配置旧值（原先缺失则删除），回滚失败仅记日志；内存 `self.auto_start` 仅两项都成功后更新；保留 `error.auto_start_open`/`error.exe_path`/`error.auto_start_write`/`error.auto_start_delete` 本地化错误映射（exe 路径在任何写入前取得）；`create_subkey` 语义不变。

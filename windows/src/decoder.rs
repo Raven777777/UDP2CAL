@@ -3,7 +3,7 @@
 // v3 只使用一种解码配置：**48 kHz / 单声道 / 固定 10 ms 帧**。
 // 声道数由方向决定（正向 Windows 收单声道，反向 Android 收立体声），
 // 不得从 RTP 头或控制包推断；帧长固定 480 采样，任何其它长度都视为异常。
-use audiopus::coder::Decoder;
+use audiopus::coder::{Decoder, GenericCtl};
 use audiopus::packet::{self, Packet};
 use audiopus::{Channels, MutSignals, SampleRate};
 use std::convert::TryFrom;
@@ -41,14 +41,18 @@ impl OpusDecoder {
         })
     }
 
-    /// 重建解码器状态（重同步 / 新会话）。
-    /// Opus 没有"清空"接口，直接换一个新实例最可靠。
+    /// 重置解码器状态（重同步 / 新会话）。
+    ///
+    /// 使用 libopus 的 `OPUS_RESET_STATE`（`GenericCtl::reset_state`）原地清空
+    /// 解码状态（含 Deep PLC 的 LPCNet/PLC 状态），不重新分配、不重置之前
+    /// 设置的 `complexity`（libopus 保留 `complexity`，Deep PLC 配置因此保持）。
     pub fn reset(&mut self) {
-        if let Ok(dec) = Decoder::new(SampleRate::Hz48000, Channels::Mono) {
-            let _ = dec.set_complexity(DEEP_PLC_COMPLEXITY);
-            self.decoder = dec;
-            self.last_decoded_celt_only = None;
+        if let Err(e) = self.decoder.reset_state() {
+            crate::defer_logf!("[Decoder] 重置解码器状态失败: {e}");
         }
+        // 无论 reset 成功与否，上一包的模式记录都不可再信（失败时上一包
+        // 模式同样不能沿用），保守置为未知。
+        self.last_decoded_celt_only = None;
     }
 
     /// 该包是否恰好是一帧 10 ms（每帧 480、总样本 480）。
@@ -105,7 +109,10 @@ impl OpusDecoder {
     ///
     /// 包内没有 LBRR（发送端没开 in-band FEC）时 libopus 自动退化成 PLC，
     /// 所以这个调用不会比 [`conceal`](Self::conceal) 更差——但只有发送端开了
-    /// FEC 才有真实收益。返回 `None` 表示连退化 PLC 都失败，调用方走静音。
+    /// FEC 才有真实收益。返回 `None` 表示该包未通过 10 ms 帧长校验（未触碰
+    /// libopus 状态）或 libopus 解码失败；调用方应自行补 `conceal()`，
+    /// `conceal()` 也失败才走静音（见 `session/audio.rs` 的
+    /// `fec_n.or_else(|| self.dec.conceal())`）。
     pub fn decode_fec(&mut self, data: &[u8]) -> Option<usize> {
         // FEC 重建会把 libopus 的 `st->mode` 改为该包声明的模式，无 LBRR/失败时
         // 退化成 PLC 也会推进解码器状态；调用方无法区分实际走了哪条路径，模式
@@ -298,6 +305,214 @@ mod tests {
                 "{ms} ms 包之后 PLC 必须仍然只产出一帧 10 ms"
             );
         }
+    }
+
+    // ── 边界包（DTX 精简包 / 多帧包 / 空包） ──
+
+    /// DTX/静音精简包（SILK 10 ms code 0，TOC-only）：1 字节 `[0x00]`（config 0
+    /// SILK NB）、`[0x40]`（config 8 SILK WB），以及带 1 字节全零载荷的
+    /// `[0x40, 0x00]`。它们是合法 10 ms 包：`decode` 必须产出 480 采样并推进
+    /// 10 ms；`decode_fec` 对无 LBRR 的包退化为 PLC，同样返回一帧 10 ms。
+    #[test]
+    fn compact_dtx_silence_packets_decode_as_one_10ms_frame() {
+        let mut dec = OpusDecoder::new().expect("decoder");
+        // 先解一个正常 10 ms 包，确认后续时长变化确实由精简包推进
+        let valid = encode_samples(FRAME);
+        assert_eq!(dec.decode(&valid), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+
+        for (pkt, label) in [
+            (&[0x00u8][..], "[0x00]"),
+            (&[0x40u8][..], "[0x40]"),
+            (&[0x40u8, 0x00][..], "[0x40, 0x00]"),
+        ] {
+            assert!(
+                OpusDecoder::is_one_10ms_frame(pkt),
+                "{label} 应通过 10 ms 帧长校验"
+            );
+            assert_eq!(
+                dec.decode(pkt),
+                Some(FRAME),
+                "{label} 是合法 SILK 10 ms 精简包，应解码为 480 采样"
+            );
+            assert_eq!(
+                dec.last_packet_duration(),
+                Some(FRAME as u32),
+                "{label} 解码后应推进 10 ms"
+            );
+            assert_eq!(
+                dec.decode_fec(pkt),
+                Some(FRAME),
+                "{label} 无 LBRR，decode_fec 退化为 PLC 仍应返回一帧 10 ms"
+            );
+            assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+        }
+    }
+
+    /// 用 audiopus 的 `Repacketizer` 把两帧合法 10 ms 包合并成一个多帧包
+    /// （两帧等长为 code 1，总时长 20 ms = 960 采样）。
+    fn repacketize_two_10ms_frames(a: &[u8], b: &[u8]) -> Vec<u8> {
+        use audiopus::packet::MutPacket;
+        use audiopus::repacketizer::Repacketizer;
+
+        let rp = Repacketizer::new();
+        rp.repacketizer_cat(Packet::try_from(a).expect("packet a"))
+            .expect("cat a");
+        rp.repacketizer_cat(Packet::try_from(b).expect("packet b"))
+            .expect("cat b");
+        assert_eq!(rp.nb_frames(), 2);
+
+        let mut out = vec![0u8; 1500];
+        let out_len = out.len() as i32;
+        let out_pkt = MutPacket::try_from(out.as_mut_slice()).expect("mut packet");
+        rp.repacketizer_out_range(0, 2, out_pkt, out_len)
+            .expect("repacketizer out range");
+        // vendor 绑定不返回写入长度：两帧等长时 libopus 输出 code 1
+        // （TOC + frame0 + frame1，无长度字节），长度 = 1 + 2 * 帧长。
+        let expect_len = if a.len() == b.len() {
+            1 + 2 * a.len()
+        } else {
+            2 + a.len() + b.len() + usize::from(a.len() >= 252)
+        };
+        out.truncate(expect_len);
+        assert_eq!(out[0] & 0x3, 1, "两帧等长应输出 code 1");
+        out
+    }
+
+    /// 多帧 10 ms 包（两帧 10 ms = 20 ms，`nb_samples == 960`）：每帧 480 但
+    /// 总样本不是 480，`decode` / `decode_fec` 必须在触碰 libopus 前拒绝，
+    /// 不得推进/污染 `last_packet_duration`。
+    #[test]
+    fn multiframe_10ms_packet_is_rejected_without_touching_decoder() {
+        let frame_a = encode_samples(FRAME);
+        let frame_b = encode_samples(FRAME);
+        let multi = repacketize_two_10ms_frames(&frame_a, &frame_b);
+
+        // 确认真实命中“每帧 10 ms 但总长 20 ms”的路径，而非非法包
+        let probe = Packet::try_from(&multi).expect("multi packet");
+        assert_eq!(
+            packet::samples_per_frame(probe, SampleRate::Hz48000),
+            Ok(FRAME)
+        );
+        let probe = Packet::try_from(&multi).expect("multi packet");
+        assert_eq!(packet::nb_frames(probe), Ok(2));
+        let probe = Packet::try_from(&multi).expect("multi packet");
+        assert_eq!(
+            packet::nb_samples(probe, SampleRate::Hz48000),
+            Ok(2 * FRAME)
+        );
+        assert!(
+            !OpusDecoder::is_one_10ms_frame(&multi),
+            "多帧包总长 20 ms，不得通过 10 ms 门禁"
+        );
+
+        let mut dec = OpusDecoder::new().expect("decoder");
+        assert_eq!(dec.decode(&frame_a), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+
+        assert_eq!(
+            dec.decode(&multi),
+            None,
+            "多帧 10 ms 包总长 20 ms 必须被前置拒绝"
+        );
+        assert_eq!(
+            dec.last_packet_duration(),
+            Some(FRAME as u32),
+            "拒绝多帧包不得推进/污染 libopus 时长"
+        );
+        assert_eq!(dec.decode_fec(&multi), None, "decode_fec 同样拒绝多帧包");
+        assert_eq!(
+            dec.last_packet_duration(),
+            Some(FRAME as u32),
+            "decode_fec 拒绝多帧包不得推进/污染 libopus 时长"
+        );
+        // 拒绝后解码器仍按 10 ms 时间线工作
+        assert_eq!(dec.conceal(), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+        assert_eq!(dec.decode(&frame_a), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+    }
+
+    /// 空包：`decode` / `decode_fec` 返回 `None`，且不触碰 libopus 状态
+    /// （`last_packet_duration` 与内部帧长/模式保持不变，后续 PLC 与真实包
+    /// 仍按 10 ms 推进）。Rust 侧 `last_decoded_celt_only` 按既有“任何失败
+    /// 路径都置为未知”的契约清为 `None`（保守 FEC 统计口径，非 libopus
+    /// 状态，属现行 FEC/LBRR 判定语义）。
+    #[test]
+    fn empty_packet_is_rejected_without_touching_decoder() {
+        let [f1, f2, f3] = encode_three_frames(true);
+        let lbrr_pkt = [&f1, &f2, &f3]
+            .into_iter()
+            .find(|p| packet_can_supply_lbrr(p))
+            .expect("in-band FEC 编码应至少有一包带 LBRR");
+
+        let mut dec = OpusDecoder::new().expect("decoder");
+        assert_eq!(dec.decode(&f1), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+        assert!(dec.fec_lbrr_eligible(lbrr_pkt));
+
+        assert_eq!(dec.decode(&[]), None);
+        assert_eq!(
+            dec.last_packet_duration(),
+            Some(FRAME as u32),
+            "空包不得推进/污染 libopus 时长"
+        );
+        assert!(
+            !dec.fec_lbrr_eligible(lbrr_pkt),
+            "失败路径按既有契约把模式记录清为未知"
+        );
+        assert_eq!(dec.decode_fec(&[]), None);
+        assert_eq!(
+            dec.last_packet_duration(),
+            Some(FRAME as u32),
+            "decode_fec 空包不得推进/污染 libopus 时长"
+        );
+
+        // libopus 时间线未被空包推进/污染：PLC 与真实包仍按 10 ms
+        assert_eq!(dec.conceal(), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+        assert_eq!(dec.decode(&f1), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+        assert!(dec.fec_lbrr_eligible(lbrr_pkt));
+    }
+
+    /// `reset()` 使用 `OPUS_RESET_STATE`：清空 libopus 解码状态（含上一包时长
+    /// 与模式）及 Rust 侧模式记录，保留 complexity；重置后 PLC 仍是一帧 10 ms，
+    /// 随后解码合法 10 ms 包仍正常并恢复 FEC 资格。
+    #[test]
+    fn reset_clears_state_and_fec_eligibility_and_can_decode_again() {
+        let [f1, f2, f3] = encode_three_frames(true);
+        let lbrr_pkt = [&f1, &f2, &f3]
+            .into_iter()
+            .find(|p| packet_can_supply_lbrr(p))
+            .expect("in-band FEC 编码应至少有一包带 LBRR");
+
+        let mut dec = OpusDecoder::new().expect("decoder");
+        assert_eq!(dec.decode(&f1), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+        assert!(dec.fec_lbrr_eligible(lbrr_pkt));
+        // PLC 后先恢复模式记录，确保 reset 测试不是靠 PLC 顺带清掉的
+        assert_eq!(dec.conceal(), Some(FRAME));
+        assert_eq!(dec.decode(&f1), Some(FRAME));
+        assert!(dec.fec_lbrr_eligible(lbrr_pkt));
+
+        dec.reset();
+        assert!(
+            !dec.fec_lbrr_eligible(lbrr_pkt),
+            "reset 后上一包模式记录必须清为未知，不得计 FEC"
+        );
+        assert_eq!(
+            dec.last_packet_duration(),
+            Some(0),
+            "OPUS_RESET_STATE 应清空 libopus 的上一包时长"
+        );
+        // 重置后 PLC 仍恒为一帧 10 ms
+        assert_eq!(dec.conceal(), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+        // 随后真实 10 ms 包仍可正常解码并恢复模式记录
+        assert_eq!(dec.decode(&f1), Some(FRAME));
+        assert_eq!(dec.last_packet_duration(), Some(FRAME as u32));
+        assert!(dec.fec_lbrr_eligible(lbrr_pkt));
     }
 
     // ── 带内 FEC（LBRR）重建 ──
