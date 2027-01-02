@@ -5,6 +5,16 @@
 
 ---
 
+### 2027-01-02 · 构建脚本 Windows 菜单与一键全平台发布（build）
+
+- `scripts/build.py`：Windows 交互菜单由「构建模式 → 目标架构 →（检测到 UPX 时）是否压缩」三次选择改为单次 4 选 1（`x86_64/i686 × Release/Debug`），与 Android 菜单一致；交互模式不再询问 UPX，需要压缩仍用命令行 `build.bat win --release --upx`。
+- 新增 `build.bat all` 子命令与交互菜单 `[5] 一键发布`：按顺序构建 4 个 Release 产物（`udp2cal_x64.exe`、`udp2cal_x86.exe`、`udp2cal_arm64-v8a_Release.apk`、`udp2cal_armeabi-v7a_Release.apk`，EXE 不压缩），任一目标失败即停止并返回其非零退出码，全部成功时输出产物清单；支持通用选项 `--proxy` / `--mirror` / `--java-home` / `--sdk-dir` / `--no-install-deps` / `-v`。
+- 同步 `build.bat` 用法注释与 `docs/BUILD.md`（交互菜单说明、一键全平台发布小节、脚本结构）。
+- 测试：`scripts/tests/test_build.py` 新增 6 项（Windows 菜单 4 种组合只询问一次且默认 64 位 Release、一键发布顺序与 4 个产物清单、失败即停、`all` 子命令解析、交互顶层路由 `[5]`、`_menu_all` 执行后暂停）；`scripts/tests/support.py` 的 `FakeLogger` 补齐 `raw`。`python -m pytest scripts/tests -q` 通过（189 passed, 4 subtests）。
+- 验证：实跑 `build.bat all --no-install-deps` 成功产出 4 个发布文件（`udp2cal_x64.exe` 7.1 MB、`udp2cal_x86.exe` 6.2 MB、`udp2cal_arm64-v8a_Release.apk` 4.8 MB、`udp2cal_armeabi-v7a_Release.apk` 4.6 MB），末尾输出产物清单；`build.bat` 交互菜单与 `build.bat all --help` 渲染确认。
+
+---
+
 ### 2027-01-02 · Windows 提示文案 i18n 补齐（i18n）
 
 - `windows/src/firewall.rs`：组合错误里的硬编码英文片段改走三语语言表——删除/恢复旧规则前缀改用 `error.firewall_delete_detail` / `error.firewall_restore_detail`，复核失败去掉 `verify:` 前缀（`error.firewall_verify_detail` 自身即完整句子）；`netsh_failure_detail_from` 的退出码兜底 `exit code N` / `exit code unknown` 改用 `error.netsh_exit_code` / `error.netsh_exit_unknown`。

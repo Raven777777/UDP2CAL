@@ -6,6 +6,7 @@ rem  用法:
 rem    build.bat                                  交互式菜单
 rem    build.bat android --abi arm64-v8a --release
 rem    build.bat win --x64 --release --upx
+rem    build.bat all
 rem    build.bat adb --all
 rem    build.bat opus
 rem    build.bat doctor --fix

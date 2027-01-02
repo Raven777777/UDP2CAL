@@ -227,5 +227,136 @@ class DoctorExitCodeTest(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+class MenuAndReleaseAllTest(unittest.TestCase):
+    """交互菜单一次选择构建组合；一键发布按顺序产出 4 个 Release 文件，失败即停。"""
+
+    def _common_args(self):
+        return SimpleNamespace(
+            verbose=False,
+            proxy="direct",
+            mirror="auto",
+            no_install_deps=False,
+            java_home=None,
+            sdk_dir=None,
+            adb=None,
+        )
+
+    def test_windows_menu_asks_once_for_all_four_combinations(self):
+        for choice, arch, win_type in [
+            ("1", "x64", "Release"),
+            ("2", "x86", "Release"),
+            ("3", "x64", "Debug"),
+            ("4", "x86", "Debug"),
+        ]:
+            with self.subTest(choice=choice):
+                asks = []
+                captured = []
+
+                def fake_ask(prompt, valid, default=None, _choice=choice):
+                    asks.append((valid, default))
+                    return _choice
+
+                def fake_build(ctx, verbose=False):
+                    captured.append((ctx.arch, ctx.win_type, ctx.upx))
+                    return 0
+
+                with patch.object(build, "_ask", side_effect=fake_ask), \
+                        patch.object(build, "_run_windows_build", side_effect=fake_build), \
+                        patch.object(build, "_pause"):
+                    code = build._menu_windows()
+
+                self.assertEqual(code, 0)
+                self.assertEqual(captured, [(arch, win_type, False)])
+                # 只询问一次（不再分别问模式/架构/UPX），默认项为 64 位 Release
+                self.assertEqual(len(asks), 1)
+                self.assertEqual(asks[0][0], ("1", "2", "3", "4"))
+                self.assertEqual(asks[0][1], "1")
+
+    def test_release_all_builds_four_release_targets_in_order(self):
+        calls = []
+
+        def fake_win(ctx, verbose=False):
+            calls.append(("windows", ctx.arch, ctx.win_type, ctx.upx))
+            return 0
+
+        def fake_android(ctx, verbose=False):
+            calls.append(("android", ctx.target, ctx.abi, ctx.build_type))
+            return 0
+
+        fake_logger = support.FakeLogger()
+        with patch.object(build, "_run_windows_build", side_effect=fake_win), \
+                patch.object(build, "_run_android_build", side_effect=fake_android), \
+                patch.object(build, "Logger", lambda *a, **k: fake_logger):
+            code = build.cmd_all(self._common_args())
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            calls,
+            [
+                ("windows", "x64", "Release", False),
+                ("windows", "x86", "Release", False),
+                ("android", "modern", "arm64-v8a", "Release"),
+                ("android", "modern", "armeabi-v7a", "Release"),
+            ],
+        )
+        summary = " ".join(fake_logger.texts("info"))
+        for artifact in (
+            "udp2cal_x64.exe",
+            "udp2cal_x86.exe",
+            "udp2cal_arm64-v8a_Release.apk",
+            "udp2cal_armeabi-v7a_Release.apk",
+        ):
+            self.assertIn(artifact, summary)
+
+    def test_release_all_stops_on_first_failure(self):
+        calls = []
+
+        def fake_win(ctx, verbose=False):
+            calls.append(("windows", ctx.arch))
+            return 3 if ctx.arch == "x86" else 0
+
+        def fake_android(ctx, verbose=False):
+            calls.append(("android", ctx.abi))
+            return 0
+
+        fake_logger = support.FakeLogger()
+        with patch.object(build, "_run_windows_build", side_effect=fake_win), \
+                patch.object(build, "_run_android_build", side_effect=fake_android), \
+                patch.object(build, "Logger", lambda *a, **k: fake_logger):
+            code = build.cmd_all(self._common_args())
+
+        self.assertEqual(code, 3)
+        self.assertEqual(calls, [("windows", "x64"), ("windows", "x86")])
+        self.assertTrue(any("已停止后续构建" in text for text in fake_logger.texts("error")))
+        self.assertFalse(any("全部完成" in text for text in fake_logger.texts("ok")))
+
+    def test_parser_accepts_all_subcommand(self):
+        args = build.build_parser().parse_args(["all"])
+        self.assertEqual(args.command, "all")
+        self.assertIs(args.func, build.cmd_all)
+        self.assertEqual(args.proxy, "direct")
+        self.assertEqual(args.mirror, "auto")
+
+    def test_interactive_routes_release_all_item(self):
+        fake_logger = support.FakeLogger()
+        with patch.object(build, "Logger", lambda *a, **k: fake_logger), \
+                patch.object(build, "_ask", return_value="5") as ask, \
+                patch.object(build, "_menu_all", return_value=0) as menu_all:
+            code = build.interactive()
+
+        self.assertEqual(code, 0)
+        self.assertTrue(menu_all.called)
+        self.assertIn("5", ask.call_args[0][1])
+
+    def test_release_all_menu_runs_and_pauses(self):
+        with patch.object(build, "_run_release_all", return_value=0) as run, \
+                patch.object(build, "_pause") as pause:
+            code = build._menu_all()
+
+        self.assertEqual(code, 0)
+        self.assertTrue(run.called)
+        self.assertTrue(pause.called)
+
+
 if __name__ == "__main__":
     unittest.main()

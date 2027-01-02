@@ -259,8 +259,23 @@ def doctor(args) -> int:
 
 # ---------------------------------------------------------------- 子命令
 
+def _run_windows_build(ctx, verbose: bool = False) -> int:
+    logger = make_logger("windows", verbose)
+    try:
+        return winmod.build(ctx, logger)
+    finally:
+        _finish(logger)
+
+
+def _run_android_build(ctx, verbose: bool = False) -> int:
+    logger = make_logger("android", verbose)
+    try:
+        return androidmod.build(ctx, logger)
+    finally:
+        _finish(logger)
+
+
 def cmd_win(args) -> int:
-    logger = make_logger("windows", getattr(args, "verbose", False))
     ctx = Ctx()
     _apply_common(ctx, args)
     ctx.arch = "x86" if getattr(args, "x86", False) else "x64"
@@ -270,23 +285,81 @@ def cmd_win(args) -> int:
     no_locked = getattr(args, "no_locked", None)
     # 未指定时留给 windows_build 按 windows/Cargo.lock 是否存在决定
     ctx.locked = False if no_locked else None
-    try:
-        return winmod.build(ctx, logger)
-    finally:
-        _finish(logger)
+    return _run_windows_build(ctx, getattr(args, "verbose", False))
 
 
 def cmd_android(args) -> int:
-    logger = make_logger("android", getattr(args, "verbose", False))
     ctx = Ctx()
     _apply_common(ctx, args)
     ctx.target = "modern"
     ctx.abi = getattr(args, "abi", None) or "arm64-v8a"
     ctx.build_type = "Debug" if getattr(args, "debug", False) else "Release"
+    return _run_android_build(ctx, getattr(args, "verbose", False))
+
+
+# 一键发布：4 个 Release 产物，按顺序构建，任一失败即停止。
+# 每项: (显示标签, 构建类型, 产物文件名, Ctx 额外参数)
+RELEASE_ALL_TARGETS = (
+    (
+        "Windows x64 Release",
+        "windows",
+        "udp2cal_x64.exe",
+        {"arch": "x64", "win_type": "Release", "upx": False},
+    ),
+    (
+        "Windows x86 Release",
+        "windows",
+        "udp2cal_x86.exe",
+        {"arch": "x86", "win_type": "Release", "upx": False},
+    ),
+    (
+        "Android arm64-v8a Release",
+        "android",
+        "udp2cal_arm64-v8a_Release.apk",
+        {"target": "modern", "abi": "arm64-v8a", "build_type": "Release"},
+    ),
+    (
+        "Android armeabi-v7a Release",
+        "android",
+        "udp2cal_armeabi-v7a_Release.apk",
+        {"target": "modern", "abi": "armeabi-v7a", "build_type": "Release"},
+    ),
+)
+
+
+def _run_release_all(args) -> int:
+    """一键编译 Windows x64/x86 + Android arm64/armv7 四个 Release 文件。
+
+    顺序执行，任一目标失败即停止并返回其非零退出码（不压缩 EXE、不构建 Debug）。
+    """
+    verbose = getattr(args, "verbose", False)
+    ui = Logger(name="release-all", log_dir=None, verbose=verbose)
+    ui.banner("UDP2CAL 全平台 Release 发布")
     try:
-        return androidmod.build(ctx, logger)
+        produced = []
+        total = len(RELEASE_ALL_TARGETS)
+        for index, (label, kind, artifact, extra) in enumerate(RELEASE_ALL_TARGETS, 1):
+            ui.section("[{}/{}] {} -> {}".format(index, total, label, artifact))
+            ctx = Ctx(**extra)
+            _apply_common(ctx, args)
+            if kind == "windows":
+                code = _run_windows_build(ctx, verbose)
+            else:
+                code = _run_android_build(ctx, verbose)
+            if code != 0:
+                ui.error("失败: {}（退出码 {}），已停止后续构建".format(label, code))
+                return code if code else 1
+            produced.append(artifact)
+        ui.ok("全部完成（{} 个发布文件）:".format(len(produced)))
+        for artifact in produced:
+            ui.info("  {}".format(artifact))
+        return 0
     finally:
-        _finish(logger)
+        ui.close()
+
+
+def cmd_all(args) -> int:
+    return _run_release_all(args)
 
 
 def cmd_opus(args) -> int:
@@ -359,9 +432,10 @@ def interactive() -> int:
     ui.raw("  [2] Android APK 构建 (Gradle)")
     ui.raw("  [3] ADB 调试")
     ui.raw("  [4] 环境体检")
+    ui.raw("  [5] 一键发布 (Windows x64/x86 + Android arm64/armv7 Release)")
     ui.raw("  [0] 退出")
     ui.raw("")
-    choice = _ask("选择 [0-4]: ", ("0", "1", "2", "3", "4"), default="0")
+    choice = _ask("选择 [0-5]: ", ("0", "1", "2", "3", "4", "5"), default="0")
 
     if choice == "0":
         return 0
@@ -371,37 +445,30 @@ def interactive() -> int:
         return _menu_android()
     if choice == "3":
         return _menu_adb()
-    return _menu_doctor()
+    if choice == "4":
+        return _menu_doctor()
+    return _menu_all()
 
 
 def _menu_windows() -> int:
     print()
-    print("构建模式:")
-    print("  [1] Release  (优化，体积小)")
-    print("  [2] Debug    (含调试信息)")
-    mode = _ask("[1/2]: ", ("1", "2"), default="1")
-
+    print("选择构建模式与目标架构:")
+    print("  [1] x86_64  (64 位, Release)")
+    print("  [2] i686    (32 位, Release)")
+    print("  [3] x86_64  (64 位, Debug)")
+    print("  [4] i686    (32 位, Debug)")
     print()
-    print("目标架构:")
-    print("  [1] x86_64  (64 位)")
-    print("  [2] i686    (32 位)")
-    arch = _ask("[1/2]: ", ("1", "2"), default="1")
+    mapping = {
+        "1": ("x64", "Release"),
+        "2": ("x86", "Release"),
+        "3": ("x64", "Debug"),
+        "4": ("x86", "Debug"),
+    }
+    choice = _ask("选择 [1-4]: ", tuple(mapping), default="1")
+    arch, win_type = mapping[choice]
 
-    upx = False
-    upx_path = winmod.find_upx()
-    if upx_path and mode == "1":
-        print()
-        print("检测到 UPX: {}".format(upx_path))
-        print("  [1] 压缩可执行文件")
-        print("  [2] 不压缩")
-        upx = _ask("[1/2]: ", ("1", "2"), default="2") == "1"
-
-    ctx = Ctx(arch="x86" if arch == "2" else "x64", win_type="Debug" if mode == "2" else "Release", upx=upx)
-    logger = make_logger("windows", False)
-    try:
-        code = winmod.build(ctx, logger)
-    finally:
-        _finish(logger)
+    ctx = Ctx(arch=arch, win_type=win_type, upx=False)
+    code = _run_windows_build(ctx)
     _pause()
     return code
 
@@ -424,11 +491,7 @@ def _menu_android() -> int:
     target, abi, build_type = mapping[choice]
 
     ctx = Ctx(target=target, abi=abi, build_type=build_type)
-    logger = make_logger("android", False)
-    try:
-        code = androidmod.build(ctx, logger)
-    finally:
-        _finish(logger)
+    code = _run_android_build(ctx)
     _pause()
     return code
 
@@ -468,6 +531,12 @@ def _menu_doctor() -> int:
     return code
 
 
+def _menu_all() -> int:
+    code = _run_release_all(Ctx())
+    _pause()
+    return code
+
+
 # ---------------------------------------------------------------- 参数解析
 
 def build_parser() -> argparse.ArgumentParser:
@@ -480,6 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  build.bat                                   交互菜单\n"
             "  build.bat android --abi arm64-v8a --release\n"
             "  build.bat win --x64 --release --upx\n"
+            "  build.bat all\n"
             "  build.bat adb --all\n"
             "  build.bat opus\n"
             "  build.bat doctor --fix\n"
@@ -543,6 +613,13 @@ def build_parser() -> argparse.ArgumentParser:
     android_mode.add_argument("--debug", action="store_true", help="Debug 构建")
     add_common(p_android)
     p_android.set_defaults(func=cmd_android)
+
+    p_all = sub.add_parser(
+        "all",
+        help="一键构建 4 个 Release 产物（Windows x64/x86 + Android arm64/armv7，任一失败即停止）",
+    )
+    add_common(p_all)
+    p_all.set_defaults(func=cmd_all)
 
     p_adb = sub.add_parser("adb", aliases=["debug"], help="ADB 调试")
     p_adb.add_argument("--build", action="store_true", help="编译 Debug APK")

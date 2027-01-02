@@ -38,7 +38,7 @@
 
 ## 三、统一构建入口
 
-常规构建入口是项目根目录的 `build.bat`；下列手工命令用于单步排障。不带参数运行可进入交互式菜单。
+常规构建入口是项目根目录的 `build.bat`；下列手工命令用于单步排障。不带参数运行可进入交互式菜单：`[1]` Windows（单次 4 选 1：`x86_64/i686 × Release/Debug`，交互模式不再询问 UPX，压缩请用命令行 `--upx`）、`[2]` Android（单次 4 选 1）、`[3]` ADB 调试、`[4]` 环境体检、`[5]` 一键发布、`[0]` 退出。
 
 > 其余通用选项（`--proxy` / `--mirror` / `--java-home` / `--sdk-dir` / `--no-install-deps` / `-v`）见 `build.bat --help`（或 `python scripts/build.py --help`）。
 
@@ -74,6 +74,17 @@ build.bat android --abi armeabi-v7a --release
 ```
 
 构建目标固定为 `android/`（Android 10+）。
+
+### 一键全平台发布
+
+```bat
+build.bat all
+```
+
+依次构建 4 个 Release 产物（EXE 不压缩）：`udp2cal_x64.exe`、`udp2cal_x86.exe`、
+`udp2cal_arm64-v8a_Release.apk`、`udp2cal_armeabi-v7a_Release.apk`；任一目标失败即停止并返回其非零退出码，
+全部成功时输出产物清单。支持通用选项（`--proxy` / `--mirror` / `--java-home` / `--sdk-dir` /
+`--no-install-deps` / `-v`）。交互菜单 `[5]` 与 `build.bat all` 等价。
 
 ### Opus 源码共用（Windows / Android 同源）
 
@@ -220,7 +231,7 @@ icon.png                      # 图标源文件（根目录副本内嵌窗口/�
 ## 六、构建脚本结构
 
 ```
-build.bat               # 统一构建入口（Windows / Android / ADB / 体检）
+build.bat               # 统一构建入口（Windows / Android / 一键发布 / ADB / 体检）
 scripts/
 ├─ build.py             # 主流程编排
 └─ udp2cal/             # 环境探测、依赖补装、Gradle/Cargo 封装

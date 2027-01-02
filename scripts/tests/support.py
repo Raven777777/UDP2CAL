@@ -30,6 +30,9 @@ class FakeLogger:
     def blank(self):
         self._log("blank", "")
 
+    def raw(self, message=""):
+        self._log("raw", message)
+
     def close(self):
         pass
 
