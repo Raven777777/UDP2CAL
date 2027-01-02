@@ -496,10 +496,10 @@ fn netsh_failure_detail_from(stderr: &[u8], stdout: &[u8], code: Option<i32>) ->
             return trimmed.to_string();
         }
     }
-    format!(
-        "exit code {}",
-        code.map_or_else(|| "unknown".into(), |c| c.to_string())
-    )
+    match code {
+        Some(code) => i18n::tf("error.netsh_exit_code", &[("code", &code)]),
+        None => i18n::t("error.netsh_exit_unknown"),
+    }
 }
 
 fn netsh_failure_detail(output: &std::process::Output) -> String {
@@ -717,12 +717,9 @@ fn verify_added_rule(
     }
     let mut parts = Vec::new();
     if let Some(del) = delete_failed {
-        parts.push(format!("delete: {del}"));
+        parts.push(i18n::tf("error.firewall_delete_detail", &[("err", &del)]));
     }
-    parts.push(format!(
-        "verify: {}",
-        i18n::t("error.firewall_verify_detail")
-    ));
+    parts.push(i18n::t("error.firewall_verify_detail"));
     Err(parts.join("; "))
 }
 
@@ -782,10 +779,13 @@ pub fn add_firewall_rule(audio_port: u16) -> Result<(), String> {
             let rollback_err = restore_after_failed_add(&old_rules, delete_failed.as_deref());
             let mut parts = vec![add_err];
             if let Some(del) = &delete_failed {
-                parts.push(format!("delete: {del}"));
+                parts.push(i18n::tf("error.firewall_delete_detail", &[("err", del)]));
             }
             if let Some(restore) = &rollback_err {
-                parts.push(format!("restore: {restore}"));
+                parts.push(i18n::tf(
+                    "error.firewall_restore_detail",
+                    &[("err", restore)],
+                ));
             }
             let detail = parts.join("; ");
             logf!("[Firewall] 添加规则失败: {detail}");
@@ -806,7 +806,10 @@ pub fn add_firewall_rule(audio_port: u16) -> Result<(), String> {
                 logf!("[Firewall] 旧规则删除错误: {del}");
             }
             Err(match rollback_err {
-                Some(restore) => format!("{base}; restore: {restore}"),
+                Some(restore) => {
+                    let restore = i18n::tf("error.firewall_restore_detail", &[("err", &restore)]);
+                    format!("{base}; {restore}")
+                }
                 None => base,
             })
         }
@@ -1020,15 +1023,19 @@ mod tests {
             Ok(())
         );
 
-        // delete 失败且复核未命中：Err 必须同时携带删除与复核错误
+        // delete 失败且复核未命中：Err 必须同时携带删除与复核错误（均为当前语言文案）
         let err = verify_added_rule(&[], Some("access denied"), unmatched).unwrap_err();
-        assert!(err.contains("delete: access denied"), "{err}");
-        let verify_prefix = format!("verify: {}", i18n::t("error.firewall_verify_detail"));
-        assert!(err.contains(&verify_prefix), "{err}");
+        let delete_detail = i18n::tf("error.firewall_delete_detail", &[("err", &"access denied")]);
+        assert!(err.contains(&delete_detail), "{err}");
+        let verify_detail = i18n::t("error.firewall_verify_detail");
+        assert!(err.contains(&verify_detail), "{err}");
+        assert!(!err.contains("delete:"), "不得出现硬编码英文前缀: {err}");
+        assert!(!err.contains("verify:"), "不得出现硬编码英文前缀: {err}");
         // 旧快照存在、delete 成功但复核未命中（旧规则可能仍在）：Err
         let err = verify_added_rule(std::slice::from_ref(&attrs), None, unmatched).unwrap_err();
-        assert!(err.contains(&verify_prefix), "{err}");
+        assert!(err.contains(&verify_detail), "{err}");
         assert!(!err.contains("delete:"), "无删除错误时不应伪造: {err}");
+        assert!(!err.contains("verify:"), "不得出现硬编码英文前缀: {err}");
     }
 
     /// 回滚/新建命令必须保留关键属性，且 profile/protocol/* 地址映射正确。
@@ -1307,11 +1314,11 @@ mod tests {
         );
         assert_eq!(
             netsh_failure_detail_from(b"", b"  \n", Some(5)),
-            "exit code 5"
+            i18n::tf("error.netsh_exit_code", &[("code", &5)])
         );
         assert_eq!(
             netsh_failure_detail_from(b"", b"", None),
-            "exit code unknown"
+            i18n::t("error.netsh_exit_unknown")
         );
         // 非 UTF-8 字节走 OEM 解码，不得 panic 或丢成空串。
         let oem = netsh_failure_detail_from(b"", &[0xD6, 0xD0], Some(1));

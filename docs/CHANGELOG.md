@@ -5,6 +5,16 @@
 
 ---
 
+### 2027-01-02 · Windows 提示文案 i18n 补齐（i18n）
+
+- `windows/src/firewall.rs`：组合错误里的硬编码英文片段改走三语语言表——删除/恢复旧规则前缀改用 `error.firewall_delete_detail` / `error.firewall_restore_detail`，复核失败去掉 `verify:` 前缀（`error.firewall_verify_detail` 自身即完整句子）；`netsh_failure_detail_from` 的退出码兜底 `exit code N` / `exit code unknown` 改用 `error.netsh_exit_code` / `error.netsh_exit_unknown`。
+- `windows/src/net.rs`：新增 `listen_error_kind` 把 `io::ErrorKind` 映射为当前语言的 `engine.listen_kind.*`（`addr_in_use` / `addr_not_available` / `permission_denied` / `invalid_input`），未单列种类回退为本地化的 `engine.listen_kind.os_error`（`{code}`）或 `engine.listen_kind.other`；`engine.listen_failed` 不再直接展示 `ErrorKind` 的英文 `Display`。
+- `windows/lang/{zh-CN,en-US,ja-JP}.lang`：同步新增上述 4 个 `error.*` 与 6 个 `engine.listen_kind.*` key。系统/netsh 原文（`{err}`/`{detail}` 中的 `std::io::Error`、注册表、netsh 输出）仍作为占位符值原样展示；错误按发生时刻语言生成、切换语言不重译的既有语义不变。
+- 测试：更新 `firewall::tests::add_success_requires_verification_when_delete_failed_or_old_rules_exist`（本地化删除/复核文案，断言无 `delete:`/`verify:` 英文前缀）与 `netsh_failure_detail_prefers_stderr_then_stdout_then_exit_code`（本地化退出码兜底）；新增 `net::tests::listen_error_kind_is_localized`（三种系统错误码、`InvalidInput`、OS 错误码回退、`Other`）。
+- 验证：Windows x64 `cargo fmt --check`、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets -- -D warnings` 均通过；`cargo test --offline` 通过（280 单测 + 2 集成，0 失败，含 i18n 的源码 key 双向校验与三语占位符一致性测试）。未跑 i686 交叉检查，未实跑真实 netsh 失败提示或 GUI。
+
+---
+
 ### 2027-01-02 · Windows 应用控制器生命周期审计（app）
 
 - `windows/src/app.rs`：应用事件循环结束（正常退出或返回错误）时保留 `FirewallGate::invalidate_for_shutdown` 的代次/已提交端口语义；只有 pending 目标与已提交端口不同时才提交后台收敛。收敛在线程生命周期独立于 Tokio 的标准线程执行，gate 由 `Arc` 持有；主线程最多等待 2.5 s。COM 同步调用本身无超时/取消，等待超时、worker 异常或 spawn 失败时均记日志继续退出，规则可能暂时遗留并由下次启动收敛。

@@ -9,6 +9,14 @@
 
 ---
 
+## 2027-01-02 — Windows 提示文案 i18n 补齐
+
+| 模块 | 现象 | 根因 | 修复与验证 |
+|---|---|---|---|
+| Windows 提示浮层文案 | 浮层模板已走 i18n，但嵌套在 `{err}`/`{detail}` 里的 `delete:`/`restore:`/`verify:` 前缀、`exit code N`/`exit code unknown` 兜底是硬编码英文；`engine.listen_failed` 的 `{kind}` 直接显示 `std::io::ErrorKind` 的英文 `Display`（如 `address in use`），中文/日文界面出现英文片段 | 组合错误由多个 `format!` 拼接，未接入语言表；`ErrorKind` 无本地化映射 | `firewall.rs` 的删除/恢复前缀与退出码兜底改用三语 key（`error.firewall_delete_detail`、`error.firewall_restore_detail`、`error.netsh_exit_code`、`error.netsh_exit_unknown`），复核失败去掉 `verify:` 前缀；`net.rs` 新增 `listen_error_kind` 将常见 `ErrorKind` 映射到 `engine.listen_kind.*`，其余回退本地化的 `os_error {code}`/`other`；系统/netsh 原文仍作为占位符值。更新两个 firewall 单测并新增 `net::tests::listen_error_kind_is_localized`；x64 `cargo fmt --check`、`cargo check`、`cargo clippy -- -D warnings`、`cargo test --offline`（280 单测 + 2 集成）通过。 |
+
+---
+
 ## 2027-01-02 — Windows 应用控制器生命周期审计（app）
 
 | 模块 | 现象 | 根因 | 修复与验证 |

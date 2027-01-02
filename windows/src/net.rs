@@ -746,6 +746,24 @@ pub(crate) fn format_listen_addr(host: &str, port: u32) -> String {
     }
 }
 
+/// 把 `io::ErrorKind` 映射为当前语言的监听失败原因。
+///
+/// `ErrorKind` 的 `Display` 是英文固定文案（如 `address in use`），不能直接展示；
+/// 常见 bind 失败种类走内嵌语言表，其余回退到带 OS 错误码的本地化描述。
+fn listen_error_kind(err: &io::Error) -> String {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::AddrInUse => i18n::t("engine.listen_kind.addr_in_use"),
+        ErrorKind::AddrNotAvailable => i18n::t("engine.listen_kind.addr_not_available"),
+        ErrorKind::PermissionDenied => i18n::t("engine.listen_kind.permission_denied"),
+        ErrorKind::InvalidInput => i18n::t("engine.listen_kind.invalid_input"),
+        _ => match err.raw_os_error() {
+            Some(code) => i18n::tf("engine.listen_kind.os_error", &[("code", &code)]),
+            None => i18n::t("engine.listen_kind.other"),
+        },
+    }
+}
+
 pub(crate) fn udp_receiver_stream(
     session: Arc<Session>,
     listen_ip: String,
@@ -765,9 +783,10 @@ pub(crate) fn udp_receiver_stream(
                     Err(e) => {
                         // 先拼成 String 再 await：带 `&dyn Display` 的临时值跨 await
                         // 会让整个接收流不再是 Send。
+                        let kind = listen_error_kind(&e);
                         let message = i18n::tf(
                             "engine.listen_failed",
-                            &[("addr", &bind_addr), ("kind", &e.kind())],
+                            &[("addr", &bind_addr), ("kind", &kind)],
                         );
                         let _ = output.send(Message::EngineError(message)).await;
                         return;
@@ -964,9 +983,9 @@ mod tests {
     use super::{
         MAX_UDP_DATAGRAM, SettleAfterCas, UdpRecvErrorKind, UnicastIfOutcome, audio_state_outcome,
         bitrate_kbps, classify_udp_recv_error, cmsg_data_offset, format_listen_addr,
-        parse_ipv4_source, parse_pktinfo_ifindex, pin_outcome_resets_log, reconcile_unicast_if,
-        rtp_activity_at, settle_after_failed_cas, settle_audio_state, should_log_limited,
-        should_wake_decoder,
+        listen_error_kind, parse_ipv4_source, parse_pktinfo_ifindex, pin_outcome_resets_log,
+        reconcile_unicast_if, rtp_activity_at, settle_after_failed_cas, settle_audio_state,
+        should_log_limited, should_wake_decoder,
     };
     use crate::session::{AudioInitState, DISCOVERY_GLOBAL_REPLIES_PER_SEC, Session, TokenBucket};
     use std::io;
@@ -985,6 +1004,37 @@ mod tests {
         assert_eq!(rtp_activity_at(Some(t0), false, later), Some(t0));
         assert_eq!(rtp_activity_at(None, true, t0), Some(t0));
         assert_eq!(rtp_activity_at(Some(t0), true, later), Some(later));
+    }
+
+    /// 监听失败原因按当前语言展示，不得直接落到 `ErrorKind` 的英文 `Display`；
+    /// 未单列的系统错误回退为本地化的 OS 错误码描述。
+    #[test]
+    fn listen_error_kind_is_localized() {
+        use crate::i18n;
+        for (raw, key) in [
+            (10048, "engine.listen_kind.addr_in_use"),
+            (10049, "engine.listen_kind.addr_not_available"),
+            (10013, "engine.listen_kind.permission_denied"),
+        ] {
+            let err = io::Error::from_raw_os_error(raw);
+            assert_eq!(listen_error_kind(&err), i18n::t(key), "err={err:?}");
+        }
+        let invalid = io::Error::new(io::ErrorKind::InvalidInput, "bad");
+        assert_eq!(
+            listen_error_kind(&invalid),
+            i18n::t("engine.listen_kind.invalid_input")
+        );
+        let os_code = 12345;
+        let os_err = io::Error::from_raw_os_error(os_code);
+        assert_eq!(
+            listen_error_kind(&os_err),
+            i18n::tf("engine.listen_kind.os_error", &[("code", &os_code)])
+        );
+        let other = io::Error::other("opaque");
+        assert_eq!(
+            listen_error_kind(&other),
+            i18n::t("engine.listen_kind.other")
+        );
     }
 
     #[test]

@@ -369,8 +369,10 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
   （空/All→any、单值映射、多值/未知回退 any 并日志）与 `edge=yes|no`。
 - **失败回滚与复核**：增删前保存旧规则快照；add 失败按 COM 快照恢复旧规则，delete 失败或
   存在旧快照时，add 后再经 `verify_added_rule` 复核唯一完全匹配（复核失败细节走三语
-  `error.firewall_verify_detail`，保留 `verify:` 前缀）。`netsh` 失败详情经
-  `netsh_failure_detail_from` 按 stderr→stdout（netsh 常把错误写 stdout）→退出码取，字节按
+  `error.firewall_verify_detail`）；删除/恢复旧规则的错误片段分别用三语
+  `error.firewall_delete_detail`/`error.firewall_restore_detail` 包装（无硬编码英文前缀）。`netsh` 失败详情经
+  `netsh_failure_detail_from` 按 stderr→stdout（netsh 常把错误写 stdout）→本地化退出码兜底
+  `error.netsh_exit_code`/`error.netsh_exit_unknown` 取，字节按
   UTF-8 优先、否则本机 OEM 代码页（`GetOEMCP()` + `MultiByteToWideChar`）解码。
 - **COM 线程配对**：`inspect_rules` 在实际调用的后台线程（`spawn_offline` 新建）自行
   `CoInitializeEx`，成功（S_OK/S_FALSE）时由 `ComInitGuard`（`Drop` 调 `CoUninitialize`）配对，
@@ -548,7 +550,7 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
 | `PendingDiscontinuities` | `capture.rs` | 采集 `DATA_DISCONTINUITY` 在帧边界兑现为 `M=1`（含静音段） |
 | `LoopbackCapture` 回退 | `capture.rs` | `SetEventHandle` 失败时释放 client，以无 `EVENTCALLBACK` flags 重建走轮询 |
 | `Config` 事务/设备 ID | `config.rs` | `save` 回滚；`set_auto_start` 将 Run 值与配置 `auto_start` 同事务写入失败回滚、成功后才更新内存；`DeviceIdValue` + 文件回退 `%LOCALAPPDATA%\UDP2CAL\device_id`（注册表合法时 `sync_device_id_file_if_needed` 补齐回退文件）；`normalize_listen_ip` 供 `sanitize_listen_ip` 与 `app.rs` 启动校验共用（先判 IP 字面量再套主机名限制）；`load_language`/`Config::load` 经 `i18n::normalize_code` 归一注册表 `language`；`REG_SZ` 仅 `0x`/含 `a-f` 按 hex，16 位纯数字仍十进制，回退文件严格 16 位 hex |
-| `firewall::rule_matches` / `verify_added_rule` / `wait_bounded` / `ComInitGuard` / `normalize_program_path` / `netsh_failure_detail_from` / `decode_with_codepage` | `firewall.rs` | 纯谓词校验全部规则属性（含 `remote_ports` 不限、`service` 为空、`InterfaceTypes=All`、`EdgeTraversal=false`）；程序路径经 `normalize_program_path`（`GetLongPathNameW` + Unicode 小写）归一后匹配/写入；添加后复核唯一完全匹配，失败按 COM 快照恢复旧规则，复核失败细节为三语 `error.firewall_verify_detail`；`build_add_rule_args` 不加内嵌引号并输出 `interfacetype`/`edge`；`netsh` 失败详情按 stderr→stdout→退出码并优先 UTF-8/否则 OEM 代码页解码；`inspect_rules` 在后台线程以 `ComInitGuard` 配对 `CoInitializeEx`/`CoUninitialize`（仅成功时创建）；`netsh` 子进程 `NETSH_TIMEOUT=6 s` 有界轮询（25 ms），超时 kill+wait 返回 `error.firewall_timeout`，kill 失败返回 `KillFailed` 不 `reap`，`netsh()` 以 `NetshFailure::Timeout` 直接给出超时文案、`Other` 才包 `error.firewall_cmd` |
+| `firewall::rule_matches` / `verify_added_rule` / `wait_bounded` / `ComInitGuard` / `normalize_program_path` / `netsh_failure_detail_from` / `decode_with_codepage` | `firewall.rs` | 纯谓词校验全部规则属性（含 `remote_ports` 不限、`service` 为空、`InterfaceTypes=All`、`EdgeTraversal=false`）；程序路径经 `normalize_program_path`（`GetLongPathNameW` + Unicode 小写）归一后匹配/写入；添加后复核唯一完全匹配，失败按 COM 快照恢复旧规则，复核失败细节为三语 `error.firewall_verify_detail`，删除/恢复旧规则片段为三语 `error.firewall_delete_detail`/`error.firewall_restore_detail`；`build_add_rule_args` 不加内嵌引号并输出 `interfacetype`/`edge`；`netsh` 失败详情按 stderr→stdout→本地化退出码（`error.netsh_exit_code`/`error.netsh_exit_unknown`）并优先 UTF-8/否则 OEM 代码页解码；`inspect_rules` 在后台线程以 `ComInitGuard` 配对 `CoInitializeEx`/`CoUninitialize`（仅成功时创建）；`netsh` 子进程 `NETSH_TIMEOUT=6 s` 有界轮询（25 ms），超时 kill+wait 返回 `error.firewall_timeout`，kill 失败返回 `KillFailed` 不 `reap`，`netsh()` 以 `NetshFailure::Timeout` 直接给出超时文案、`Other` 才包 `error.firewall_cmd` |
 
 ### 关键并发与生命周期命名（Android）
 
@@ -592,7 +594,10 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
 - **Windows**：`windows/lang/*.lang`（UTF-8、`key = value`、`{name}` 占位符）由
   `build.rs` 扫描后在编译期 `include_str!` 进 exe，保持单文件分发。运行时按
   `HKCU\Software\UDP2CAL\language`（空串 = 跟随系统；加载经 `i18n::normalize_code` 归一为规范语言码，未知/空白归一为空串跟随系统）选择；托盘「语言」子菜单可即时切换。
-  新增语言 = 放入一个 `.lang` 文件并重新编译，无需改 Rust 代码。
+  新增语言 = 放入一个 `.lang` 文件并重新编译，无需改 Rust 代码。提示浮层模板与组合错误片段
+  （`error.firewall_*`、`error.netsh_exit_*`、`engine.listen_kind.*`）均走语言表；`io::ErrorKind`
+  等库的英文 `Display` 不直接展示（`net.rs::listen_error_kind` 映射）。系统/netsh 原文仍作为占位符值
+  原样展示；错误按发生时刻语言生成，切换语言时模板可重译、已格式化的 Raw/占位符值不重译。
 - **Android**：`res/values/`（英文默认）+ `res/values-<tag>/strings.xml`。
   `AppLocale` 通过 `attachBaseContext` 覆盖 locale（本地化 Context 按基准 Context/语言/locale 缓存），Service 侧用 `AppLocale.s()` 取词；
   高级设置「语言」卡片（滑块松手 `onValueChangeFinished` 只提交一次）写入 `SharedPreferences.language`，随后通过

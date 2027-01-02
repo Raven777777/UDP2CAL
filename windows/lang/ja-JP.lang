@@ -51,6 +51,12 @@ notice.firewall_and_tray_failed = ポート {port} のファイアウォール�
 
 engine.audio_stream_failed = 音声出力ストリームでエラーが発生し、再構築できませんでした。VB-Cable/オーディオサービスを確認してから再度開始してください
 engine.listen_failed = {addr} で待ち受けできませんでした: {kind}（ポート使用中またはアドレス使用不可）
+engine.listen_kind.addr_in_use = アドレスは使用中です
+engine.listen_kind.addr_not_available = アドレスは利用できません
+engine.listen_kind.permission_denied = 権限がありません
+engine.listen_kind.invalid_input = 入力が無効です
+engine.listen_kind.os_error = OS エラー {code}
+engine.listen_kind.other = 不明なエラー
 engine.decoder_failed = Opus デコーダーの初期化に失敗しました
 engine.device_failed = オーディオデバイスの初期化に失敗しました（VB-Cable をインストールしてアプリを再起動してください）
 engine.audio_timeout = オーディオの初期化がタイムアウトしました（デバイスが応答しません）。オーディオサービスを確認してから再度開始してください
@@ -63,6 +69,10 @@ error.firewall_cmd = ファイアウォールコマンドの実行に失敗し�
 error.firewall_timeout = ファイアウォール操作が {secs} 秒でタイムアウトしたため終了しました
 error.firewall_lock_timeout = ファイアウォール操作のロック待ちが {secs} 秒でタイムアウトしました。再試行してください
 error.firewall_verify_detail = 完全一致のルールが 1 件だけ存在することを確認できませんでした
+error.firewall_delete_detail = 古いルールの削除に失敗しました: {err}
+error.firewall_restore_detail = 古いルールの復元に失敗しました: {err}
+error.netsh_exit_code = netsh 終了コード {code}
+error.netsh_exit_unknown = netsh 終了コード不明
 error.firewall_rule_detail = ファイアウォール規則の追加に失敗しました（管理者権限が必要です）: {detail}
 
 menu.expected_latency = 目標遅延

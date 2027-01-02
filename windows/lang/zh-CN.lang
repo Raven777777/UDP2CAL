@@ -51,6 +51,12 @@ notice.firewall_and_tray_failed = 无法为端口 {port} 添加防火墙规则�
 
 engine.audio_stream_failed = 音频输出流失效，重建失败：请检查 VB-Cable/音频服务后重新开始
 engine.listen_failed = 监听 {addr} 失败：{kind}（端口被占用或地址不可用）
+engine.listen_kind.addr_in_use = 地址已被占用
+engine.listen_kind.addr_not_available = 地址不可用
+engine.listen_kind.permission_denied = 权限不足
+engine.listen_kind.invalid_input = 输入无效
+engine.listen_kind.os_error = 系统错误码 {code}
+engine.listen_kind.other = 未知错误
 engine.decoder_failed = Opus 解码器初始化失败
 engine.device_failed = 音频设备初始化失败（请确认 VB-Cable 已安装后重启程序）
 engine.audio_timeout = 音频初始化超时（音频设备无响应），请检查音频服务后重新开始
@@ -63,6 +69,10 @@ error.firewall_cmd = 防火墙命令执行失败: {err}
 error.firewall_timeout = 防火墙操作超时（{secs} 秒），已终止
 error.firewall_lock_timeout = 等待防火墙操作锁超时（{secs} 秒），请稍后重试
 error.firewall_verify_detail = 复核未确认存在恰好一条完全匹配规则
+error.firewall_delete_detail = 删除旧规则失败: {err}
+error.firewall_restore_detail = 恢复旧规则失败: {err}
+error.netsh_exit_code = netsh 退出码 {code}
+error.netsh_exit_unknown = netsh 退出码未知
 error.firewall_rule_detail = 防火墙规则添加失败（需要管理员权限）: {detail}
 
 menu.expected_latency = 预期延迟
