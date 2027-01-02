@@ -7,8 +7,8 @@
 //!
 //! 这里用两个守卫覆盖三类 API：[`ProcessPowerGuard`] 统一管理电源类 API
 //! （`SetThreadExecutionState` 保持系统唤醒 + `SetProcessInformation` 关闭
-//! EcoQoS 降频），在进程存活期间生效、退出时恢复；[`MmcssGuard`] 只在当前
-//! 线程注册 "Pro Audio" 任务，线程结束时 `AvRevertMmThreadCharacteristics`。
+//! EcoQoS 降频，并在退出时恢复原有节流状态）；[`MmcssGuard`] 只在当前线程
+//! 注册 "Pro Audio" 任务，线程结束时 `AvRevertMmThreadCharacteristics`。
 //!
 //! 所有失败路径只告警、不阻断启动：MMCSS 注册失败回退到
 //! `THREAD_PRIORITY_HIGHEST`（再失败告警并保持当前优先级）；电源类 API 失败
@@ -20,7 +20,7 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentProcess,
-    GetCurrentThread, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetCurrentThread, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     ProcessPowerThrottling, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
@@ -34,7 +34,7 @@ use crate::{defer_logf, logf};
 /// `ES_CONTINUOUS` 状态绑定在调用线程上，线程退出即失效。
 pub struct ProcessPowerGuard {
     execution_state_set: bool,
-    throttling_disabled: bool,
+    throttling_original_state: Option<PROCESS_POWER_THROTTLING_STATE>,
     /// 使本类型 `!Send`/`!Sync`：必须在主线程创建并持有到进程退出，
     /// 保证 Drop 与 acquire 在同一线程执行。
     _not_send: std::marker::PhantomData<*const ()>,
@@ -52,26 +52,42 @@ impl ProcessPowerGuard {
             logf!("[Power] SetThreadExecutionState 失败，系统仍可能休眠");
         }
 
-        // StateMask = 0 表示解除 EXECUTION_SPEED 节流；Win10 1709+ 才支持，
-        // 旧系统/组策略拒绝时保持系统默认行为。
-        let state = PROCESS_POWER_THROTTLING_STATE {
+        // 先读取完整原状态，退出时逐字段恢复；否则盲目重新打开节流会覆盖
+        // 进程进入守卫前已有的显式电源策略。Win10 1709+ 才支持，旧系统/策略
+        // 拒绝查询时不改 EcoQoS，避免无法可靠恢复。
+        let mut previous_state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: 0,
+            ..Default::default()
         };
         // SAFETY: GetCurrentProcess 返回伪句柄（无需关闭），结构体指针与
         // 声明长度严格对应。
-        let throttling_disabled = unsafe {
-            SetProcessInformation(
+        let previous_state_read = unsafe {
+            GetProcessInformation(
                 GetCurrentProcess(),
                 ProcessPowerThrottling,
-                &state as *const _ as *const core::ffi::c_void,
+                &mut previous_state as *mut _ as *mut core::ffi::c_void,
                 std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
             )
             .is_ok()
         };
-        if !throttling_disabled {
-            logf!("[Power] 关闭 EcoQoS 降频失败，后台运行时可能被降频");
+        let throttling_original_state = if previous_state_read {
+            let state = disable_execution_speed(previous_state);
+            // SAFETY: GetCurrentProcess 返回伪句柄；state 的类型和长度匹配 API。
+            let disabled = unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    &state as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                )
+                .is_ok()
+            };
+            disabled.then_some(previous_state)
+        } else {
+            None
+        };
+        if throttling_original_state.is_none() {
+            logf!("[Power] EcoQoS 状态读取或关闭失败，保持系统原策略，后台运行时可能被降频");
         } else if execution_state_set {
             logf!("[Power] 已保持系统唤醒并关闭 EcoQoS 降频");
         } else {
@@ -80,7 +96,7 @@ impl ProcessPowerGuard {
 
         Self {
             execution_state_set,
-            throttling_disabled,
+            throttling_original_state,
             _not_send: std::marker::PhantomData,
         }
     }
@@ -94,14 +110,9 @@ impl Drop for ProcessPowerGuard {
                 SetThreadExecutionState(ES_CONTINUOUS);
             }
         }
-        if self.throttling_disabled {
-            // StateMask 置位 = 重新允许系统按默认策略节流。
-            let state = PROCESS_POWER_THROTTLING_STATE {
-                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            };
-            // SAFETY: 同 acquire；失败无需处理，进程即将退出。
+        if let Some(state) = self.throttling_original_state {
+            // SAFETY: 同 acquire；传回的状态是进入守卫前由 GetProcessInformation
+            // 取得的完整快照，失败时进程即将退出。
             unsafe {
                 let _ = SetProcessInformation(
                     GetCurrentProcess(),
@@ -164,4 +175,61 @@ pub(crate) fn boost_current_thread(label: &str, role: &str) -> MmcssGuard {
         }
     }
     mmcss
+}
+
+fn disable_execution_speed(
+    mut state: PROCESS_POWER_THROTTLING_STATE,
+) -> PROCESS_POWER_THROTTLING_STATE {
+    state.ControlMask |= PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask &= !PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+
+    #[test]
+    fn disabling_execution_speed_preserves_other_process_throttling_bits() {
+        let original = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        };
+        let disabled = disable_execution_speed(original);
+
+        assert_eq!(
+            disabled.ControlMask,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+                | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        );
+        assert_eq!(
+            disabled.StateMask,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        );
+        // Guard stores and later restores this exact snapshot, including whether
+        // ExecutionSpeed was controlled or enabled before acquisition.
+        assert_eq!(
+            original.ControlMask,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        );
+        assert_eq!(
+            original.StateMask,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        );
+    }
+
+    #[test]
+    fn disabling_execution_speed_clears_a_previously_enabled_throttle_bit() {
+        let original = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        let disabled = disable_execution_speed(original);
+        assert_eq!(disabled.ControlMask, original.ControlMask);
+        assert_eq!(disabled.StateMask, 0);
+        assert_eq!(original.StateMask, PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+    }
 }

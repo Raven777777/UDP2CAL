@@ -437,8 +437,8 @@ impl JitterBuffer {
 
         // ── 序号滞后不再是断点 ──
         //
-        // 槽位按时间戳查找（`store` 只找空槽，`pull` 用 `find_ts`），序号只用于
-        // 诊断与“同序号重复”的粗略过滤。因此 `ext_seq < next_seq` 但时间戳
+        // 槽位按时间戳查找（`store` 只找空槽，`pull` 用 `find_ts`），序号用于
+        // 序号跨度/断点诊断；重复按时间戳识别。因此 `ext_seq < next_seq` 但时间戳
         // 合法且未重复的包就是**真实的新音频**：直接接纳，绝不因序号滞后而
         // 清空整条缓冲。DTX 期间发送端只推进时间戳不推进序号，恢复包必然
         // 落在这条路径上。
@@ -1104,7 +1104,9 @@ mod tests {
         insert(&mut jb, 1, 480, false, 2);
         let before = jb.lost_estimate();
         assert_eq!(insert(&mut jb, 1, 480, false, 9), InsertResult::Dropped);
-        assert_eq!(jb.stats.duplicate, 1);
+        // 即使序列号不同，只要占用同一播放时间戳，仍然是槽位重复。
+        assert_eq!(insert(&mut jb, 2, 480, false, 10), InsertResult::Dropped);
+        assert_eq!(jb.stats.duplicate, 2);
         assert_eq!(jb.lost_estimate(), before, "重复包不得抬高丢包估计");
     }
 

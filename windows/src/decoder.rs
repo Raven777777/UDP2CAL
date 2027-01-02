@@ -10,10 +10,6 @@ use std::convert::TryFrom;
 
 use crate::protocol::rtp::OPUS_FRAME_SAMPLES;
 
-/// Opus 单声道最大帧长 120 ms = 5760 采样；解码缓冲按上限分配，
-/// 实际只接受 480 采样（10 ms）的结果。
-const MAX_FRAME_SAMPLES: usize = 5760;
-
 /// Deep PLC 运行时开关：解码复杂度 ≥5 且库以 OPUS_DEEP_PLC 构建时启用
 const DEEP_PLC_COMPLEXITY: u8 = 5;
 
@@ -36,7 +32,7 @@ impl OpusDecoder {
         let _ = decoder.set_complexity(DEEP_PLC_COMPLEXITY);
         Ok(Self {
             decoder,
-            pcm_buf: vec![0.0f32; MAX_FRAME_SAMPLES],
+            pcm_buf: vec![0.0f32; OPUS_FRAME_SAMPLES as usize],
             last_decoded_celt_only: None,
         })
     }
@@ -769,6 +765,11 @@ mod tests {
         let mut buf = vec![0u8; 1500];
         let len = enc.encode_float(&pcm, &mut buf).expect("encode");
         let mut dec = OpusDecoder::new().expect("create decoder");
+        assert_eq!(
+            dec.pcm_buf.len(),
+            FRAME,
+            "scratch buffer is one 10 ms frame"
+        );
         assert_eq!(dec.decode(&buf[..len]), Some(FRAME));
         assert_eq!(dec.last_packet_duration(), Some(OPUS_FRAME_SAMPLES));
         assert_eq!(dec.pcm_mut(FRAME).len(), FRAME);

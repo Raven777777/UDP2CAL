@@ -302,10 +302,14 @@ fn try_inspect_rules(exe: &str, audio_port: u16) -> Option<RuleInspection> {
             };
             let _ = VariantClear(&mut var[0]);
             let Some(rule) = rule else {
-                continue;
+                // 未能识别枚举项时无法排除它也是同名规则；不得把部分扫描当成完整命中。
+                complete = false;
+                break;
             };
             let Ok(name) = rule.Name() else {
-                continue;
+                // 名称读取失败时也无法证明剩余同名规则唯一。
+                complete = false;
+                break;
             };
             // 防火墙规则名按大小写不敏感匹配（netsh 用任意大小写都能查到同一条），
             // 同名判定必须同样不敏感，否则大小写变体的重复规则会绕过防重复保护

@@ -664,7 +664,7 @@ JitterBuffer {
 
 - 扩展序号超出重排窗口（`ext_seq ≥ next_seq + 64`）且时间戳相位正常的包只丢弃并计 `overflow`，**不得重同步**（会连带丢掉已缓冲的约 640 ms 音频）。非整帧相位重同步只作用于未迟到的未来包，见步 4 与 §7.7。本步内，只有 `M=1` 且跳变超过 `RESYNC_GAP_MS` 的包，或连续 3 个 `M=0` 的 640 ms 远跳包，才重建。
 - 非 `M=1`、帧对齐、`ext_ts - next_ts > 64 × 480`（640 ms）的包：单包丢弃并计 `overflow`（防止伪造包把水位钉在高位）；连续第 3 个视为 marker 丢失的合法断流或播放头冻结，按 §7.7 以该包重同步。该启发式允许伪造者连发 3 个远跳触发一次重同步（与 `M=1` 重同步同级）；单个 `M=0` 帧对齐包不会拉高 `highest_ts`/水位，也不会被当成音频播放。
-- 时间戳是播放顺序的权威；序列号用于重复检测与断点识别。**真正迟到的包先按 `ext_ts < next_ts` 丢弃，不得回退播放头；帧相位检查只处理 `ext_ts >= next_ts` 的未来包**。序号落后于 `next_seq` 而时间戳合法且未重复时，结论是"发生了断点"，不是"包迟到"；此时正常入槽并计 `seq_realign`。
+- 时间戳是播放顺序与槽内重复检测的权威；序列号用于序号跨度、丢包估计与断点诊断。**真正迟到的包先按 `ext_ts < next_ts` 丢弃，不得回退播放头；帧相位检查只处理 `ext_ts >= next_ts` 的未来包**。序号落后于 `next_seq` 而时间戳合法且未重复时，结论是"发生了断点"，不是"包迟到"；此时正常入槽并计 `seq_realign`。
 - 不得在插入路径上调用 Opus 解码。
 
 ### 7.5 播放算法
@@ -1155,12 +1155,12 @@ cpal 输出回调（只 pop PCM、填静音、更新 played_frames）
 - 解码输出缓冲只给一帧（480 采样/声道）；调用 `decode_float` 前先校验包帧样本数恰为 480，2.5/5/20/40 ms 等非 10 ms 帧直接拒绝，避免污染 libopus 后续状态。
 - Windows 接收侧 FEC 前瞻（`peek_current`）在 `pull_and_trim` 的同一抖动缓冲锁内与 `pull` 同一快照完成（只读拷贝负载），锁外只做 Opus `decode_fec`/PLC，避免锁外二次加锁期间 rebase/reset 把新时间线包当作旧时间线 LBRR；Android 按其实现（锁外只读 peek）。trim 解码在抖动缓冲锁外执行，失败补一帧 `conceal`，保持解码器时间线连续。
 - 设备时钟采样以 seqlock（成对奇偶序号）发布，解码线程读到一致快照才喂前馈；`device_clock_sample()` 无采样时跳过本次前馈，不混入 `Instant::now()`。
-- `WaterSnapshot` 在 `jb.pull` 之前同一时刻取 `jb.water_ms()`、`ring_frames`、`dev_frames`，并用向上取整换算 ms（§7.10）。`underrun` 仅在 `playback_active` 时累计；`FEC_FRAMES` 仅统计真实携带 LBRR、解码成功且上一包非 CELT-only 的帧；`decode`/`decode_fec` 失败或 PLC 后模式置未知，保守不计 FEC 直到下一次成功解码。
+- `WaterSnapshot` 在 `jb.pull` 前组合先读取的 `ring_frames`/`dev_frames` 与锁内的 `jb.water_ms()`（并非跨线程原子快照），并用向上取整换算 ms（§7.10）。`underrun` 仅在 `playback_active` 时累计；`FEC_FRAMES` 仅统计真实携带 LBRR、解码成功且上一包非 CELT-only 的帧；`decode`/`decode_fec` 失败或 PLC 后模式置未知，保守不计 FEC 直到下一次成功解码。
 - Windows 主/发现接收缓冲为最大 UDP 数据报 65535 字节；接收错误按 `classify_udp_recv_error` 分类：`WSAEMSGSIZE`/中断不睡眠，`WSAECONNRESET` 短退避 10 ms，其它 50 ms。500 ms 周期 `StatusUpdate` 在所有路径（含超时/丢弃 RTP）末尾执行；无新包时推送 0 码率/当前电平。仅被接纳或超时 reset 的 RTP 唤醒解码线程。
 - 反向采集 `LoopbackCapture` 在 `SetEventHandle` 失败时释放当前 client，用不含 `EVENTCALLBACK` 的 flags 重建 client 以轮询模式运行；采集侧 `endpoint_switch_detected`/连续读错不重置 `last_frame_at` 等时间线状态。
 - `Pull::Wait` 兜底轮询间隔为 20 ms（原 4 ms），避免无事件唤醒时的高频轮询。
 - **空闲恢复**：RTP 连续空闲超过 1 s（`RTP_IDLE_RESET_MS`）后，下个通过校验的包到达时先比较其扩展时间戳与抖动缓冲的下一个期望时间戳：只有落后于 `next_ts` 才 `JitterBuffer.reset()` 并按首包重新起播；时间戳接续（DTX 静音恢复）的包直接正常插入，不得无条件复位。
-- `played_frames`、设备时钟采样与 `device_latency_us` 用原子变量发布；解码线程据此算
+- `played_frames`、设备时钟采样与写入后在途量 `device_latency`（设备帧）用原子变量发布；解码线程据此算
   `ring_ms`/`pipe_ms` 与可听点，但不用它们反算“播放头媒体时间戳”去驱动播放判定。
 - 网络线程、解码线程、音频回调之间的唯一共享是抖动缓冲（锁/无锁队列）和 PCM 环；不得共享可变 Opus 实例。
 - 删除 v2 的 `recv_timeout(30ms)`、60 ms PLC 计时、`Instant` 重排衰减、3 秒漂移 EMA。

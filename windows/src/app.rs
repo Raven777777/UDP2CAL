@@ -69,6 +69,8 @@ const PENDING_START_TIMEOUT: Duration = Duration::from_secs(12);
 const FIREWALL_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// `try_lock` 轮询间隔。
 const FIREWALL_LOCK_POLL: Duration = Duration::from_millis(25);
+/// Main-thread shutdown wait for detached firewall reconciliation. COM itself has no timeout.
+const SHUTDOWN_FIREWALL_WAIT: Duration = Duration::from_millis(2_500);
 
 #[derive(Debug, Clone)]
 pub(crate) enum FirewallOutcome {
@@ -155,6 +157,15 @@ impl FirewallGate {
         self.port.store(effective_port, Ordering::SeqCst);
         self.generation.store(next_generation, Ordering::SeqCst);
     }
+
+    /// 退出时使所有后台结果失效；仅返回确实不同于已提交值的 pending 端口，
+    /// 调用方只在该情况下执行外部规则恢复。
+    fn invalidate_for_shutdown(&self) -> Option<u32> {
+        let (_, pending_port) = self.snapshot();
+        let committed_port = self.committed_port();
+        self.invalidate(self.generation().wrapping_add(1), committed_port);
+        (pending_port != committed_port).then_some(committed_port)
+    }
 }
 
 /// 纯判定：目标代次与端口都一致才允许执行/应用防火墙任务结果。
@@ -193,6 +204,88 @@ fn lock_until<'a, T>(
 
 fn lock_firewall_until(deadline: Instant) -> Option<std::sync::MutexGuard<'static, ()>> {
     lock_until(&FIREWALL_LOCK, deadline, FIREWALL_LOCK_POLL)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownWorkerWait {
+    Completed,
+    TimedOut,
+    WorkerFailed,
+    SpawnFailed,
+}
+
+/// 在线程中启动退出收敛任务，主线程只等待固定预算。
+/// 调用方返回后，worker 仍可能阻塞在同步 COM 调用中。
+fn run_shutdown_worker<F>(
+    task: impl FnOnce() + Send + 'static,
+    timeout: Duration,
+    spawn: F,
+) -> ShutdownWorkerWait
+where
+    F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    if spawn(Box::new(move || {
+        task();
+        let _ = done_tx.send(());
+    }))
+    .is_err()
+    {
+        return ShutdownWorkerWait::SpawnFailed;
+    }
+    match done_rx.recv_timeout(timeout) {
+        Ok(()) => ShutdownWorkerWait::Completed,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ShutdownWorkerWait::TimedOut,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => ShutdownWorkerWait::WorkerFailed,
+    }
+}
+
+/// 使 pending 防火墙结果失效，再在线程生命周期独立于 Tokio 的标准线程中收敛。
+/// COM 调用无法取消/超时，因此事件循环线程最多等待 2.5 s。
+fn shutdown_firewall(gate: &Arc<FirewallGate>) {
+    // Normal operation / startup-only rules need no shutdown mutation. Only reconcile
+    // a distinct pending port, and preserve the committed-port generation invalidation.
+    let Some(committed_port) = gate.invalidate_for_shutdown() else {
+        return;
+    };
+    let shutdown_generation = gate.generation();
+
+    let gate = Arc::clone(gate);
+    let wait = run_shutdown_worker(
+        move || {
+            let Some(_guard) = lock_firewall_until(Instant::now() + FIREWALL_LOCK_WAIT) else {
+                logf!("[Firewall] 退出后台任务等待防火墙锁超时；规则可能遗留至下次启动收敛");
+                return;
+            };
+            if !gate.is_current(shutdown_generation, committed_port) {
+                logf!("[Firewall] 退出后台任务目标已变化，跳过收敛");
+                return;
+            }
+            match u16::try_from(committed_port) {
+                Ok(port) if port != 0 => converge_rule_to_port(port),
+                _ => logf!("[Firewall] 退出时已提交端口无效（{committed_port}），跳过规则收敛"),
+            }
+        },
+        SHUTDOWN_FIREWALL_WAIT,
+        |task| {
+            std::thread::Builder::new()
+                .name("udp2cal-firewall-shutdown".to_string())
+                .spawn(task)
+                .map(drop)
+        },
+    );
+    match wait {
+        ShutdownWorkerWait::Completed => {}
+        ShutdownWorkerWait::TimedOut => logf!(
+            "[Firewall] 退出防火墙收敛等待超过 2.5 s；COM 无法取消，继续退出，规则可能遗留至下次启动收敛"
+        ),
+        ShutdownWorkerWait::WorkerFailed => {
+            logf!("[Firewall] 退出防火墙收敛线程异常结束；继续退出，规则可能遗留至下次启动收敛")
+        }
+        ShutdownWorkerWait::SpawnFailed => {
+            logf!("[Firewall] 无法创建退出防火墙收敛线程；继续退出，规则可能遗留至下次启动收敛")
+        }
+    }
 }
 
 /// 持锁调用返回后的目标判定（纯函数）：仍为当前目标 / 需收敛到已提交端口 /
@@ -851,6 +944,7 @@ pub(crate) fn run() -> Result<(), iced::Error> {
 
     // 主窗体
     let ui_session = Arc::clone(&session);
+    let shutdown_gate = Arc::clone(&firewall_gate);
     let result = iced::application(
         move || {
             // 复用启动时已读出的配置：boot 是 `Fn`，克隆一份即可，
@@ -933,8 +1027,9 @@ pub(crate) fn run() -> Result<(), iced::Error> {
     })
     .run();
 
-    // 事件循环已结束（无论正常退出还是出错）：实时线程经延迟队列入队的
-    // 日志在这里最后落盘一次，不依赖下一次 StatusUpdate。
+    // 事件循环已结束（无论正常退出还是出错）：先使后台防火墙任务失效，
+    // 防止 pending 端口规则在 UI 不再消费结果时遗留；再落盘实时线程日志。
+    shutdown_firewall(&shutdown_gate);
     logger::flush_deferred();
 
     // 事件循环已结束：在主线程显式释放唯一持有的托盘对象，触发平台 Drop
@@ -1910,9 +2005,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shutdown_worker_wait_reports_completion_timeout_and_spawn_failure() {
+        let completed = run_shutdown_worker(
+            || {},
+            Duration::from_secs(1),
+            |task| std::thread::Builder::new().spawn(task).map(drop),
+        );
+        assert_eq!(completed, ShutdownWorkerWait::Completed);
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let timed_out = run_shutdown_worker(
+            move || {
+                let _ = release_rx.recv();
+            },
+            SHUTDOWN_FIREWALL_WAIT,
+            |task| std::thread::Builder::new().spawn(task).map(drop),
+        );
+        assert_eq!(timed_out, ShutdownWorkerWait::TimedOut);
+        assert!(started.elapsed() >= SHUTDOWN_FIREWALL_WAIT);
+        assert!(started.elapsed() < SHUTDOWN_FIREWALL_WAIT + Duration::from_secs(2));
+        drop(release_tx); // release the detached test worker
+
+        let spawn_failed = run_shutdown_worker(
+            || {},
+            SHUTDOWN_FIREWALL_WAIT,
+            |_| Err(std::io::Error::other("injected spawn failure")),
+        );
+        assert_eq!(spawn_failed, ShutdownWorkerWait::SpawnFailed);
+        assert_eq!(SHUTDOWN_FIREWALL_WAIT, Duration::from_millis(2_500));
+    }
+
+    #[test]
+    fn shutdown_worker_panic_is_reported_without_waiting_forever() {
+        let outcome = run_shutdown_worker(
+            || panic!("injected worker panic"),
+            Duration::from_secs(1),
+            |task| std::thread::Builder::new().spawn(task).map(drop),
+        );
+        assert_eq!(outcome, ShutdownWorkerWait::WorkerFailed);
+    }
+
     /// FirewallGate 提交语义：new 初始化 committed 为启动有效端口；begin_start
     /// 只改 pending 端口不改 committed；commit_port 更新已提交端口；
     /// invalidate 推进代次/回退有效端口但不改已提交端口。
+    #[test]
+    fn shutdown_invalidates_pending_port_and_keeps_committed_target() {
+        let gate = FirewallGate::new(44044);
+        gate.begin_start(1, 44045);
+
+        assert_eq!(gate.invalidate_for_shutdown(), Some(44044));
+
+        assert_eq!(gate.snapshot(), (2, 44044));
+        assert_eq!(gate.committed_port(), 44044);
+        assert!(!gate.is_current(1, 44045));
+    }
+
     #[test]
     fn firewall_gate_committed_port_only_updated_at_commit_points() {
         let gate = FirewallGate::new(44044);

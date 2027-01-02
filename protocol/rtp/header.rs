@@ -100,7 +100,7 @@ pub fn parse(buf: &[u8]) -> Result<RtpPacket<'_>, RtpError> {
 
 /// 写入完整 RTP 包（头部 + 负载），返回总字节数。
 ///
-/// 负载为空或超过 1275 字节时返回 `None`：**不得截断**，截断会产生非法 Opus 包。
+/// 负载为空、SSRC 为 0 或超过 1275 字节时返回 `None`：**不得截断**，截断会产生非法 Opus 包。
 pub fn write_packet(
     dest: &mut [u8],
     marker: bool,
@@ -109,7 +109,7 @@ pub fn write_packet(
     ssrc: u32,
     payload: &[u8],
 ) -> Option<usize> {
-    if payload.is_empty() || payload.len() > OPUS_MAX_PAYLOAD {
+    if ssrc == 0 || payload.is_empty() || payload.len() > OPUS_MAX_PAYLOAD {
         return None;
     }
     let total = RTP_HEADER_SIZE + payload.len();
@@ -125,20 +125,28 @@ pub fn write_packet(
 /// 用 16 位有符号差值把 `seq` 扩展到 `highest` 所在的 64 位时间线。
 ///
 /// 乱序窗口远小于 32768，因此有符号差值不会误判方向：
-/// `highest = 65535, seq = 0` → `65536`。
+/// `highest = 65535, seq = 0` → `65536`。超出 `u64` 时间线边界时饱和。
 #[inline]
 pub fn extend_seq(highest: u64, seq: u16) -> u64 {
     let diff = seq.wrapping_sub(highest as u16) as i16 as i64;
-    (highest as i64 + diff).max(0) as u64
+    if diff >= 0 {
+        highest.saturating_add(diff as u64)
+    } else {
+        highest.saturating_sub(diff.unsigned_abs())
+    }
 }
 
 /// 用 32 位有符号差值把 `ts` 扩展到 `highest` 所在的 64 位时间线。
 ///
-/// `highest = 0xFFFF_FF00, ts = 0x0000_00E0` → `0x1_0000_00E0`。
+/// `highest = 0xFFFF_FF00, ts = 0x0000_00E0` → `0x1_0000_00E0`。超出 `u64` 时间线边界时饱和。
 #[inline]
 pub fn extend_ts(highest: u64, ts: u32) -> u64 {
     let diff = ts.wrapping_sub(highest as u32) as i32 as i64;
-    (highest as i64 + diff).max(0) as u64
+    if diff >= 0 {
+        highest.saturating_add(diff as u64)
+    } else {
+        highest.saturating_sub(diff.unsigned_abs())
+    }
 }
 
 #[cfg(test)]
@@ -228,6 +236,7 @@ mod tests {
         );
         assert_eq!(UDP_IP_MAX_PACKET, 1315);
         assert!(write_packet(&mut buf, false, 1, 0, 7, &vec![0u8; 1276]).is_none());
+        assert!(write_packet(&mut buf, false, 1, 0, 0, &[1]).is_none());
         assert!(write_packet(&mut buf, false, 1, 0, 7, &[]).is_none());
         // 缓冲区不足
         let mut small = vec![0u8; 20];
@@ -245,6 +254,10 @@ mod tests {
         assert_eq!(extend_seq(100, 97), 97);
         // 大跨度前跳
         assert_eq!(extend_seq(100, 30000), 30000);
+        // 任意 u64 时间线边界不回绕成 0 或在 debug 构建中溢出。
+        assert_eq!(extend_seq(u64::MAX, u16::MAX), u64::MAX);
+        assert_eq!(extend_seq(u64::MAX, 0), u64::MAX);
+        assert_eq!(extend_seq(u64::MAX - 10, 0), u64::MAX);
     }
 
     #[test]
@@ -253,5 +266,9 @@ mod tests {
         assert_eq!(extend_ts(0xFFFF_FFFF, 0x1DF), 0x1_0000_01DF);
         assert_eq!(extend_ts(480, 960), 960);
         assert_eq!(extend_ts(960, 480), 480);
+        // 任意 u64 时间线边界不回绕成 0 或在 debug 构建中溢出。
+        assert_eq!(extend_ts(u64::MAX, u32::MAX), u64::MAX);
+        assert_eq!(extend_ts(u64::MAX, 0), u64::MAX);
+        assert_eq!(extend_ts(u64::MAX - 10, 0), u64::MAX);
     }
 }

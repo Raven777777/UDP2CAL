@@ -752,9 +752,13 @@ impl Session {
         generation
     }
 
-    /// 释放锁后收尾：清理重试状态并按新代号停止旧反向发送器。
+    /// 释放锁后收尾：只清理刚释放绑定的重试状态，并按新代号停止旧反向发送器。
+    ///
+    /// `p2p` 锁释放后新会话可能先于本函数继续运行；无条件清空重试状态会误删
+    /// 新代号刚设置的 2 s 死线程重试窗口。清理代号只可能属于刚释放的绑定，
+    /// 使迟到收尾不会影响后续会话。
     fn finish_reset(&self, generation: u64) {
-        self.clear_reverse_retry();
+        self.clear_reverse_retry_for(generation.wrapping_sub(1));
         self.stop_reverse_sender(generation);
     }
 
@@ -1315,14 +1319,6 @@ impl Session {
         if retry.is_some_and(|(g, _)| g == generation) {
             *retry = None;
         }
-    }
-
-    fn clear_reverse_retry(&self) {
-        *self
-            .reverse
-            .retry_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     // ── 控制包处理 ──

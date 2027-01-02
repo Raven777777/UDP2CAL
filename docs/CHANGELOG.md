@@ -5,7 +5,42 @@
 
 ---
 
+### 2027-01-02 · Windows 应用控制器生命周期审计（app）
+
+- `windows/src/app.rs`：应用事件循环结束（正常退出或返回错误）时保留 `FirewallGate::invalidate_for_shutdown` 的代次/已提交端口语义；只有 pending 目标与已提交端口不同时才提交后台收敛。收敛在线程生命周期独立于 Tokio 的标准线程执行，gate 由 `Arc` 持有；主线程最多等待 2.5 s。COM 同步调用本身无超时/取消，等待超时、worker 异常或 spawn 失败时均记日志继续退出，规则可能暂时遗留并由下次启动收敛。
+- 新增退出 worker 完成、预算超时、spawn 失败与 worker panic 的确定性测试；不模拟真实 COM 行为。
+- 验证：Windows x64/i686 `cargo fmt --check` 均通过；`cargo test --offline` 各 279 单测 + 2 集成通过；`cargo check --offline --all-targets` 与 `cargo clippy --offline --all-targets -- -D warnings` 两架构均通过。未实跑真实 netsh/COM 故障或 GUI 退出交错。
+
+---
+
 ## v1.5.6 — 2026-12-26 · Android 界面重构、依赖剪枝、Opus 按需拉取与全链路加固
+
+### 2027-01-02 · Windows 配置与注册表审计（config）
+
+- `windows/src/config.rs`：配置保存回滚与开机自启事务不再把所有注册表快照读取错误都吞成“值不存在”。仅 NotFound 按缺失处理；权限等读取错误在开始写入前返回，避免失败回滚误删未知旧值。新增快照错误分类回归测试；既有注册表原始值恢复和自启事务语义不变。
+- 验证：Windows x64/i686 `cargo fmt --check`、`cargo test --offline`（各 275 单测 + 2 集成，0 失败）、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets -- -D warnings` 均通过。未对真实 ACL 拒绝读取场景做集成模拟；权限错误分类由单测覆盖。
+
+### 2027-01-02 · Windows 高精度等待定时器审计（hires）
+
+- `windows/src/hires.rs`：不再忽略 `WaitForSingleObject` 的 `WAIT_FAILED`；等待 API 失败时改用至多 50 ms 的粗睡回退，再重新核对截止时间，避免重武装/等待持续失败时空转。新增无效句柄回归测试。
+- 验证：Windows x64/i686 `cargo fmt --check`、`cargo test --offline`（各 274 单测 + 2 集成，0 失败）、x64 `cargo check --offline --all-targets` 与 `cargo clippy --offline --all-targets -- -D warnings`、i686 `cargo check --offline --all-targets` 均通过；未单独模拟真实定时器句柄失效后的等待 API 故障时序。
+
+### 2027-01-02 · Windows 环回采集与 RTP 发送审计（capture）
+
+- `windows/src/capture.rs`：WASAPI 环回线程现在要求 `CoInitializeEx` 成功后才进入编码器/设备/socket 初始化；COM 初始化失败时记录 HRESULT 并退出线程，避免在未初始化的 apartment 上继续调用 COM/WASAPI 并落入反复采集重建等待。成功初始化（含 S_FALSE）仍由 `ComGuard` 配对一次 `CoUninitialize`。
+- 审计确认事件句柄/COM 资源按 RAII 释放、`GetBuffer` 成功路径配对 `ReleaseBuffer`、静音/断续标记和时间戳/序号语义保持既有规则；没有改 RTP 格式或外层会话生命周期。
+- 验证：Windows `cargo fmt --check`、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets -- -D warnings` 均通过；`cargo test --offline` 通过（270 单测 + 2 集成，0 失败）。没有为 COM 初始化错误新增可注入测试；未做真实 WASAPI 设备实跑。
+
+### 2027-01-02 · Windows Opus 解码器审计（decoder）
+
+- `windows/src/decoder.rs` 的实际解码、FEC、PLC 与 `pcm_mut` 路径都只处理固定的 480 个单声道采样；将 scratch PCM 缓冲从 5760 个 `f32` 缩为 480 个，减少每个解码器 5280 个 `f32` 的常驻分配，不改变协议或成功解码长度。新增真实编码包回归断言缓冲容量为一帧。
+- 验证：Windows `cargo fmt --check`、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets` 均通过；`cargo test --offline` 通过（269 单测 + 2 集成，0 失败）。未做 GUI/WASAPI 实时设备实跑。
+
+### 2027-01-02 · Windows 播放输出审计（audio）
+
+- 输出流的设备枚举、配置查询、固定/默认缓冲构建与请求播放共享 2.5 s 等待预算；取消后的迟到流在工作线程释放。
+- PCM 环按模距离计算水位并落地 flush，避免 32 位位置回绕破坏队列；回调批量读出并推进读指针，不增加锁或分配。
+- 每次开流以 WASAPI QPC 配对本地 `Instant`，重建后采样仍使用本地时间轴；设备延迟直接以设备帧发布，保留本批写入后口径。
 
 ### 2027-01-02 · Windows 端逐文件审计（session/audio）
 
@@ -15,8 +50,11 @@
 - `windows/src/session/audio.rs`：空闲等待改为函数内循环 `park_timeout(50 ms)`，仅当 `session.running()` 为真或音频代次过期才 break；音频回调每批 `unpark()` 不再把空闲解码线程驱动成 ~100 Hz 空转。一次性清理仅在首次进入（`!self.idle`）执行。
 - `windows/src/session/audio.rs`：`reset_on_epoch_change` 清理顺序与 `handle_idle` 一致——先 `set_playback_active(false)` 关闭欠载计数门控，再 `flush()` 冲刷环并重置统计窗口。
 - `windows/src/session/audio.rs`：裁剪 tick 的 `audible_ts` 改用裁剪循环结束之后、本次 `jb.pull` 之前的播放头（被裁帧已推进时间线但 PCM 被丢弃，不作为可听点），避免 `arrival_of` 指到更早帧造成 `LATENCY_MS` 瞬时高估；`water_snapshot` 仍在裁剪前同一时刻生成，水位守恒不变。
-- 测试：`session/audio.rs` 新增 6 项单测——`pull_and_trim_peeks_fec_payload_within_jitter_lock`（中段洞 PLC 在锁内前瞻到 ts=1440 下一包 `Some(5)` 且 `payload` 为下一包负载、peek 不消费）、`entering_idle_clears_rms_window_and_playback_gate`、`handle_idle_ignores_unparks_and_timeout_until_running_changes`（跨越 50 ms 超时轮询仍不提前返回）、`handle_idle_wakes_promptly_when_running_changes`、`epoch_change_clears_rms_window_and_playback_gate`（含 `playback_active` 复位与新旧窗口电平）、`trim_uses_post_trim_playhead_for_audible_ts`（构造 12 帧裁剪并验证到达记录指向裁剪后播放头）。
-- 文档同步：`docs/LATENCY_CALIBRATION.md` 修正 `water_ms = jb.water_ms() + pipe_ms`（`pipe_ms` 为 ring+dev 向上取整）与 `LATENCY_MS`/`device_ms` 实际口径（`LATENCY_MS` 仅在 `arrival_of(audible_ts)` 查不到时跳过，`device_ms` 每轮发布 `aw.device_latency_ms()`）；`docs/ARCHITECTURE.md` 同步水位公式、FEC 锁内前瞻、空闲等待、重建代次复核、RMS 清理与裁剪播放头语义；`docs/FEATURES.md` 同步 FEC 锁内快照说明；`docs/BUGFIX.md` 追加审计表第 16 行并更新验证数字。
+- `windows/src/session/audio.rs`：`pull_and_trim` 在持有 jitter 锁后复核 `jb.epoch == last_epoch`；若 epoch 在 `reset_on_epoch_change` 读取后、实际 pull 前变化，跳过本轮 pull 并回到循环顶部完成 decoder/PCM 状态复位，避免用旧解码器消费新时间线包。新增 `pull_rechecks_epoch_under_jitter_lock_before_consuming_new_timeline`，验证新 epoch 的槽位与播放头保持未消费。
+- 测试：`session/audio.rs` 新增 7 项单测——`pull_and_trim_peeks_fec_payload_within_jitter_lock`（中段洞 PLC 在锁内前瞻到 ts=1440 下一包 `Some(5)` 且 `payload` 为下一包负载、peek 不消费）、`pull_rechecks_epoch_under_jitter_lock_before_consuming_new_timeline`、`entering_idle_clears_rms_window_and_playback_gate`、`handle_idle_ignores_unparks_and_timeout_until_running_changes`（跨越 50 ms 超时轮询仍不提前返回）、`handle_idle_wakes_promptly_when_running_changes`、`epoch_change_clears_rms_window_and_playback_gate`（含 `playback_active` 复位与新旧窗口电平）、`trim_uses_post_trim_playhead_for_audible_ts`（构造 12 帧裁剪并验证到达记录指向裁剪后播放头）。
+- 验证：`cargo fmt --manifest-path windows/Cargo.toml -- --check` 通过；x64 与 `i686-pc-windows-msvc` 均通过 `cargo check --all-targets`、`cargo clippy --all-targets -- -D warnings`；两目标的 `cargo test` 均通过（270 单测 + 2 集成，0 失败）。未做真实 WASAPI/设备重建或并发 epoch 切换实跑；epoch 窗口由确定性单测覆盖，设备侧行为未覆盖。
+- 文档同步：`docs/ARCHITECTURE.md` 更新解码线程 epoch 锁内复核说明；`docs/BUGFIX.md` 增加接收侧 epoch 边界修复记录。
+- 文档同步：`docs/LATENCY_CALIBRATION.md` 修正 `water_ms = jb.water_ms() + pipe_ms`（`pipe_ms` 为 ring+dev 向上取整）与 `LATENCY_MS`/`device_ms` 实际口径（`LATENCY_MS` 仅在 `arrival_of(audible_ts)` 查不到时跳过，`device_ms` 每轮发布 `aw.device_latency_ms()`）；`docs/ARCHITECTURE.md` 同步水位公式、FEC 锁内前瞻、空闲等待、重建代次复核、RMS 清理与裁剪播放头语义；`docs/FEATURES.md` 同步 FEC 锁内快照说明；`docs/BUGFIX.md` 记录本轮确认的 epoch 边界问题。
 
 ### 2027-01-02 · Windows 端逐文件审计（session）
 
@@ -24,8 +62,10 @@
 - `windows/src/session/mod.rs`、`windows/src/capture.rs`：停止/重启路径线程创建失败不再阻塞或遗留发送器——`spawn_sender_join` 后台 `reverse-stop` 线程创建失败时记录日志并直接 `drop(old)`（`ReverseSender::Drop` 只置取消标志并 detach 句柄、不 join，发送线程在 ≤ 约 10 ms 发送循环内或卡住的初始化返回后自行退出），不再退回同步 `old.stop()`（最长 2.5 s）；`stop_reverse_sender_under` 的 `wait=false` 路径走 `spawn_sender_join_async`（仅测试注入标志 `force_sender_join_spawn_fail`）；`spawn_stop_after_restart` 两次建线程失败后调用 `try_stop_after_restart`：`restart.try_lock()`（含 Poisoned→`into_inner`）拿到锁时按 `stop_before_generation` 阈值 `take_installed_sender` 并 `drop(old)`，仍被 `restart` 持锁则记录“极端资源耗尽下延迟到下次 restart 同步停止”。`capture.rs` 新增仅测试构造器 `ReverseSender::from_test_parts`（生产路径不变）。
 - `windows/src/session/mod.rs`：死线程重试窗口竞态修正——`handle_control` 改为先 `schedule_reverse_restart(req)` 入队、再 `set_reverse_retry_at`，消除 worker 在“设窗口后、入队前”收尾旧请求误清新窗口的窗口；决策闭包 `clear_retry = !need_restart && !sender_dead && sender_alive && !restart_pending`（有在途重启时保活不清除 retry）；`should_clear_reverse_retry` 简化为 `req.sender_dead` 直接 false，其余仅当 `q.pending.is_none()` 时清除（`seq` 单调递增，任何 `pending` 都是更新请求，含换代后的新请求）。
 - `windows/src/session/mod.rs`：`is_generation_current` 把 `running()` 判断移入 `with_p2p` 闭包（`self.with_p2p(|st| self.running() && st.is_busy() && st.generation == generation)`），在同一 `p2p` 临界区内同时读取运行开关与绑定状态，消除停止交错时旧代次提交检查误通过的窗口。
+- `windows/src/session/mod.rs`：reset 的迟到收尾只清理被释放绑定对应的 retry generation，不再无条件清空重试状态；否则新会话可能在旧 reset 释放 `p2p` 锁后先写入 2 s 重试窗口，再被旧 `finish_reset` 擦除。新增 `late_reset_cleanup_does_not_clear_newer_generation_retry_window` 覆盖新旧代次交错。
 - `windows/src/session/mod.rs`：模块头锁序注释补充 `reverse.restart` 持锁期间还调用 `self.p2p()`（`restart_reverse_sender` 复核绑定），即存在 `restart → p2p` 嵌套（仍按 1 → 4 小号先拿，无反向获取路径/无环）。
-- 测试：`windows/src/session/tests.rs` 新增 5 项——`reverse_restart_worker_panic_recovers_queue_state`（注入 panic 后轮询等待 `worker_active=false && active/pending=None`，再入队正常请求并确认被处理）、`is_generation_current_requires_running_and_matching_generation`（running=true 且 busy/generation 匹配为 true；`set_running(false)` 后绑定未清也返回 false）、`stop_reverse_sender_spawn_failure_cancels_immediately_without_join`（注入 `reverse-stop` 线程创建失败，槽位含忽略取消标志的假发送线程，`stop_reverse_sender` < 100 ms 返回、取消标志置位且槽位已空）、`stop_after_restart_fallback_respects_restart_lock_and_threshold`（`try_stop_after_restart` 空闲锁按阈值取走并 cancel；`restart` 持锁时返回 false 且不动槽位）、`keepalive_in_flight_restart_preserves_retry_window_until_cleared`（active 匹配在途重启且发送线程存活时保活保留 retry 窗口；重启收尾后下一次保活才清除）；更新 `worker_only_clears_retry_when_still_latest_request` 注释与语义对齐。
+- 验证补充：最终 Windows `cargo fmt --check`、x64/i686 `cargo check --all-targets` 与 `cargo clippy --all-targets -- -D warnings` 通过；x64/i686 `cargo test` 均通过（271 单测 + 2 集成，0 失败）。未做真实 WASAPI/GUI 实机验证。
+- 测试：`windows/src/session/tests.rs` 新增 5 项——`reverse_restart_worker_panic_recovers_queue_state`、`is_generation_current_requires_running_and_matching_generation`、`stop_reverse_sender_spawn_failure_cancels_immediately_without_join`、`stop_after_restart_fallback_respects_restart_lock_and_threshold`、`keepalive_in_flight_restart_preserves_retry_window_until_cleared`；另新增 `late_reset_cleanup_does_not_clear_newer_generation_retry_window`，更新 `worker_only_clears_retry_when_still_latest_request` 注释与语义对齐。
 - 文档同步：`docs/ARCHITECTURE.md`（restart worker panic 隔离/停止 fallback/锁序/retry 清理语义、`ReverseSender::Drop`“只置取消标志（不 join）”与后台 join 失败直接 drop）、`docs/PROTOCOL_V3_RTP.md`（合并队列“最新请求覆盖（含换代后的新请求）”与异常隔离；§5.7 控制包校验失败计数现状与错误处理表：两端均无独立控制包丢弃计数器，Windows 仅解复用层丢弃计入 `RTP_RX_DROPPED`、会话层拒绝限频记日志，Android ACK 循环静默丢弃；不改线格式，不新增跨端计数器）、`docs/FEATURES.md`（反向发送器重启与停止兜底）、`docs/BUGFIX.md`（追加审计表第 15 行并更新验证数字与未覆盖项）。
 - 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets` 通过、`cargo clippy --offline --all-targets` 0 警告；`cargo test --offline` 通过（257 单测 + 2 集成，0 失败，连续 2 次一致；含新增 5 项 session 单测）。`protocol` 未改，`cargo test --offline` 132 单测通过。真实 WASAPI 发送线程卡在初始化时后台 stop 超时分离与真实线程资源耗尽未在单测中制造（停止 fallback 由注入建线程失败 + 忽略取消标志的假线程覆盖，`try_stop_after_restart` 由直接调用覆盖）；`handle_control` 先入队后设 retry 的竞态窗口通过代码顺序与状态测试覆盖、未做并发时序注入；未做真机 GUI 实跑。
 
@@ -52,8 +92,8 @@
 - 文档同步：`docs/ARCHITECTURE.md` 底栏状态/指示器（移除 `● 已静音`/`footer.muted`）、顶行/底栏宽度分配、稳定根 `Stack`、地址卡 pending 只读展示与共享 `format_listen_addr`；`docs/FEATURES.md` 移除“已静音”并同步 pending 只读展示；`docs/BUGFIX.md` 追加审计表第 13 行并更新验证数字与未覆盖项。
 - 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets` 通过、`cargo clippy --offline --all-targets` 0 警告；`cargo test --offline` 通过（249 单测 + 2 集成，0 失败，连续 2 次一致；含新增 3 项 ui 单测）。`protocol` 未改，`cargo test --offline` 132 单测通过。iced 控件树状态保留（根类型稳定的实际 diff 行为）、只读框真实 IME 交互与焦点切换未做 GUI 实跑，仅静态复核 + 纯函数/布局常量单测覆盖。
 
-### 2027-01-02 · Windows 端逐文件审计（tray）
-
+- `windows/src/tray.rs`：单实例唤醒等待错误处理——仅将 `WaitForSingleObject` 的 `WAIT_OBJECT_0` 视为事件触发；失败/意外状态记录日志并结束等待线程，防止无效句柄下反复发送 `ShowWindow`。新增 `failed_show_event_wait_is_not_treated_as_signal` 无效句柄回归测试。
+- 文档同步：`docs/BUGFIX.md` 记录托盘唤醒等待失败的根因、处理与真实 GUI 覆盖边界。
 - `windows/src/tray.rs`：唤醒事件显式安全描述符——新增 `low_integrity_user_sd()`：经 `OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY)`（RAII 守卫关闭 token）、`GetTokenInformation(TokenUser)`（先查长度再以 `usize` 对齐缓冲读取）、`ConvertSidToStringSidW`（`LocalFree` 释放）取当前用户 SID，构造 SDDL `D:(A;;0x00100002;;;<sid>)S:(ML;;NW;;;LW)`（当前用户 `EVENT_MODIFY_STATE|SYNCHRONIZE` + 低完整性标签 no-write-up），经 `ConvertStringSecurityDescriptorToSecurityDescriptorW` 转 SD；`create_named_show_event` 用 `SECURITY_ATTRIBUTES` 传给 `CreateEventW` 并在创建后立即 `LocalFree` 释放 SD（复制入内核对象后不再需要）。任一辅助步骤失败记录 `[IPC] 构造唤醒事件安全描述符失败，回退默认 DACL: ...` 并回退 `CreateEventW(None, ...)`；覆盖高完整性（管理员）首实例创建事件、中完整性（普通权限）第二实例 `ERROR_ACCESS_DENIED` 唤醒路径，不再被迫回退裸 `ShowWindow`。`windows/Cargo.toml` 增加 `Win32_Security_Authorization` 特性（`ConvertStringSecurityDescriptorToSecurityDescriptorW`/`ConvertSidToStringSidW`/`SDDL_REVISION_1` 所在模块）。
 - `windows/src/tray.rs`：非档位水位高亮最近档位——新增纯函数 `nearest_step_index(target_ms, steps)`（距离并列取靠前较小档位，与 Android `minByOrNull { abs }` 遍历顺序一致）；`build_menu` 先求 `selected = WATER_TARGET_STEPS_MS.get(nearest_step_index(water_target_ms, &WATER_TARGET_STEPS_MS))`，`CheckMenuItem` 用 `Some(ms) == selected`；不改 `Config`/运行水位实际值语义（不吸附运行值）。
 - `windows/src/tray.rs`、`windows/src/app.rs`：托盘对象唯一所有权与退出清理——`install_tray(...) -> bool`（成功 true/失败 false），唯一 `tray` 存入 `TRAY_ICON` 不再 `clone` 返回；新增 `shutdown_tray()` 在主线程取走并 drop 托盘对象（空槽位/重复调用安全），触发平台 `Drop`（`NIM_DELETE`/`DestroyWindow`）；`app.rs` 改用 `tray_ok = tray::install_tray(...)`，`iced::application(...).run()` 返回后（无论 Ok/Err）调用 `tray::shutdown_tray()`，删除旧 `tray_icon` 绑定与 `drop(tray_icon)`。
@@ -89,6 +129,8 @@
 
 ### 2027-01-02 · Windows 端逐文件审计（firewall）
 
+- `windows/src/firewall.rs`：COM 规则枚举遇到无法转换为 `INetFwRule` 的项或 `Name()` 读取失败时，改为将枚举视为不完整并拒绝确认唯一匹配；此前跳过未知项可能漏掉同名阻断规则而错误跳过修复。同步更新 `docs/ARCHITECTURE.md` 的规则匹配边界说明。
+
 - `windows/src/firewall.rs`：移除 `program=`/`service=` 参数的内嵌双引号（改 `program=C:\My App\app.exe` 形式，由 `Command::args` 按 MSVC 规则自动加引号），修复含空格路径（`C:\Program Files\...`、含空格用户名）添加与回滚必被 netsh 判值无效的问题。
 - `windows/src/firewall.rs`：`netsh_failure_detail` 改为纯函数 `netsh_failure_detail_from(stderr, stdout, code)`，按 stderr 非空 → stdout 非空（netsh 常把错误写 stdout）→ `exit code N` 取详情；新增 `decode_netsh_bytes`（UTF-8 优先，否则 `GetOEMCP()` + `MultiByteToWideChar` 按 OEM 代码页解码）与可注入代码页的 `decode_with_codepage`（非法字节 lossy 不 panic），中文系统 netsh 输出不再乱码。
 - `windows/src/firewall.rs`：`inspect_rules` 增加配对 RAII `ComInitGuard`（`Drop` 调用 `CoUninitialize`），仅 `CoInitializeEx` 返回成功（S_OK/S_FALSE）时创建、`RPC_E_CHANGED_MODE` 或失败不创建；`try_inspect_rules` 结果取出并 drop 守卫后再记录日志/返回，保证 COM 对象先于 `CoUninitialize` 释放；注释改为生产调用位于 `spawn_offline` 新建后台线程、必须自行成对初始化。
@@ -98,6 +140,8 @@
 - 测试：`windows/src/firewall.rs` 新增 `netsh_failure_detail_prefers_stderr_then_stdout_then_exit_code`、`decode_with_codepage_decodes_oem_and_invalid_bytes`（CP936 GBK 可测时断言 `[0xD6,0xD0]`→“中”，不可用跳过；UTF-8/非法字节路径始终覆盖）、`normalize_program_path_handles_long_paths_and_case`（不存在路径回退小写、非 ASCII 大小写等价、真实临时文件长路径；本机支持 8.3 时额外断言短名解析一致）、`bounded_wait_kill_failure_skips_reap_and_returns_error`（超时与 exited 出错两条路径 kill 失败均立即返回且 `reap` 未被调用）；更新 `rule_matches_rejects_each_attribute_flip`（新增非 All/空接口类型与 `edge_traversal=true` 翻转）、`netsh_add_args_preserve_rule_attributes`（去引号、`interfacetype`/`edge` 期望、映射表、desired 参数与参数不含裸 `"` 断言）、`add_success_requires_verification_when_delete_failed_or_old_rules_exist`（本地化复核文案断言）。
 - 文档同步：`docs/ARCHITECTURE.md` 防火墙规则/超时与并发原语表（有界等待仅覆盖 netsh、COM 同步无超时、规则匹配含 InterfaceTypes/EdgeTraversal、程序路径规范化、新 i18n key、`Win32_Storage_FileSystem` 特性）、`docs/FEATURES.md` 防火墙说明、`docs/BUGFIX.md` 追加审计表第 9 行并为 2026-12-25 防火墙超时行追加 COM 无超时校正注记。
 - 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets` 通过、`cargo clippy --offline --all-targets` 0 警告；`cargo test --offline` 通过（226 单测 + 2 集成，0 失败，连续 2 次一致；含新增 4 项 firewall 单测）。`protocol` 未改，`cargo test --offline` 132 单测通过。未做真机/实跑 GUI 与真实 `netsh` 含空格路径添加验证；`ComInitGuard` 的 COM 配对、等锁超时文案与 `NetshFailure::Timeout` 不二次包装分支为静态复核 + 纯逻辑/错误类型单测覆盖；8.3 短路径与 CP936 断言按本机能力跳过/执行。
+
+- 验证：Windows `cargo fmt --check`、`cargo test --offline`（271 单测 + 2 集成，0 失败）、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets -- -D warnings` 均通过；显式 `x86_64-pc-windows-msvc` 与 `i686-pc-windows-msvc` 的 `cargo check --offline --all-targets --target ...` 均通过。新检查沿用 `rule_confirmed_requires_unique_match_and_complete_enum` 对不完整枚举拒绝确认的覆盖；未对真实防火墙 COM 枚举异常、管理员权限下真实 netsh 添加/回滚进行注入或实机验证。
 
 ### 2027-01-02 · Windows 端逐文件审计（net）
 
@@ -171,9 +215,10 @@
 
 ### 2027-01-02 · Windows 端逐文件审计（power）
 
-- `windows/src/power.rs`：`ProcessPowerGuard::acquire` 成功日志改为三分支——`SetThreadExecutionState` 失败但 EcoQoS 关闭成功时不再误报“已保持系统唤醒并关闭 EcoQoS 降频”，改为提示“已关闭 EcoQoS 降频，但未能保持系统唤醒”；原有两处失败告警保留。
-- `ProcessPowerGuard` 增加 `PhantomData<*const ()>` 字段标记 `!Send`/`!Sync`，强制在主线程创建并持有到进程退出（Drop 与 acquire 同线程释放 `SetThreadExecutionState(ES_CONTINUOUS)`）；调用点 `windows/src/app.rs` 的 `app::run` 无需改动。
-- 模块头注释修正：两个守卫覆盖三类 API（`ProcessPowerGuard` 管电源类、`MmcssGuard` 管 MMCSS）；MMCSS 注册失败回退 `THREAD_PRIORITY_HIGHEST`（再失败告警并保持当前优先级），电源类 API 失败保持系统默认策略，所有失败路径只告警、不阻断启动。
+- `windows/src/power.rs`：`ProcessPowerGuard::acquire` 成功日志改为三分支——`SetThreadExecutionState` 失败但 EcoQoS 关闭成功时不再误报“已保持系统唤醒并关闭 EcoQoS 降频”，改为提示“已关闭 EcoQoS 降频，但未能保持系统唤醒”。
+- `ProcessPowerGuard` 增加 `PhantomData<*const ()>` 标记 `!Send`/`!Sync`，并在 EcoQoS 修改前通过 `GetProcessInformation` 保存完整 `PROCESS_POWER_THROTTLING_STATE`；仅清除 `EXECUTION_SPEED` 节流位，Drop 恢复原快照，避免无条件开启节流覆盖既有进程状态。查询或设置失败则保持原策略并告警，不阻断启动。新增 `disabling_execution_speed_preserves_other_process_throttling_bits` 与 `disabling_execution_speed_clears_a_previously_enabled_throttle_bit` 两项纯状态回归测试。
+- MMCSS 注册失败仍回退 `THREAD_PRIORITY_HIGHEST`（再失败告警并保持当前优先级）；模块头注释明确 `ProcessPowerGuard` 管电源类 API、`MmcssGuard` 管 MMCSS。调用点与守卫生命周期未变。
+- 验证：Windows `cargo fmt --all -- --check`、x64 `cargo check --offline --all-targets`/`cargo clippy --offline --all-targets -- -D warnings` 通过，x64 测试 273 单测 + 2 集成通过；i686 同样通过 273 单测 + 2 集成、check 与 clippy。未在不同 Windows 版本、电源计划或音频硬件上做实机行为验证。
 - 文档同步：`docs/ARCHITECTURE.md` 运行时依赖表与关键依赖配置块按 `windows/Cargo.toml` 更新（`windows` 0.62→0.101 及完整 Win32 特性清单，新增 `Win32_Networking_WinSock`/`Win32_System_Com_StructuredStorage`/`Win32_System_IO`；`tray-icon` 0.26→0.29）。
 - 验证：Windows `cargo fmt --check`（退出码 0）、`cargo check --offline --all-targets`、`cargo clippy --offline --all-targets`（0 警告）均通过；`cargo test --offline` 通过（176 单测 + 2 集成，0 失败）。
 

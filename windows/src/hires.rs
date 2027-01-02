@@ -15,7 +15,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimerEx,
     TIMER_ALL_ACCESS, WaitForSingleObject,
@@ -26,6 +26,13 @@ use windows::core::PCWSTR;
 /// 这里只是给 `WaitForSingleObject` 一个上界：即使计时器句柄异常失效，
 /// 线程也不会永久挂死。
 const WAIT_CAP_MS: u32 = 50;
+
+/// 返回等待是否正常完成或超时；`WAIT_FAILED` 由调用方走粗睡回退。
+fn wait_for_timer(handle: HANDLE, timeout_ms: u32) -> bool {
+    // SAFETY: Windows validates the opaque handle and reports invalid handles as WAIT_FAILED;
+    // the timeout is a finite millisecond count.
+    unsafe { WaitForSingleObject(handle, timeout_ms) != WAIT_FAILED }
+}
 
 /// 高精度一次性等待定时器（自动复位语义：每次 `wait_until` 重新武装）。
 pub struct HiResTimer {
@@ -87,7 +94,10 @@ impl HiResTimer {
                     .as_millis()
                     .saturating_add(2)
                     .clamp(1, WAIT_CAP_MS as u128) as u32;
-                WaitForSingleObject(self.handle, ms);
+                if !wait_for_timer(self.handle, ms) {
+                    // 等待失败：用有界粗睡兜底，避免重复重武装并立即失败而空转。
+                    std::thread::sleep(remaining.min(Duration::from_millis(WAIT_CAP_MS as u64)));
+                }
             }
         }
     }
@@ -106,6 +116,14 @@ impl Drop for HiResTimer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_wait_handle_reports_failure_for_fallback() {
+        assert!(
+            !wait_for_timer(HANDLE(std::ptr::null_mut()), 1),
+            "无效句柄必须被识别为等待失败，以便走有界粗睡回退"
+        );
+    }
 
     #[test]
     fn wait_until_past_deadline_returns_immediately() {

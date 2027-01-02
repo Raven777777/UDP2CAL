@@ -1007,8 +1007,17 @@ impl ReverseSender {
 
         // SAFETY: 无指针参数；HRESULT 成功（含 S_FALSE）时本线程的 COM 初始化
         // 计数 +1，与下面 ComGuard 里唯一一次 CoUninitialize 严格配对。
-        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-        let _com_guard = ComGuard { active: com_ok };
+        let com_result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if com_result.is_err() {
+            // COM 对本线程不可用时不能继续调用 WASAPI/设备枚举；否则每次采集
+            // 初始化只会在未初始化的 apartment 上失败，并把线程留在无效重试循环。
+            defer_logf!(
+                "[Reverse] COM 初始化失败（hr=0x{:08X}），退出反向采集线程",
+                com_result.0
+            );
+            return;
+        }
+        let _com_guard = ComGuard { active: true };
 
         let mut encoder = match audiopus::coder::Encoder::new(
             SampleRate::Hz48000,

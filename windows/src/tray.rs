@@ -7,7 +7,7 @@ use iced::futures::SinkExt;
 use std::sync::OnceLock;
 // 预期延迟档位（ms），直接派生自协议常量，与 Android 高级设置 → 采集设置保持一致。
 use crate::protocol::rtp::WATER_TARGET_STEPS_MS;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -295,8 +295,14 @@ impl SharedHandle {
     /// 无限期等待事件触发。内核对象句柄跨线程等待是安全的（等待方只是
     /// 引用对象，不要求归属线程）；闭包经由此方法整体捕获，避免因
     /// 字段级捕获（RFC 2229）把非 Send 的 `HANDLE` 直接搬进线程。
-    fn wait_forever(self) -> windows::Win32::Foundation::WAIT_EVENT {
-        unsafe { WaitForSingleObject(self.0, INFINITE) }
+    fn wait_forever(self) -> bool {
+        let result = unsafe { WaitForSingleObject(self.0, INFINITE) };
+        if result == WAIT_OBJECT_0 {
+            true
+        } else {
+            logf!("[IPC] 唤醒事件等待失败或返回意外状态: {result:?}");
+            false
+        }
     }
 }
 
@@ -476,7 +482,9 @@ pub(crate) fn show_request_stream() -> impl iced::futures::Stream<Item = Message
                 .name("udp2cal-show-request".into())
                 .spawn(move || {
                     loop {
-                        handle.wait_forever();
+                        if !handle.wait_forever() {
+                            break;
+                        }
                         // iced 退出、接收端断开后线程在此退出；否则阻塞到
                         // 订阅端腾出槽位（背压），不丢信号。
                         if sender.blocking_send(()).is_err() {
@@ -614,6 +622,12 @@ mod tests {
             let _ = CloseHandle(opened);
             let _ = CloseHandle(handle);
         }
+    }
+
+    /// 无效句柄的 WAIT_FAILED 必须停止订阅线程，不能被当作事件触发反复发送恢复命令。
+    #[test]
+    fn failed_show_event_wait_is_not_treated_as_signal() {
+        assert!(!SharedHandle(HANDLE::default()).wait_forever());
     }
 
     /// 最近档位：并列取靠前较小档位，越界取最近端点，不改运行值。

@@ -12,7 +12,7 @@ use super::OPUS_SAMPLE_RATE;
 /// 约 49 ppm，T=30 s 约 9 ppm。典型晶振差 100 ppm 要靠 30 s 窗口才压得住，
 /// 所以取 30 s；窗口未满时照常出估计并上报 1σ，日志里能直接判断可信度。
 pub const RATE_WINDOW_S: f64 = 30.0;
-/// 最小延迟滤波的分桶数（每桶只保留桶内最小单向时延）
+/// 设备速率拟合的时间分桶数（每桶保留首个有设备帧进展的观测点）
 pub const RATE_BUCKETS: usize = 30;
 /// 前馈估计钳位（±2%）：真实晶振差 ≤100 ppm，两个量级之外才是安全边界
 pub const RATE_FEEDFORWARD_MAX: f64 = 0.02;

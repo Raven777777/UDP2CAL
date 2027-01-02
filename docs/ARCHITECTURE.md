@@ -46,7 +46,7 @@ udp2cal/
 │  │  ├─ audio.rs      # cpal 输出 + 无锁 PCM 环 + played_frames + 可微调比率重采样
 │  │  ├─ capture.rs    # WASAPI Loopback（事件驱动/轮询回退）+ Opus 10 ms + RTP 发送
 │  │  ├─ config.rs     # 注册表配置读写（事务回滚、设备 ID 文件回退）
-│  │  ├─ decoder.rs    # Opus 解码器封装（48 kHz 单声道，480 采样/帧；含带内 FEC 重建）
+│  │  ├─ decoder.rs    # Opus 解码器封装（48 kHz 单声道，480 采样/帧；仅预分配一帧 PCM 缓冲，含带内 FEC 重建）
 │  │  ├─ firewall.rs   # 防火墙规则（COM 校验、增删失败回滚与复核）
 │  │  ├─ power.rs      # 电源守卫（SetThreadExecutionState/EcoQoS）+ MMCSS 线程注册
 │  │  ├─ hires.rs      # 高精度可等待定时器（反向发送节拍）
@@ -251,7 +251,7 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 左键单击托盘图标 | 无操作（仅右键显示菜单） |
 | 双击托盘图标 | 只经 iced 的 `Message::ShowWindow`（解除最小化 + 可见性同步 + 聚焦）恢复并置顶主窗口，不再走裸 `ShowWindow` 原生窗口路径 |
 | 托盘右键 → 预期延迟 → 80/120/160/200/300 ms | 切换 PC 正向接收目标水位，写注册表并立即生效；菜单勾选按当前生效值高亮最近档位（非档位值如 150/600 不再全部未勾选，并列取较小/靠前档位；不改配置/运行值） |
-| 托盘右键 → 退出 | 退出程序；事件循环返回后主线程调用 `tray::shutdown_tray()` 取走并释放唯一持有的托盘对象，触发平台 `Drop`（`NIM_DELETE`/`DestroyWindow`） |
+| 托盘右键 → 退出 | 事件循环返回后使防火墙 gate 失效；如有未提交端口，在脱离 Tokio 生命周期的标准线程中收敛，主线程最多等待 2.5 s。COM 同步调用本身无超时；超过预算或线程创建失败时记录日志并继续退出，规则可能暂时遗留、由下次启动收敛。随后主线程调用 `tray::shutdown_tray()` 取走并释放唯一托盘对象，触发平台 `Drop`（`NIM_DELETE`/`DestroyWindow`） |
 | 重复启动（第二实例） | 通过命名事件唤醒并聚焦第一实例后退出；`CreateMutexW` 返回 `ERROR_ACCESS_DENIED`（已有高权限实例）同样按已有实例处理；事件使用显式安全描述符 `D:(A;;0x00100002;;;<当前用户SID>)S:(ML;;NW;;;LW)`（当前用户可 `EVENT_MODIFY_STATE\|SYNCHRONIZE` + 低完整性标签 no-write-up），中完整性第二实例也可 `OpenEventW`/`SetEvent` 唤醒高完整性首实例，仅在信号通道不可用（旧版本/事件缺失）时回退 `focus_existing_window` 裸激活；单实例判定在 `logger::init()`/i18n/启动横幅日志之前，重复实例不写/不轮转共享日志；即使绕过互斥体，同一日志目录的 `udp2cal.lock` 独占锁失败时 `logger::init()` 也静默降级为仅 stderr |
 | 启动（点击开始） | 防火墙检查/添加移出 UI 线程（`spawn_offline` + `Task::perform` + `FIREWALL_LOCK` 串行 + `FirewallGate` 代次/端口/已提交端口校验）；pending 期间 Start 禁用、IP/端口切换为只读展示框（不渲染可获焦 `text_input`）；仅 `netsh` 子进程有界执行（`NETSH_TIMEOUT=6 s`，超时 kill+wait 并返回 `error.firewall_timeout`；COM 检查/枚举为同步调用无超时），后台等锁用 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT=10 s`（短于 12 s pending 超时），等锁超时返回 `FirewallOutcome::Busy`（清 pending、推进代次、回退 gate 端口、显示 `notice.start_timeout` 并可立即重试）；pending 总超时 12 s 提示 `notice.start_timeout`；持锁任务返回后释放前按 `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`），过期任务最多一次把规则收敛到已提交端口 `committed_port`（仅在 `finish_start` 提交或 `PortChangeFailed` 回退时更新，`abandon_pending_start`/超时只 `invalidate`，不再用未提交的 pending 端口）/回退旧端口；输入校验失败与 `EngineError` 均经 `set_notice` 合并；合法 Start 只定向清 5 个校验类模板 key（`notice.ip_empty`/`notice.ip_invalid`/`notice.port_invalid`/`notice.port_zero`/`notice.port_reserved`），保留配置/自启/防火墙等未解决 Error；当前生产提示仅写入 `Error`，`Info` 为保留级别（`clear_info_notice` 仅清 Info、对 Error 为空操作），成功清 Info 保留托盘降级告警；失败保留局部错误；瞬时 Error 通过 `NoticeContent::Combined` 合并展示（同类模板 key 或相同 Raw 文本去重，旧 Error 遇新 Error 保留合并，Info 不覆盖未解决 Error） |
 | `UDP2CAL_AUTOSTART=1` | 无人值守启动直接进入运行态（自动化/测试；值为 `0` 则不启用） |
@@ -360,7 +360,8 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
   `44043 + listen_port`、UDP、入站、Allow、已启用、`Profiles=all`（`profile=any`）、
   `RemoteAddresses=LocalSubnet`、`LocalAddresses=*`、`InterfaceTypes=All`、
   `EdgeTraversal=false`；同时要求 `remote_ports` 为不限（空/`*`/`any`）且 `service`
-  为空（绑定服务的同名规则不适用于本程序）。程序路径匹配与新建规则共用
+  为空（绑定服务的同名规则不适用于本程序）。枚举项类型转换或 `Name()` 读取失败时，
+  检查按不完整处理，不允许部分枚举被确认成唯一匹配。程序路径匹配与新建规则共用
   `normalize_program_path`（`GetLongPathNameW` 展开 8.3 短路径/大小写，不存在时回退原路径，
   再 Unicode 小写），避免短名/非 ASCII 大小写导致重复重建。命中则不动防火墙，否则
   `netsh` 先删后加（需要管理员权限）；`program=`/`service=` 参数不再内嵌双引号，含空格路径
@@ -382,7 +383,10 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
   后台任务等待 `FIREWALL_LOCK` 改为 `try_lock` 轮询最长 `FIREWALL_LOCK_WAIT = 10 s`（短于 12 s
   pending 超时），等锁超时返回 `FirewallOutcome::Busy`：Start 路径清 pending、推进代次、回退
   `FirewallGate` 端口并显示 `notice.start_timeout` 可重试，启动路径返回
-  `error.firewall_lock_timeout` 写入持续告警。持锁调用 `add_firewall_rule` 返回后、释放锁前按
+  `error.firewall_lock_timeout` 写入持续告警。事件循环退出后的 pending 规则收敛在脱离 Tokio
+  生命周期的标准线程执行；主线程通过完成信号最多等待 2.5 s。COM 同步操作自身无超时/取消，
+  因此线程可能继续运行并持有 gate/防火墙锁；等待超时或线程创建失败均记录日志并让主线程继续退出，
+  规则允许暂时遗留到下次启动收敛。持锁调用 `add_firewall_rule` 返回后、释放锁前按
   `FirewallGate` 复核（`stale_correction`/`reconcile_stale_firewall`）：若期间已超时/改端口/换代次，
   最多一次重新收敛到**已提交端口** `committed_port`（`AtomicU32`，`FirewallGate::new` 初始化为
   启动有效端口；仅 `finish_start` 提交新端口与 `PortChangeFailed` 回退 `old_port` 时
@@ -478,10 +482,10 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 线程 | 职责 | 明令禁止 |
 | --- | --- | --- |
 | tokio 接收流（iced subscription） | `recv_from`（65535 字节缓冲、错误分类退避）、解复用、校验、插抖动缓冲、回 ACK；每 500 ms 在所有路径（含超时/丢弃）发 `StatusUpdate` | 解码、阻塞等待播放 |
-| `udp2cal-decode` | 在 jitter 锁内完成拉取与 FEC 前瞻（同一快照）、阶跃裁剪；解码/PLC 与 trim 解码在锁外、两级漂移校正、重采样、写环；仅在 `ring_ms < DECODE_LIMIT_MS` 时生产；`underrun` 仅在 `playback_active` 计数；输出缓冲只给 480 样本；空闲等待只响应运行态/音频代次变化（不把回调 unpark 当 tick） | 网络 IO、用定时器当节拍 |
-| `cpal_wasapi_out`（cpal 回调线程） | pop PCM、补静音、发布 `played_frames` 与**写入后** `device_latency`、seqlock 发布**写入后**设备时钟采样（帧与时刻均加本批）、unpark | 加锁、分配、调用 Opus、写日志 |
-| `udp2cal-audio` | 仅构建并持有 cpal 输出流，就绪后 park（取消置位后 drop 流）；`AudioWriter::drop` 最多等 2.5 s 后分离，流构建把剩余预算交给 cpal 激活超时 | 处理回调（回调在 `cpal_wasapi_out`）、无界 join |
-| `reverse-capture` | WASAPI 环回（事件驱动，`SetEventHandle` 失败用无 EVENTCALLBACK 重建回退轮询）→ 10 ms 组帧 → 1 帧节拍整形（`advance_slot` + `next_slot_after_send_with_start`：开始迟到即从实际发送重锚；队列上限 2 帧，超额丢最旧、不推进时间戳/序号）→ `PendingDiscontinuities` / `dtx_gap_pending` 兑现 `M=1` → Opus → RTP；等待已到期立即返回，无高精度定时器/采集时按精确剩余时长睡眠（无 5 ms 兜底） | 无界应用层积压、等待 ACK |
+| `udp2cal-decode` | 在 jitter 锁内复核 epoch 与 `last_epoch` 后完成拉取与 FEC 前瞻（同一快照）；发现 epoch 在循环顶部复核后变化则跳过 pull，回到顶部先复位 decoder/PCM 状态；阶跃裁剪；解码/PLC 与 trim 解码在锁外、两级漂移校正、重采样、写环；仅在 `ring_ms < DECODE_LIMIT_MS` 时生产；`underrun` 仅在 `playback_active` 计数；输出缓冲只给 480 样本；空闲等待只响应运行态/音频代次变化（不把回调 unpark 当 tick） | 网络 IO、用定时器当节拍 |
+| `cpal_wasapi_out`（cpal 回调线程） | 分批从环读取 PCM 并复制到输出声道、补静音、以设备帧发布**写入后**的 `played_frames` / `device_latency`、用 seqlock 发布**写入后**时钟采样、unpark | 加锁、分配、调用 Opus、写日志 |
+| `udp2cal-audio` | 枚举设备、查询配置、构建输出流、配对 QPC/`Instant` 并请求播放，就绪后 park（取消后释放流）；调用方等待就绪的 2.5 s 预算覆盖整个流程，流构建只拿剩余预算；`AudioWriter::drop` 等待回收超时后分离 | 处理回调（回调在 `cpal_wasapi_out`）、无界 join |
+| `reverse-capture` | 线程先成功初始化 MTA COM；初始化失败记录 HRESULT 并退出，不在未初始化的线程上调用 WASAPI；WASAPI 环回（事件驱动，`SetEventHandle` 失败用无 EVENTCALLBACK 重建回退轮询）→ 10 ms 组帧 → 1 帧节拍整形（`advance_slot` + `next_slot_after_send_with_start`：开始迟到即从实际发送重锚；队列上限 2 帧，超额丢最旧、不推进时间戳/序号）→ `PendingDiscontinuities` / `dtx_gap_pending` 兑现 `M=1` → Opus → RTP；等待已到期立即返回，无高精度定时器/采集时按精确剩余时长睡眠（无 5 ms 兜底） | 无界应用层积压、等待 ACK |
 | 发现监听线程（`start_broadcast_listener`，绑定 `0.0.0.0:44043`） | 仅应答 `DISCOVER_REQ`（先校验再按源/全局限流，单播回复） | 触碰音频路径、周期广播 |
 | `reverse-stop` / restart worker | `ReverseSender::stop()` 2.5 s 有界等待后分离；`RestartQueue` 合并最新重启请求并按代号校验；仅 `worker_active` 为真时 `pending` 才算在途，孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 重新调度；单次重启处理 panic 由 `catch_unwind` 捕获并按 `Stale` 统一收尾（清 `active`、清 `worker_active`、递增 `restart_epoch`，锁中毒经 `into_inner` 恢复）；后台 stop/join 线程创建失败一律直接 drop 旧发送器（`Drop` 只置取消标志、不 join）；`spawn_stop_after_restart` 两次建线程失败后若 `restart` 锁空闲则按阈值取出并 drop，仍被占则留待下次 restart 同步停止 | 阻塞 UI 线程、触碰过期代号发送器、死线程检测/配置更新被永久压制、panic 后队列卡死或极端资源耗尽下继续发送 |
 
@@ -493,9 +497,9 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 
 | 机制 | 位置 | 为什么必须这样 |
 | --- | --- | --- |
-| 水位只用**一个口径** | `session/audio.rs` 解码线程：`water = jb.water_ms() + pipe_ms`，`pipe_ms = frames_to_ms_ceil(ring_frames + dev_frames, device_rate)`；`WaterSnapshot` 在 `jb.pull` 前同一时刻取 `jb.water_ms()`/`ring_frames`/`dev_frames` | 抖动缓冲、解码环、声卡缓冲三段都是"可听点之前压着的媒体量"，加在一起才等于真实排队时长；分开算就会互相打架，需要偏移记账去补。`pull` 后读水位每轮少算一帧（10 ms） |
+| 水位只用**一个口径** | `session/audio.rs` 解码线程：`water = jb.water_ms() + pipe_ms`，`pipe_ms = frames_to_ms_ceil(ring_frames + dev_frames, device_rate)`；`WaterSnapshot` 在 `jb.pull` 前把先读取的 `ring_frames`/`dev_frames` 与锁内的 `jb.water_ms()` 合并 | 抖动缓冲、解码环、声卡缓冲三段都是"可听点之前压着的媒体量"，加在一起才等于真实排队时长；分开算就会互相打架，需要偏移记账去补。`pull` 后读水位每轮少算一帧（10 ms） |
 | 毫秒换算向上取整 | `session/audio.rs::frames_to_ms_ceil` | `ring_ms`/`pipe_ms` 向下取整会让 `DECODE_LIMIT_MS=40`/`PLC_LEAD_MS=20` 实际超出不足 1 ms；向上取整后成为真实时长上界 |
-| 设备延迟与时钟采样（写入后口径） | `audio.rs` 回调：`buffered_before + 本回调 need_frames + stream_latency`（`playback − callback` 再加本批时长）；设备时钟采样同样发布 `(本批写入后累计帧, 写入后时刻)`（`post_write_clock_ns`，u128 整数换算、饱和到 u64） | 声卡自报，是唯一可信来源。写入前口径会系统性少算一整批（典型 10 ms），且 `played_frames − device_latency` 提前一个批次；`played_after − device_latency_post` 才等于回调开始时的可听位置。`need_frames` 变化时旧时钟采样配对会把批次时长差误报成设备速率波动。`BufferSize::Fixed` 只是请求值：帧数→hns 换算有 ±1 帧以内的舍入误差，共享模式下 WASAPI 还会把过小的周期向上取整到引擎最小周期 |
+| 设备延迟与时钟采样（写入后口径） | `audio.rs` 回调：将 `playback − callback`（旧队列 + 引擎延迟）换算为设备帧后加本批 `need_frames`，限于一秒；时钟采样发布 `(本批写入后累计帧, playback 的 QPC 纳秒 + 本批时长)`；每条流在 `play` 前以 `Stream::now()` 与本地 `Instant` 配对 | 以帧直接记账，不在帧→微秒→帧的往返中丢掉本批已交付的帧；回调批次大小变化时，帧数与时刻仍配对。重建不会把新回调的时间映回旧流的起点。`BufferSize::Fixed` 只是请求值，延迟以 WASAPI 时间戳估算；环水位、延迟是分别读取的，不是同一个原子快照 |
 | 预解码深度 ≤40 ms | `rtp::JitterBuffer::pull`：`ring_ms >= DECODE_LIMIT_MS` 就返回 `Wait`（解码线程每轮也检查） | 不设上限时，断流期解码线程会以 CPU 速度灌 PLC，`next_ts` 跑到可听点前面几百毫秒，恢复后真包全被判迟到 |
 | Android 起播阈值 ≤ 解码生产门限 | `AudioPlayer.tryCreateTrack()`（API 31+）：`setStartThresholdInFrames(startThresholdFramesFor(bufFrames))` = 1 帧/10 ms（钳到请求缓冲内） | 默认阈值等于服务端实际分配容量；Android 17 部分路由会扩大分配（如 245 ms），高于解码侧停写的 ~49 ms，双方死锁导致反向无声（`BUFFER TIMEOUT` 循环）。阈值低于 `DECODE_LIMIT_MS` 才能在提交 1–2 帧（首帧重采样后约 455 帧，第二帧累计 ~935 帧，~20 ms）内起播；稳态水位仍由 `DECODE_LIMIT_MS` 控制 |
 | 回调唤醒解码线程 | `audio.rs`：`thread.unpark()` | 播放头前移本身就是"该拉下一帧"的信号，不需要定时器 |
@@ -503,8 +507,8 @@ v3 大幅削减了可协商项：**帧长、采样率、声道数、payload type
 | 没有播放头，也没有偏移记账 | 旧 `PlayheadClock`（base/余数/offset/`note_*`）已删除 | 一旦存在"设备帧↔媒体时间戳"换算，就必须记住偏移；改为纯水位口径后，`played_frames` 不参与任何播放判定，换算链与三处补丁一起消失 |
 | 尾部洞 hold 与信用 | `jitter.rs` `HoldState::Active{left,credit}`/`TimedOut{credit}` | 超时后保留已输出 hold 帧数；恢复时按 `min(credit, gap_frames)` 抵扣并失效被跳过槽位，避免重复 PLC；`pull_trim` 每推进一帧消耗一帧 credit |
 | 重同步阈值按样本精确比较 | `RESYNC_GAP_SAMPLES = 9600`，`gap_samples > 9600` | 200.02 ms（9601）不被向下取整漏判；非整帧走相位分支，对齐的 10080 样本走 `M=1` 分支 |
-| flush 只投递请求 | `audio.rs::Ring::request_flush` / `apply_pending_flush` | `tail` 归消费者所有；生产者直接写会让 `len()` 回绕成 `usize::MAX`，解码线程永久停产（静默死锁）。消费者落地顺序为**先推进 `tail` 再 CAS 清 `flush_to`**（期间生产者投递的新请求不被覆盖）；`len()` 在读取 `flush_to` 之后复核 `tail`，避免看到中间态旧水位 |
-| 设备枚举 panic 隔离与有界初始化/回收 | `audio.rs::catch_device_panic` / `find_vb_cable_device_guarded` / `join_thread_bounded` | cpal 0.18 设备枚举/配置查询内部有 `expect`/`unwrap`：`detect_vb_cable`（UI 线程）与 `start_audio`（解码线程）各自捕获 panic 并按无 VB-Cable/回退默认设备或返回 `Err("音频设备枚举异常")`；输出流构建每次尝试把 2.5 s 剩余预算交给 `build_output_stream(timeout)`，取消后不再 `play`/不回报；`AudioWriter::drop` 最多 2.5 s 轮询 `is_finished` 后分离（不无界 join） |
+| flush 只投递请求 | `audio.rs::Ring::request_flush` / `apply_pending_flush` / `pop_into` | `tail` 归消费者；落地时按模距离判断请求是否仍在可读范围，先推进 `tail` 再 CAS 清 `flush_to`，新请求不会被覆盖。`len()` 在读取请求之后复核 `tail`；环位置回绕时水位仍正确，且有效位置永远不撞无请求标记。正常回调对每批可读帧只获取一次 `head`、发布一次 `tail` |
+| 设备枚举 panic 隔离与有界初始化/回收 | `audio.rs::catch_device_panic` / `start_stream_thread` / `join_thread_bounded` | cpal 0.18 设备枚举/配置查询内部有 `expect`/`unwrap`：UI 侧 `detect_vb_cable` 仍独立隔离 panic；播放初始化在工作线程沿用 VB-Cable 优先/默认设备回退及错误处理。超时后调用方不等驱动；工作线程一旦从阻塞调用返回就检查取消/剩余预算并清理迟到的流。驱动调用自身无法被强制中断。`AudioWriter::drop` 同样按 2.5 s 等待预算回收旧流 |
 | 1 帧节拍整形 | `capture.rs`：开始发送按半帧重锚（`advance_slot`）；发送完成后由 `next_slot_after_send_with_start` 决定：开始已迟到（> 半帧）时从本次实际发送（`completed.max(started)`）起重锚 `+gap`，开始准时则仅当 `completed > slot + gap` 才重锚（`next_slot_after_send`）；队列上限 2 帧，超额丢最旧且不推进时间戳/序号 | 环回事件成簇交货，直接发会让接收端水位呈锯齿；按完成时刻半帧重锚会把正常耗时 6 ms 的发送周期永久拉长，所以开始准时只用完成时刻防跨周期；开始迟到 > 半帧若仍退回原 `slot + gap` 会让下一帧很快连发（突发） |
 | 采集不连续与 DTX/静音兑现 | `capture.rs::PendingDiscontinuities` / `FrameSender.dtx_gap_pending` | `DATA_DISCONTINUITY` 提前于帧边界到达时不能直接置 marker；按帧计数在新段首包（含静音段后）兑现为 `M=1`。编码 `Ok(0)` 或显式 `SILENT` 缓冲跳过编码且队列为空时置 `dtx_gap_pending`，下一真实包置 `M=1`；编码错误/超限/1–2 字节 DTX 包不置位；仅成功发出 `len > 0` 包后清除，发送失败保留 |
 | 反向分段耗时与统计口径 | `capture.rs::ReverseStats.loops` / `ReverseSnapshot::avg_loop_us` / `avg_us` | `wait_us`/`read_us` 每个发送循环累加（含静音期），按 `loops` 均分；`encode_us`/`send_us` 仅在组帧编码/发送时累加，按 `frames` 均分；`[Reverse] 30s` 日志分列两套口径 |
@@ -536,10 +540,10 @@ if self.last_toggle_instant.elapsed() < Duration::from_millis(200) {
 | 名称 | 位置 | 职责 |
 | --- | --- | --- |
 | `P2pState` / `generation` | `session/mod.rs` | 绑定状态（设备 ID/源地址/SSRC/反向端口）与单调绑定代号；超时/停止/换绑递增代号，过期任务按代号丢弃 |
-| `RestartQueue` / `ReverseRequest` | `session/mod.rs` | 参数变更重启请求的合并队列（单 worker，最新请求覆盖（含换代后的新请求）；请求带 `seq`、`generation`、`restart_epoch`；过期请求不触碰当前发送器）；仅 `worker_active` 为真时 `pending` 才算在途重启，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 识别并重新调度，不再永久压制死线程检测或配置更新；worker 单次处理 `catch_unwind` 隔离 panic 后走统一收尾恢复队列；`handle_control` 先入队再设死线程重试窗口，有在途重启时保活不清除 retry，worker 仅在本请求非死线程重试且队列无更新 `pending` 时清除 retry；锁序 `reverse.restart` 持锁期间可再取 `reverse.sender`/`reverse.detached`/`p2p`（小号先拿，无环） |
+| `RestartQueue` / `ReverseRequest` | `session/mod.rs` | 参数变更重启请求的合并队列（单 worker，最新请求覆盖（含换代后的新请求）；请求带 `seq`、`generation`、`restart_epoch`；过期请求不触碰当前发送器）；仅 `worker_active` 为真时 `pending` 才算在途重启，线程创建失败/worker 缺席留下的孤立 `pending` 由 1 Hz 保活经 `reverse_restart_orphan_for` 识别并重新调度，不再永久压制死线程检测或配置更新；worker 单次处理 `catch_unwind` 隔离 panic 后走统一收尾恢复队列；`handle_control` 先入队再设死线程重试窗口，有在途重启时保活不清除 retry，worker 仅在本请求非死线程重试且队列无更新 `pending` 时清除 retry；reset 收尾只清理刚释放绑定代号的 retry，迟到旧收尾不清除新会话重试窗口；锁序 `reverse.restart` 持锁期间可再取 `reverse.sender`/`reverse.detached`/`p2p`（小号先拿，无环） |
 | `ReverseSender::stop` / `Drop` | `capture.rs` | `stop()` 最多等待 2.5 s 后分离；`Drop` 只置取消标志（不 join；发送线程在 ≤ 约 10 ms 发送循环内或卡住的初始化返回后自行退出，句柄随 `ReverseSender` drop 而 detach），绝不阻塞调用线程。UI 停止用 `stop_before_generation` 阈值区分新会话安装的更高代号发送器；后台 join 线程创建失败时直接 drop 旧发送器取消，不退回同步 stop/join |
-| `FirewallGate` / `FirewallOutcome` / `NoticeContent::Combined` / `PersistentNotices` / `PendingStart` | `app.rs` | 防火墙异步任务代次/端口/已提交端口校验、`FIREWALL_LOCK_WAIT=10 s` `try_lock` 等锁超时返回 `Busy` 并允许重试（启动路径等锁超时返回 `error.firewall_lock_timeout`）、释放锁前经 `stale_correction`/`reconcile_stale_firewall` 将过期任务规则收敛到已提交端口 `committed_port`（`new` 初始化为启动有效端口；仅 `finish_start` 与 `PortChangeFailed` 回退调用 `commit_port`，`begin_start`/`invalidate` 不改它）；`FIREWALL_LOCK` 保护 `netsh` 串行，`firewall.rs` 单次 `NETSH_TIMEOUT=6 s` 有界执行（仅子进程有超时，COM 检查/枚举同步无超时）；持续告警拆分 `tray` 与 `startup_firewall` 两类（启动成功只清启动防火墙告警，保留托盘降级）；`Combined` 按模板 key/Raw 文本去重合并瞬时 Error，校验失败与 `EngineError` 走合并写入，合法 Start 只清 5 个校验类模板 key；`finish_start` 保存+防火墙双失败合并 `notice.firewall_failed`/`notice.config_save_failed` 两条独立模板；`persist_config` 成功定向清 `notice.config_save_failed`；当前生产仅写 Error，`Info` 为保留级别；`PENDING_START_TIMEOUT = 12 s` 超时按代次判断 |
-| `WaterSnapshot` / `playback_active` / `device_clock_sample` | `session/audio.rs`、`audio.rs` | 同一时刻水位快照；活跃播放标志（欠载计数门控）；设备时钟采样 seqlock 成对发布（写入后累计帧 + 写入后时刻，读侧 Acquire fence 防弱内存序重排） |
+| `FirewallGate` / `FirewallOutcome` / `NoticeContent::Combined` / `PersistentNotices` / `PendingStart` | `app.rs` | 防火墙异步任务代次/端口/已提交端口校验、`FIREWALL_LOCK_WAIT=10 s` `try_lock` 等锁超时返回 `Busy` 并允许重试（启动路径等锁超时返回 `error.firewall_lock_timeout`）、释放锁前经 `stale_correction`/`reconcile_stale_firewall` 将过期任务规则收敛到已提交端口 `committed_port`（`new` 初始化为启动有效端口；仅 `finish_start` 与 `PortChangeFailed` 回退调用 `commit_port`，`begin_start`/`invalidate` 不改它）；`FIREWALL_LOCK` 保护 `netsh` 串行，`firewall.rs` 单次 `NETSH_TIMEOUT=6 s` 有界执行（仅子进程有超时，COM 检查/枚举同步无超时）；持续告警拆分 `tray` 与 `startup_firewall` 两类（启动成功只清启动防火墙告警，保留托盘降级）；`Combined` 按模板 key/Raw 文本去重合并瞬时 Error，校验失败与 `EngineError` 走合并写入，合法 Start 只清 5 个校验类模板 key；`finish_start` 保存+防火墙双失败合并 `notice.firewall_failed`/`notice.config_save_failed` 两条独立模板；`persist_config` 成功定向清 `notice.config_save_failed`；当前生产仅写 Error，`Info` 为保留级别；`PENDING_START_TIMEOUT = 12 s` 超时按代次判断；事件循环退出（正常/错误）后 `shutdown_firewall` 推进代次；仅有不同于已提交端口的 pending 目标时才收敛，等待锁最多 10 s，在途持锁任务仍按 stale 路径收敛 |
+| `WaterSnapshot` / `playback_active` / `device_clock_sample` | `session/audio.rs`、`audio.rs` | 同一时刻水位快照；活跃播放标志（欠载计数门控）；设备时钟采样 seqlock 成对发布（写入后累计帧 + 写入后时刻，写侧置奇后 Release fence 与读侧 Acquire fence 经字段读写配对，防弱内存序下撕裂） |
 | 音频初始化代次 `begin_audio_init` / `set_audio_state_if_gen` / `fail_audio_if_pending_gen` / `set_decode_thread_if_gen` | `session/mod.rs`、`session/audio.rs` | `Session::audio_state` 为打包 `AtomicU64`（高位代次 + 低位状态，无锁 CAS）：`begin_audio_init` 在 `decode_thread` 锁内清空旧句柄槽位再递增代次并置 `Pending`（与 `set_decode_thread_if_gen` 的锁内校验写互斥，消除旧 worker 迟写窗口；spawn 失败槽位保持空）；`audio_state_with_gen` 一次读取 `(代次, 状态)`；`set_audio_state_if_gen` 仅当前代次可写状态；`fail_audio_if_pending_gen(generation)` 为精确值 CAS，仅打包值恰为 `(generation, Pending)` 时改为 `(generation, DeviceFailed)`，其余立即 false（测试便捷包装 `fail_audio_if_pending` 先读当前代次再调用）。`settle_audio_state` 用读取的代次做 CAS，失败后重读最新状态：Ready→继续运行、失败态→对应 key、更新代次 Pending→返回 None 交新启动流程（不误杀新代次）。`set_decode_thread_if_gen` 在 `decode_thread` 锁内校验代次，旧 worker 不得覆盖新唤醒句柄。`DecodeCtx` 携带 `audio_gen`：`DecodeCtx::new`/`rebuild_output_if_failed` 状态写入带代次校验；`rebuild_output_if_failed` 每轮重试前（sleep 前/后）与新流打开成功后在 `jitter().reset()` 前复核代次，过期丢弃新流返回 false 且不触碰共享状态；`DecodeCtx::new` 后复核代次过期即 drop `ctx` 释放输出流退出，`run` 循环顶部代次过期即退出——解码线程仅当前代次可运行/写状态/写唤醒句柄，防止旧 worker 覆盖新状态或双解码线程/双输出流并发 |
 | `PendingDiscontinuities` | `capture.rs` | 采集 `DATA_DISCONTINUITY` 在帧边界兑现为 `M=1`（含静音段） |
 | `LoopbackCapture` 回退 | `capture.rs` | `SetEventHandle` 失败时释放 client，以无 `EVENTCALLBACK` flags 重建走轮询 |

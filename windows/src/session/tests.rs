@@ -545,6 +545,28 @@ fn reverse_retry_gate_is_stored_per_session_and_generation() {
 }
 
 #[test]
+fn late_reset_cleanup_does_not_clear_newer_generation_retry_window() {
+    let session = Session::for_test();
+    let reset_generation = 6;
+    let now = Instant::now();
+
+    // 正常收尾只清理刚释放绑定（代号 5）的重试窗口。
+    session.set_reverse_retry_at(5, now);
+    session.finish_reset(reset_generation);
+    assert_eq!(session.reverse_retry_at_for(5), None);
+
+    // 模拟新会话在 reset 释放 p2p 锁后先运行并设置自己的重试窗口；
+    // 迟到的旧 finish_reset 再次执行时不得无条件清除新代号状态。
+    session.set_reverse_retry_at(7, now);
+    session.finish_reset(reset_generation);
+    assert_eq!(
+        session.reverse_retry_at_for(7),
+        Some(now),
+        "旧 reset 收尾不得清除新会话的死线程重试窗口"
+    );
+}
+
+#[test]
 fn stale_stop_never_evicts_newer_generation_sender() {
     // restart 路径：无条件替换槽位
     assert!(should_stop_sender(7, None));

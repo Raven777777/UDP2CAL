@@ -469,10 +469,16 @@ impl DecodeCtx {
         ring_frames: u64,
         dev_frames: u64,
         current_ratio: f64,
-    ) -> PullOutcome {
+    ) -> Option<PullOutcome> {
         let mut trim_count = 0usize;
         let (pull, snap, newest_ts, arrival, trims, step_hit, playing, fec_peek_len) = {
             let mut jb = self.session.jitter();
+            // Rebase/reset can race the epoch read in `reset_on_epoch_change`.
+            // Do not pull a packet from the new timeline with the old decoder;
+            // release the jitter lock and let the next run iteration reset state.
+            if jb.epoch != self.last_epoch {
+                return None;
+            }
             // 同一时刻快照：jb 水位取 pull 之前，与 ring/dev 配对；pull 消费的一帧
             // 随后写进环，总水位守恒（见 WaterSnapshot）。
             // `queued_media` 在裁剪前生成：被裁帧已推进媒体时间线但 PCM 被丢弃，
@@ -614,7 +620,7 @@ impl DecodeCtx {
             }
         }
 
-        PullOutcome {
+        Some(PullOutcome {
             pull,
             jb_water: snap.jb_water,
             pipe_ms: snap.pipe_ms,
@@ -622,7 +628,7 @@ impl DecodeCtx {
             arrival,
             playing,
             fec_peek_len,
-        }
+        })
     }
 
     /// 锁外把阶跃裁剪的帧按原播放顺序交给解码器（只推进状态，PCM 丢弃）。
@@ -873,7 +879,11 @@ impl DecodeCtx {
             let dev_frames = self.aw.device_latency_frames();
             let current_ratio = self.aw.current_ratio();
 
-            let outcome = self.pull_and_trim(ring_frames, dev_frames, current_ratio);
+            let Some(outcome) = self.pull_and_trim(ring_frames, dev_frames, current_ratio) else {
+                // Epoch changed after `reset_on_epoch_change`; retry from the top so
+                // the decoder and output state are reset before consuming new media.
+                continue;
+            };
 
             let (ff, du) = self.apply_drift(outcome.water, outcome.playing);
 
@@ -1036,6 +1046,25 @@ mod tests {
     }
 
     #[test]
+    fn pull_rechecks_epoch_under_jitter_lock_before_consuming_new_timeline() {
+        let session = Session::for_test();
+        let mut ctx = DecodeCtx::for_test(session.clone());
+        session.jitter().reset();
+        let payload = [0x11u8; 3];
+        insert_test_packet(&session, 0, 0, &payload);
+
+        // Simulate reset/rebase after the run-loop epoch check but before pull.
+        // The new timeline must remain untouched until the next loop resets decoder.
+        let before_ts = session.jitter().next_ts();
+        let before_occupancy = session.jitter().occupancy_frames();
+        assert!(before_occupancy > 0);
+        assert!(ctx.pull_and_trim(0, 0, 1.0).is_none());
+        let jb = session.jitter();
+        assert_eq!(jb.next_ts(), before_ts);
+        assert_eq!(jb.occupancy_frames(), before_occupancy);
+    }
+
+    #[test]
     fn epoch_reset_keeps_device_rate_estimator() {
         let mut ctx = DecodeCtx::for_test(Session::for_test());
         let t0 = Instant::now();
@@ -1128,13 +1157,13 @@ mod tests {
             insert_test_packet(&session, 2, 1440, &p2);
         }
         // 前两轮消费真实包并进入 playing，把播放头推进到 ts=960 的洞前
-        let o1 = ctx.pull_and_trim(0, 0, 1.0);
+        let o1 = ctx.pull_and_trim(0, 0, 1.0).expect("current epoch");
         assert!(matches!(
             o1.pull,
             protocol::rtp::Pull::Packet { len: 3, .. }
         ));
         assert_eq!(o1.fec_peek_len, None);
-        let o2 = ctx.pull_and_trim(0, 0, 1.0);
+        let o2 = ctx.pull_and_trim(0, 0, 1.0).expect("current epoch");
         assert!(matches!(
             o2.pull,
             protocol::rtp::Pull::Packet { len: 4, .. }
@@ -1142,7 +1171,7 @@ mod tests {
         assert_eq!(o2.fec_peek_len, None);
 
         // 中段洞 PLC：pull 推进到 ts=1440，同一锁内前瞻到下一包负载
-        let o3 = ctx.pull_and_trim(0, 0, 1.0);
+        let o3 = ctx.pull_and_trim(0, 0, 1.0).expect("current epoch");
         assert!(matches!(o3.pull, protocol::rtp::Pull::Plc { ts: 960 }));
         assert_eq!(o3.fec_peek_len, Some(5), "锁内应前瞻到下一包长度");
         assert_eq!(
@@ -1151,7 +1180,7 @@ mod tests {
             "payload 应为下一包（ts=1440）负载"
         );
         // 前瞻不消费，下一轮 pull 仍能取到该真实包
-        let o4 = ctx.pull_and_trim(0, 0, 1.0);
+        let o4 = ctx.pull_and_trim(0, 0, 1.0).expect("current epoch");
         assert!(matches!(
             o4.pull,
             protocol::rtp::Pull::Packet { len: 5, ts: 1440 }
@@ -1317,7 +1346,7 @@ mod tests {
         }
 
         // 首轮：消费 ts=0 并进入 playing，StepAbsorber 完成基准登记
-        let o0 = ctx.pull_and_trim(0, 0, 1.0);
+        let o0 = ctx.pull_and_trim(0, 0, 1.0).expect("current epoch");
         assert!(matches!(o0.pull, protocol::rtp::Pull::Packet { ts: 0, .. }));
         // 注入“持续超额已满 1.5 s”的确认起点（decide_at 自身用过去时刻，
         // 本次调用 elapsed 为 0 只登记 over_since 不算一次裁剪）
@@ -1327,7 +1356,7 @@ mod tests {
         assert_eq!(d.frames, 0);
 
         // 第二轮：裁剪 12 帧（ts 480..5760），播放头推进到 ts=6240 再 pull
-        let o1 = ctx.pull_and_trim(0, 0, 1.0);
+        let o1 = ctx.pull_and_trim(0, 0, 1.0).expect("current epoch");
         assert!(matches!(
             o1.pull,
             protocol::rtp::Pull::Packet { ts: 6240, len: 1 }

@@ -504,6 +504,7 @@ impl Config {
 #[derive(Debug)]
 enum AutoStartError {
     ExePath(std::io::Error),
+    Snapshot(std::io::Error),
     RunWrite(std::io::Error),
     RunDelete(std::io::Error),
     ConfigWrite(std::io::Error),
@@ -513,7 +514,7 @@ impl AutoStartError {
     fn localized_message(&self) -> String {
         match self {
             Self::ExePath(e) => i18n::tf("error.exe_path", &[("err", e)]),
-            Self::RunWrite(e) | Self::ConfigWrite(e) => {
+            Self::Snapshot(e) | Self::RunWrite(e) | Self::ConfigWrite(e) => {
                 i18n::tf("error.auto_start_write", &[("err", e)])
             }
             Self::RunDelete(e) => i18n::tf("error.auto_start_delete", &[("err", e)]),
@@ -531,8 +532,11 @@ fn apply_auto_start_transaction(
     exe: Option<&Path>,
     write_cfg: impl FnOnce(&RegKey, u32) -> std::io::Result<()>,
 ) -> Result<(), AutoStartError> {
-    let old_run = run_key.get_raw_value(RUN_VALUE).ok();
-    let old_cfg = cfg_key.get_raw_value("auto_start").ok();
+    // 快照读取失败不能当作“值不存在”：否则写入阶段失败后回滚会误删
+    // 原值。所有快照必须先成功读取（NotFound 才映射为 None），再开始修改。
+    let old_run = registry_value_snapshot(run_key, RUN_VALUE).map_err(AutoStartError::Snapshot)?;
+    let old_cfg =
+        registry_value_snapshot(cfg_key, "auto_start").map_err(AutoStartError::Snapshot)?;
     if enable {
         let Some(exe) = exe else {
             return Err(AutoStartError::ExePath(std::io::Error::other(
@@ -564,6 +568,24 @@ fn apply_auto_start_transaction(
     Ok(())
 }
 
+/// 读取用于事务回滚的原始值。仅“值不存在”可视为 None；权限或其他读取
+/// 错误必须在任何写入前返回，避免把未知旧值错误地当成不存在并在回滚时删除。
+fn registry_value_snapshot(key: &RegKey, name: &str) -> std::io::Result<Option<RegValue<'static>>> {
+    registry_value_snapshot_result(key.get_raw_value(name))
+}
+
+fn registry_value_snapshot_result(
+    result: std::io::Result<RegValue<'static>>,
+) -> std::io::Result<Option<RegValue<'static>>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(2) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// 尽力恢复注册表值的旧快照（原先不存在则删除）；回滚自身失败只记日志。
 fn restore_registry_value(key: &RegKey, name: &str, old: Option<&RegValue<'static>>) {
     let result = match old {
@@ -593,8 +615,8 @@ fn with_registry_rollback(
 ) -> std::io::Result<()> {
     let old: Vec<(&str, Option<RegValue<'static>>)> = names
         .iter()
-        .map(|name| (*name, key.get_raw_value(name).ok()))
-        .collect();
+        .map(|name| registry_value_snapshot(key, name).map(|value| (*name, value)))
+        .collect::<std::io::Result<_>>()?;
     match write() {
         Ok(()) => Ok(()),
         Err(err) => {
@@ -918,6 +940,24 @@ mod tests {
         assert_eq!(
             auto_start_command(Path::new(r"C:\UDP2CAL\udp2cal.exe")),
             r#""C:\UDP2CAL\udp2cal.exe""#
+        );
+    }
+
+    #[test]
+    fn registry_snapshot_only_treats_not_found_as_missing() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(
+            registry_value_snapshot_result(Err(missing))
+                .unwrap()
+                .is_none()
+        );
+
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            registry_value_snapshot_result(Err(denied))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
         );
     }
 
