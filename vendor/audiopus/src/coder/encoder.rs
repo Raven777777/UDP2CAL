@@ -30,7 +30,9 @@ impl GenericCtl for Encoder {
 
     /// Gets the encoder's configured phase inversion status.
     fn phase_inversion_disabled(&self) -> Result<bool> {
-        self.encoder_ctl_request(ffi::OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST)
+        // 上游笔误：曾用 SET 请求码读取（把 &mut value 当成参数值传入，
+        // 返回值恒为 0 且把设置改写为禁用）；读取必须用 GET 请求码。
+        self.encoder_ctl_request(ffi::OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST)
             .map(|b| b == 1)
     }
 
@@ -189,11 +191,10 @@ impl Encoder {
     /// to be built with `OPUS_DRED`. Each enabled frame adds redundancy data
     /// to the bitstream (~12-32 kb/s total overhead at maximum duration).
     ///
-    /// UDP2CAL 本地扩展：上游绑定基于 Opus 1.3.1 头文件，未包含 DRED 请求码，
-    /// 故在此本地定义（OPUS_SET_DRED_DURATION_REQUEST = 4050，见 opus_defines.h）。
+    /// UDP2CAL 本地扩展：上游 audiopus 未封装该接口；请求码来自 audiopus_sys
+    /// 同步 Opus 1.6.1 头文件后的 `OPUS_SET_DRED_DURATION_REQUEST`。
     pub fn set_dred_duration(&mut self, duration_frames: i32) -> Result<()> {
-        const OPUS_SET_DRED_DURATION_REQUEST: i32 = 4050;
-        self.set_encoder_ctl_request(OPUS_SET_DRED_DURATION_REQUEST, duration_frames)
+        self.set_encoder_ctl_request(ffi::OPUS_SET_DRED_DURATION_REQUEST, duration_frames)
     }
 
     /// Gets the encoder's configured application.
@@ -541,7 +542,6 @@ impl Drop for Encoder {
 mod tests {
     use super::Encoder;
     use crate::{Application, Bandwidth, Bitrate, Channels, Error, ErrorCode, SampleRate, Signal};
-    use matches::assert_matches;
 
     #[test]
     fn set_get_inband_fec() {
@@ -817,7 +817,29 @@ mod tests {
             .set_bitrate(Bitrate::BitsPerSecond(bitrate))
             .expect("Could not set bitrate to 512000.");
 
-        assert_matches!(encoder.bitrate(), _bitrate);
+        assert_matches!(encoder.bitrate(), Ok(Bitrate::BitsPerSecond(_)));
+    }
+
+    /// 回归：上游 `GenericCtl::phase_inversion_disabled` 误用 SET 请求码读取
+    /// （恒返回 false 且把设置改写为禁用）；必须用 GET 请求码返回真实状态。
+    #[test]
+    fn get_set_phase_inversion_disabled() {
+        use crate::coder::GenericCtl;
+
+        let mut encoder =
+            Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio).unwrap();
+
+        assert_matches!(encoder.phase_inversion_disabled(), Ok(false));
+
+        encoder
+            .set_phase_inversion_disabled(true)
+            .expect("Could not disable phase inversion.");
+        assert_matches!(encoder.phase_inversion_disabled(), Ok(true));
+
+        encoder
+            .set_phase_inversion_disabled(false)
+            .expect("Could not enable phase inversion.");
+        assert_matches!(encoder.phase_inversion_disabled(), Ok(false));
     }
 
     #[test]

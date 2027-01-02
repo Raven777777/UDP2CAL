@@ -5,6 +5,23 @@
 
 ---
 
+### 2027-01-02 · vendor/audiopus 依赖更新与剪枝（build）
+
+- 背景：`audiopus` / `audiopus_sys` 上游长期停更（crates.io 最新仍为 `0.3.0-rc.0` / `0.2.2`，绑定停留在 Opus 1.3.1），本仓库接管副本维护。
+- 引用方式：`windows/Cargo.toml` 的 `audiopus` 改为路径依赖 `{ path = "../vendor/audiopus" }`，删除 `[patch.crates-io]`；`vendor/audiopus` 对 `audiopus_sys` 改为 `path = "../audiopus_sys"`。两副本不再经 crates.io 解析。
+- `vendor/audiopus_sys`：
+  - `Cargo.toml` 剪枝：删除无 `wrapper.h` 的 optional `bindgen` 与 `generate_binding` feature、仅 Unix/GNU 生效的 `pkg-config`、`static`/`dynamic` feature；`[build-dependencies]` 仅剩 `cmake`。
+  - `build.rs` 精简：只保留静态 CMake 构建（`OPUS_SOURCE_DIR` → 默认 `<repo>/opus-src`，缺失时给出可操作 panic 提示）；删除 pkg-config、动态库、外部预编译库环境变量分支；显式关闭 `OPUS_BUILD_TESTING` / `OPUS_BUILD_PROGRAMS` / `OPUS_BUILD_SHARED_LIBRARY`、`OPUS_OSCE=OFF`（`OPUS_DEEP_PLC=ON`、`OPUS_DRED=OFF` 不变）；新增 `rerun-if-env-changed=OPUS_SOURCE_DIR` 与 `rerun-if-changed=<CMakeLists.txt>`。传给 CMake 的源码路径保持未规范化（`canonicalize` 的 `\\?\` 前缀会导致 MSBuild 打不开源文件）。
+  - `src/lib.rs` 绑定按 Opus 1.6.1 头文件补齐：请求码 4050–4059（DRED/DNN_BLOB/OSCE_BWE/QEXT/IGNORE_EXTENSIONS）、`OPUS_APPLICATION_RESTRICTED_SILK`/`RESTRICTED_CELT`（2052/2053）、`opus_packet_has_lbrr`。
+- `vendor/audiopus`：
+  - 剪枝：删除无代码引用的 feature 表与已停止维护的 `matches` 开发依赖；测试改用内置 `assert_matches!` 宏（基于 std `matches!`）。
+  - 新增 `packet::has_lbrr(Packet) -> Result<bool>` 安全封装；`Packet` 增加 `Clone + Copy`；`Encoder::set_dred_duration` 改用 `ffi::OPUS_SET_DRED_DURATION_REQUEST`（删除本地魔数）。
+  - 修复上游 bug：`GenericCtl::phase_inversion_disabled`（Encoder）误用 `OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST` 读取（恒返回 false 且把设置改写为禁用），改为 `OPUS_GET_...`（4047）；补回归测试 `get_set_phase_inversion_disabled`，并加强 `set_get_bitrate` 断言、新增 `packet_has_lbrr_reports_presence_and_invalid_packets`（`audiopus` 单测 21 → 23 项全过）。
+- `windows/src/decoder.rs`：删除手写 `unsafe extern "C" { opus_packet_has_lbrr }`，改为调用 `audiopus::packet::has_lbrr`；`is_one_10ms_frame` 复用 `Copy` 的 `Packet`，去掉重复 `Packet::try_from`；删除多余的 `std::convert::TryFrom` 导入。
+- 依赖锁定：`windows/Cargo.lock` 中 `audiopus_sys` 不再依赖 `pkg-config`；构建链 `cc` 1.16.0 → 1.17.0、`find-msvc-tools` 0.1.18 → 0.1.19。
+- 文档同步：`vendor/audiopus/README.md`、`vendor/audiopus_sys/README.md`、`docs/BUILD.md`、`docs/ARCHITECTURE.md`。
+- 验证：`windows/` `cargo check --all-targets --offline` 无警告通过；`cargo test --offline` 通过（280 单测 + 2 集成）；`cargo check --release --offline` 通过；`vendor/audiopus` `cargo test --offline` 23 项通过。
+
 ### 2027-01-02 · 构建脚本 Windows 菜单与一键全平台发布（build）
 
 - `scripts/build.py`：Windows 交互菜单由「构建模式 → 目标架构 →（检测到 UPX 时）是否压缩」三次选择改为单次 4 选 1（`x86_64/i686 × Release/Debug`），与 Android 菜单一致；交互模式不再询问 UPX，需要压缩仍用命令行 `build.bat win --release --upx`。

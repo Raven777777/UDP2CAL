@@ -38,6 +38,22 @@
 // TODO: Document all public items.
 // #![deny(missing_docs)]
 
+/// 测试辅助：替代已停止维护的 `matches` crate 的 `assert_matches!`。
+/// 只求值一次表达式，失败时报告被匹配的表达式与模式。
+#[cfg(test)]
+macro_rules! assert_matches {
+    ($expression:expr, $pattern:pat $(if $guard:expr)? $(,)?) => {
+        match $expression {
+            $pattern $(if $guard)? => {}
+            _ => panic!(
+                "assertion failed: `{}` does not match `{}`",
+                stringify!($expression),
+                stringify!($pattern $(if $guard)?),
+            ),
+        }
+    };
+}
+
 pub mod coder;
 pub mod error;
 pub mod packet;
@@ -303,7 +319,6 @@ pub fn version() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{ffi, version, Application, Error, Signal, TryFrom};
-    use matches::assert_matches;
 
     #[test]
     fn try_get_version() {

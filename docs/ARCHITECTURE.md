@@ -56,7 +56,7 @@ udp2cal/
 │  ├─ lang/         # 内嵌语言文件（en-US / zh-CN / ja-JP .lang），build.rs 自动扫描
 │  └─ build.rs      # 构建脚本：icon.png → ICO，嵌入 PE 资源；扫描 lang/ 生成内嵌语言表
 ├─ protocol/       # 协议真源（Rust crate）：protocol.rs 控制面 + rtp/ 媒体面 + resampler.rs 重采样 + jni/ JNI 表面
-├─ vendor/         # audiopus / audiopus_sys 本地补丁副本（Cargo [patch.crates-io]）
+├─ vendor/         # audiopus / audiopus_sys 本地维护副本（路径依赖，不改上游）
 ├─ docs/           # 项目文档（本目录）
 ├─ build.bat       # 统一构建入口（Windows / Android / ADB / 体检）
 ├─ scripts/        # 构建脚本实现（Python 3.8+）
@@ -161,7 +161,7 @@ v1.4.0 及之前的 `Udp2CalProtocol.kt` 是 `protocol/rtp.rs` + `protocol/proto
 | `tokio` | 1.54 | 异步 UDP 收发、超时控制、事件流 | 仅 `net` / `sync` / `rt` / `time`（`macros` 只在 dev-dependencies） |
 | `cpal` | 0.18 | WASAPI 音频播放 | — |
 | `socket2` | 0.6 | 收发缓冲 / DSCP(EF) / SO_SNDBUF 调优 | — |
-| `audiopus` | 0.3.0-rc.0 | Opus 音频编解码 | — |
+| `audiopus` | 0.3.0-rc.0（vendor 副本） | Opus 音频编解码 | 路径依赖 `vendor/audiopus`（含 `set_complexity` / `set_dred_duration` / `packet::has_lbrr` 扩展） |
 | `windows` | 0.101 | Win32 API（单实例互斥、窗口控制、COM/WASAPI） | 仅显式列出的 Win32 命名空间（见下） |
 | `winreg` | 0.56 | 注册表配置持久化 | — |
 | `tray-icon` | 0.29 | 系统托盘图标、右键菜单、双击恢复 | — |

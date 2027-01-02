@@ -253,7 +253,6 @@ impl Drop for Decoder {
 mod tests {
     use super::Decoder;
     use crate::{Channels, Error, ErrorCode, SampleRate};
-    use matches::assert_matches;
 
     #[test]
     fn set_and_get_gain() {

@@ -6,7 +6,6 @@
 use audiopus::coder::{Decoder, GenericCtl};
 use audiopus::packet::{self, Packet};
 use audiopus::{Channels, MutSignals, SampleRate};
-use std::convert::TryFrom;
 
 use crate::protocol::rtp::OPUS_FRAME_SAMPLES;
 
@@ -65,9 +64,7 @@ impl OpusDecoder {
         if packet::samples_per_frame(probe, SampleRate::Hz48000).ok() != Some(want) {
             return false;
         }
-        let Ok(probe) = Packet::try_from(data) else {
-            return false;
-        };
+        // Packet 是 Copy 的借用包装，同一校验结果可复用
         packet::nb_samples(probe, SampleRate::Hz48000).ok() == Some(want)
     }
 
@@ -181,12 +178,6 @@ impl OpusDecoder {
     }
 }
 
-// UDP2CAL 本地扩展（opus-src/src/opus_decoder.c）：解析包内真正的 LBRR 标志。
-// 不在 audiopus 绑定里，但 audiopus_sys 已链接静态 opus 库并导出该符号。
-unsafe extern "C" {
-    fn opus_packet_has_lbrr(packet: *const u8, len: i32) -> i32;
-}
-
 /// TOC 配置号是否对应 10 ms 的 SILK-only / Hybrid 帧。
 ///
 /// 只有这类包才可能给上一帧（本接收端固定 10 ms）携带 LBRR；CELT-only 或
@@ -213,12 +204,13 @@ pub(super) fn packet_can_supply_lbrr(data: &[u8]) -> bool {
     if !toc_config_is_10ms_silk_or_hybrid(toc >> 3) {
         return false;
     }
-    if data.len() > i32::MAX as usize {
+    // audiopus_sys 已同步 Opus 1.6 头文件的 `opus_packet_has_lbrr`，经
+    // audiopus::packet::has_lbrr 安全封装调用；长度上限/空包由 Packet 校验，
+    // 非法包返回 Err，按“无 LBRR”处理。
+    let Ok(probe) = Packet::try_from(data) else {
         return false;
-    }
-    // SAFETY: `data` 的指针与长度来自同一个有效切片；libopus 只读取 `len` 字节，
-    // 不保留指针。函数在已链接的 opus 库中导出。
-    unsafe { opus_packet_has_lbrr(data.as_ptr(), data.len() as i32) > 0 }
+    };
+    packet::has_lbrr(probe).unwrap_or(false)
 }
 
 #[cfg(test)]

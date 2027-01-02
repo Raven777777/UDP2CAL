@@ -102,12 +102,12 @@ build.bat all
 - 升级 Opus 时同步修改 `scripts/udp2cal/opus.py` 中的版本、URL、SHA256 与补丁锚点。
 
 - **Android**：`android/app/src/main/cpp/CMakeLists.txt` 通过 `add_subdirectory(../../../../../opus-src)` 直接构建；只启用 Deep PLC，OSCE / DRED / QEXT 保持关闭。
-- **Windows**：`windows/Cargo.toml` 的 `[patch.crates-io]` 将 `audiopus_sys` 重定向到 `vendor/audiopus_sys` 副本（**该目录必须入库**，patch 依赖本地路径）。其 build.rs 解析 Opus 源码的优先级：
+- **Windows**：`windows/Cargo.toml` 以路径依赖直接引用 `vendor/audiopus`，其再以路径依赖引用 `vendor/audiopus_sys`（两副本由本仓库自行维护——上游 audiopus / audiopus_sys 长期停更，不再经 crates.io 解析；**`vendor/` 必须入库**）。`audiopus_sys` 的 build.rs 解析 Opus 源码的优先级：
   1. `OPUS_SOURCE_DIR` 环境变量（显式覆盖）
   2. `<repo>/opus-src`（默认，自动解析，日常构建无需任何设置）
-  3. `./opus`（上游兜底，本副本中不存在）
 - Windows 端 CMake 构建配置**强制 Release**：dev profile 下 CMake 默认 Debug（/MDd 调试 CRT），Opus 1.6.x 会引入 `__imp__CrtDbgReportW` 等调试 CRT 符号，与 rustc 链接的 /MD 发行版 CRT 不兼容，导致 `LNK2001/LNK1120` 链接失败。
-- `audiopus` 0.3.0-rc.0 的预生成绑定兼容 1.6.1 的 C ABI；1.6 新增 API（Opus HD 等）未暴露，且本项目不使用。
+- `audiopus_sys` 只保留静态 CMake 构建路径（`pkg-config` / 动态库 / 外部预编译库 / bindgen 生成绑定分支已剪除），构建依赖仅 `cmake`；并显式关闭 `OPUS_BUILD_TESTING` / `OPUS_BUILD_PROGRAMS` / `OPUS_BUILD_SHARED_LIBRARY`，仅构建静态 `opus.lib`。
+- `audiopus_sys` 预生成绑定基于 Opus 1.3.1 头文件，已按 1.6.1 头文件补齐本项目用到的声明（DRED/DNN/OSCE/QEXT/IGNORE_EXTENSIONS 请求码、`opus_packet_has_lbrr`）；其余 1.6 新增 API（Opus HD、24-bit 编解码、DRED 解码函数等）未暴露，且本项目不使用。
 - **本地补丁（升级或手工替换 `opus-src/` 时需确认仍在，构建脚本会自动应用）**：`opus-src/dnn/arm/arm_dnn_map.c` 中
   `DNN_COMPUTE_LINEAR_IMPL[]` 的定义条件改成 `(OPUS_ARM_MAY_HAVE_DOTPROD || OPUS_ARM_MAY_HAVE_NEON)`，
   与 `dnn/nnet.h` 的 RTCD 宏选用条件对齐。上游只在 `OPUS_ARM_MAY_HAVE_DOTPROD` 下定义该表，
@@ -155,7 +155,7 @@ cargo test --offline
 
 DRED 数据即使存在也只会被旧解码端忽略；本项目不使用它，因此不宣称“深度冗余恢复”。
 
-`audiopus` 副本（`vendor/audiopus`）保留了 `Decoder::set_complexity`（1.5 新增的解码器复杂度接口）与 `Encoder::set_dred_duration` 扩展；DRED 当前固定传 0，仅作兼容保留。
+`audiopus` 副本（`vendor/audiopus`，本仓库自行维护）保留了 `Decoder::set_complexity`（1.5 新增的解码器复杂度接口）、`Encoder::set_dred_duration` 扩展与 `packet::has_lbrr`（Opus 1.6 的 LBRR 判定安全封装，Windows 解码器用它替代手写 `extern "C"`）；DRED 当前固定传 0，仅作兼容保留。
 
 ### 环境体检 / ADB 调试
 

@@ -16,7 +16,7 @@ fn packet_len_check(packet_buffer: &[u8]) -> Result<i32> {
 /// A newtype around `&[u8]` to guarantee:
 /// - Minimum one element: A packet cannot be empty.
 /// - Limited size: A packet's length may not exceed `i32::MAX`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Packet<'a>(&'a [u8]);
 
 impl<'a> Packet<'a> {
@@ -113,6 +113,19 @@ pub fn nb_samples(packet: Packet<'_>, sample_rate: SampleRate) -> Result<usize> 
     }
 }
 
+/// Checks whether an Opus packet carries LBRR (in-band FEC data for the
+/// previous frame). Requires libopus 1.6+.
+///
+/// **Errors**:
+/// Returns `Error::Opus(ErrorCode::InvalidPacket)` when the packet cannot be
+/// parsed.
+pub fn has_lbrr(packet: Packet<'_>) -> Result<bool> {
+    unsafe {
+        try_map_opus_error(ffi::opus_packet_has_lbrr(packet.as_ptr(), packet.i32_len()))
+            .map(|n| n != 0)
+    }
+}
+
 /// Gets number of channels in an Opus `packet`.
 ///
 /// **Errors**:
@@ -141,9 +154,8 @@ pub fn nb_frames(packet: Packet<'_>) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::bandwidth;
-    use crate::{packet::Packet, Bandwidth, Error};
-    use matches::assert_matches;
+    use super::{bandwidth, has_lbrr};
+    use crate::{packet::Packet, Bandwidth, Error, ErrorCode};
 
     #[test]
     /// We verify the `TryFrom`-impl for `Packet` by creating and then
@@ -174,5 +186,26 @@ mod tests {
         let fullband_packet = vec![255];
         let fullband_bandwidth = bandwidth(Packet::try_from(&fullband_packet).unwrap());
         assert_matches!(fullband_bandwidth, Ok(Bandwidth::Fullband));
+    }
+
+    #[test]
+    fn packet_has_lbrr_reports_presence_and_invalid_packets() {
+        // TOC-only 静音包（SILK NB 10ms，无载荷）：解析成功且没有 LBRR
+        let silence = [0x00u8];
+        assert_matches!(
+            has_lbrr(Packet::try_from(&silence[..]).unwrap()),
+            Ok(false)
+        );
+
+        // CELT-only 包：libopus 直接返回 0
+        let celt = [0x80u8, 0x00];
+        assert_matches!(has_lbrr(Packet::try_from(&celt[..]).unwrap()), Ok(false));
+
+        // 损坏包：libopus 返回负错误码，映射为 Opus(InvalidPacket)
+        let bad = [0x43u8, 0x41, 0x62];
+        assert_matches!(
+            has_lbrr(Packet::try_from(&bad[..]).unwrap()),
+            Err(Error::Opus(ErrorCode::InvalidPacket))
+        );
     }
 }
