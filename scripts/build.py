@@ -384,6 +384,7 @@ def cmd_adb(args) -> int:
     ctx.adb_monitor = getattr(args, "monitor", False)
     ctx.adb_winlog = getattr(args, "winlog", False)
     ctx.adb_all = getattr(args, "all", False)
+    ctx.adb_serial = getattr(args, "serial", None)
     try:
         return adbmod.run_adb(ctx, logger)
     finally:
@@ -630,6 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_adb.add_argument("--all", action="store_true", help="执行全部操作")
     p_adb.add_argument("--abi", default="arm64-v8a", choices=config.ANDROID_ABIS)
     p_adb.add_argument("--adb", help="指定 adb.exe 路径")
+    p_adb.add_argument("--serial", help="目标设备序列号（默认取环境变量 ANDROID_SERIAL）")
     add_common(p_adb)
     p_adb.set_defaults(func=cmd_adb)
 

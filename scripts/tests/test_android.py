@@ -163,6 +163,53 @@ class GradleCacheHealTest(unittest.TestCase):
             self.assertEqual(removed, 0)
             self.assertTrue(fresh.is_dir())
 
+    def test_internal_state_directory_is_not_treated_as_corrupt(self):
+        from udp2cal import deps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            transforms = self._make_cache(tmp)
+            internal = transforms / ".internal"
+            locks = internal / "locks"
+            locks.mkdir(parents=True)
+            lock_file = locks / "abc.lock"
+            lock_file.write_bytes(b"\0")
+
+            corrupt = deps.corrupt_transform_entries(Path(tmp) / "gradle-home", min_age_s=0)
+            self.assertEqual(corrupt, [])
+            removed = deps.heal_gradle_transforms(Path(tmp) / "gradle-home", FakeLogger(), min_age_s=0)
+            self.assertEqual(removed, 0)
+            self.assertTrue(internal.is_dir())
+            self.assertTrue(lock_file.exists())
+
+    def test_hash_named_corrupt_entries_still_detected(self):
+        from udp2cal import deps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            transforms = self._make_cache(tmp)
+            missing_meta = transforms / ("a" * 32)
+            missing_meta.mkdir()
+            (missing_meta / "results.bin").write_bytes(b"data")
+            empty_meta = transforms / ("b" * 32)
+            empty_meta.mkdir()
+            (empty_meta / "metadata.bin").write_bytes(b"")
+            good = transforms / ("c" * 32)
+            good.mkdir()
+            (good / "metadata.bin").write_bytes(b"index")
+            unrelated = transforms / "not-a-transform"
+            unrelated.mkdir()
+            hidden_entry = transforms / (".d" * 16)
+            hidden_entry.mkdir()
+
+            corrupt = set(deps.corrupt_transform_entries(Path(tmp) / "gradle-home", min_age_s=0))
+            self.assertEqual(corrupt, {missing_meta, empty_meta})
+            removed = deps.heal_gradle_transforms(Path(tmp) / "gradle-home", FakeLogger(), min_age_s=0)
+            self.assertEqual(removed, 2)
+            self.assertFalse(missing_meta.exists())
+            self.assertFalse(empty_meta.exists())
+            self.assertTrue(good.is_dir())
+            self.assertTrue(unrelated.is_dir())
+            self.assertTrue(hidden_entry.is_dir())
+
     def test_metadata_failure_entries_limited_to_transform_cache(self):
         from udp2cal import deps
 

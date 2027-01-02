@@ -1,6 +1,7 @@
 package com.udp2cal.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -71,4 +72,24 @@ class AudioPlayerHeadTest {
         assertEquals(120, AudioPlayer.startThresholdFramesFor(120))
         assertEquals(AudioPlayer.START_THRESHOLD_FRAMES, AudioPlayer.startThresholdFramesFor(0))
     }
+
+    @Test
+    fun cumulativeTimestampFrames_keepsCumulativeHeadBaseAfterRecover() {
+        assertEquals(0L, cumulativeTimestampFrames(0L, 0L))
+        assertEquals(1_000L, cumulativeTimestampFrames(0L, 1_000L))
+        assertEquals(1_480L, cumulativeTimestampFrames(480L, 1_000L))
+    }
+
+    @Test
+    fun rateLimitedLog_firstAllowedThenAtMostOncePerInterval() {
+        val gate = RateLimitedLog(5_000L)
+        assertTrue(gate.allow(100L))
+        assertFalse(gate.allow(101L))
+        assertFalse(gate.allow(5_099L))
+        assertTrue(gate.allow(5_100L))
+        assertFalse(gate.allow(5_200L))
+        // 单调钟异常回退不永久卡死日志
+        assertTrue(gate.allow(10L))
+    }
+
 }

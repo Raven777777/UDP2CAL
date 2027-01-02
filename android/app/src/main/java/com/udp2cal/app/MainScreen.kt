@@ -48,19 +48,32 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.annotation.StringRes
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.udp2cal.app.service.CaptureService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
-/** 提示条内容：statusKey 非空时表示该提示来自服务状态错误（可被定时器抑制重弹）。 */
+/**
+ * 提示条内容：statusKey 非空时表示该提示来自服务状态错误（可被定时器抑制重弹）。
+ * 服务状态错误保存结构化 `(errorRes, errorArgs)` 而非预格式化字符串，
+ * 由 Compose 在组合期按当前语言实时取词，语言热切换后自动重译。
+ */
 internal data class HomeBanner(
     val message: String = "",
     val isError: Boolean = false,
     val statusKey: String = "",
-)
+    @StringRes val errorRes: Int = 0,
+    val errorArgs: List<Any> = emptyList(),
+) {
+    /** 是否有可展示内容（本地消息或结构化服务错误） */
+    val hasContent: Boolean
+        get() = message.isNotEmpty() || errorRes != 0
+}
 
 /** 服务状态错误 key：资源 id + 参数；0 表示无错误。 */
 internal fun statusErrorKey(errorRes: Int, errorArgs: List<Any>): String =
@@ -80,7 +93,6 @@ internal data class HomeNoticeState(
     fun onServiceStatus(
         errorRes: Int,
         errorArgs: List<Any>,
-        resolve: (Int, List<Any>) -> String,
     ): HomeNoticeState {
         if (errorRes == 0) {
             val cleared = if (banner.isError) HomeBanner() else banner
@@ -90,9 +102,10 @@ internal data class HomeNoticeState(
         if (key == dismissedStatusErrorKey) return this
         return copy(
             banner = HomeBanner(
-                message = resolve(errorRes, errorArgs),
                 isError = true,
                 statusKey = key,
+                errorRes = errorRes,
+                errorArgs = errorArgs,
             ),
         )
     }
@@ -120,6 +133,13 @@ internal data class HomeNoticeState(
     }
 }
 
+/**
+ * 提示条 3 秒自动消失计时是否推进：仅在首页可见时计时，
+ * 高级设置覆盖层打开期间（homeActive=false）错误保留，关闭后重新计时。
+ */
+internal fun shouldRunBannerTimeout(hasBanner: Boolean, homeActive: Boolean): Boolean =
+    hasBanner && homeActive
+
 /** 连接目标输入框失焦时归一化：IP 去首尾空白。 */
 internal fun normalizeTargetIpInput(text: String): String = text.trim()
 
@@ -128,8 +148,87 @@ internal fun normalizeTargetPortInput(text: String): Int =
     text.trim().toIntOrNull()?.takeIf { it in 1..65535 }
         ?: Udp2CalProtocol.DEFAULT_LISTEN_PORT
 
+/**
+ * 目标输入归一化后相对当前持久化目标是否真正变化：
+ * 仅在归一化后的 IP/端口确实不同时才清空已记录的发现设备身份，
+ * 避免仅输入/删除空白等无实质变化操作丢失 deviceId 与命中网络句柄。
+ */
+internal fun shouldClearTargetIdentity(
+    oldIp: String,
+    oldPort: Int,
+    newIp: String,
+    newPort: Int,
+): Boolean = oldIp.trim() != newIp.trim() || oldPort != newPort
+
 /** 首页停留期间自动重扫局域网接收端的间隔（距上次扫描结束开始计时）。 */
 private const val DISCOVERY_RESCAN_INTERVAL_MS = 4_000L
+
+/** 首页自动扫描循环的运行条件：首页可见、服务未运行、Activity 处于前台 RESUMED。 */
+internal fun shouldAutoScan(homeActive: Boolean, isRunning: Boolean, isResumed: Boolean): Boolean =
+    homeActive && !isRunning && isResumed
+
+/** 扫描结果对账后的目标身份更新（deviceId 十六进制 + 命中网络句柄）。 */
+internal data class TargetIdentityUpdate(
+    val deviceId: String,
+    val networkHandle: Long,
+)
+
+/**
+ * 扫描结果刷新后对账已选目标：仅当已保存发现设备 ID（非手动配置）且目标 IP:port
+ * 在结果中对应设备的 deviceId 或命中网络句柄变化时返回更新值；设备暂时离线
+ * （IP:port 不在结果中）或未记录设备 ID 时返回 null 保持原值。
+ */
+internal fun reconcileDiscoveredTargetIdentity(
+    currentDeviceId: String,
+    currentNetworkHandle: Long,
+    targetIp: String,
+    targetPort: Int,
+    results: List<DiscoveryManager.DiscoverResult>,
+): TargetIdentityUpdate? {
+    if (currentDeviceId.isEmpty()) return null
+    val sameAddress = results.filter { it.ip == targetIp && it.port == targetPort }
+    if (sameAddress.isEmpty()) return null
+    val match = if (sameAddress.size == 1) {
+        sameAddress[0]
+    } else {
+        // 同 IP:port 可能对应多条发现记录（不同 deviceId / 命中网络）：
+        // 优先认回当前 deviceId，其次按非零命中网络句柄唯一匹配；
+        // 仍无法唯一确定时不更新，避免把已选设备认成同地址的另一台设备。
+        val byDevice = sameAddress.filter {
+            Udp2CalProtocol.deviceIdToString(it.deviceId) == currentDeviceId
+        }
+        when {
+            byDevice.size == 1 -> byDevice[0]
+            byDevice.size > 1 -> return null
+            currentNetworkHandle == 0L -> return null
+            else -> {
+                val byHandle = sameAddress.filter { it.networkHandle == currentNetworkHandle }
+                if (byHandle.size != 1) return null
+                byHandle[0]
+            }
+        }
+    }
+    val newDeviceId = Udp2CalProtocol.deviceIdToString(match.deviceId)
+    if (newDeviceId == currentDeviceId && match.networkHandle == currentNetworkHandle) return null
+    return TargetIdentityUpdate(newDeviceId, match.networkHandle)
+}
+
+/**
+ * 设备胶囊选中判定：IP 与端口必须匹配；若已记录发现设备 ID（非空），
+ * 还要求设备 ID 一致，避免同地址换代后旧选中态仍高亮（ACK 会被永久拒绝）。
+ */
+internal fun isDiscoveredDeviceSelected(
+    device: DiscoveryManager.DiscoverResult,
+    targetIp: String,
+    targetPort: String,
+    targetDeviceId: String,
+): Boolean {
+    if (device.ip != targetIp || device.port.toString() != targetPort) return false
+    if (targetDeviceId.isNotEmpty() &&
+        Udp2CalProtocol.deviceIdToString(device.deviceId) != targetDeviceId
+    ) return false
+    return true
+}
 
 /**
  * 首页胶囊形控件（刷新按钮 / 接收端胶囊 / 提示条）统一高度、圆角、内边距与图标间距。
@@ -165,6 +264,7 @@ fun MainScreen(
 ) {
     var targetIp by remember { mutableStateOf(Prefs.targetIp) }
     var targetPort by remember { mutableStateOf(Prefs.targetPort.toString()) }
+    var targetDeviceId by remember { mutableStateOf(Prefs.targetDeviceId) }
     var isRunning by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
     // 服务状态错误可能持续存在并在后续状态刷新时重复发射；自动消失后按 key 抑制重弹
@@ -172,6 +272,9 @@ fun MainScreen(
     // 局域网自动发现结果与扫描状态
     var discoveredDevices by remember { mutableStateOf<List<DiscoveryManager.DiscoverResult>>(emptyList()) }
     var isScanning by remember { mutableStateOf(false) }
+    // 串行化扫描：新扫描等旧扫描（可能刚被取消）释放锁后立即执行，
+    // 避免 isScanning 残留导致整轮跳过并白等 4 s。
+    val scanMutex = remember { Mutex() }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -180,26 +283,38 @@ fun MainScreen(
         service?.status?.collect { status ->
             isRunning = status.isRunning
             connected = status.connected
-            notice = notice.onServiceStatus(status.errorRes, status.errorArgs) { res, args ->
-                ctx.getString(res, *args.toTypedArray())
-            }
+            notice = notice.onServiceStatus(status.errorRes, status.errorArgs)
         }
     }
 
-    // 提示条出现后 3 秒自动消失；新提示（banner 变化）会取消旧计时并重新开始
+    // 提示条出现后 3 秒自动消失；新提示（banner 变化）会取消旧计时并重新开始。
+    // 仅在首页可见时计时：高级设置覆盖层打开期间保留错误，关闭后再重新计时。
     val shownBanner = notice.banner
-    LaunchedEffect(shownBanner) {
-        if (shownBanner.message.isNotEmpty()) {
-            delay(3_000)
-            notice = notice.onBannerTimeout(shownBanner)
-        }
+    LaunchedEffect(shownBanner, homeActive) {
+        if (!shouldRunBannerTimeout(shownBanner.hasContent, homeActive)) return@LaunchedEffect
+        delay(3_000)
+        notice = notice.onBannerTimeout(shownBanner)
     }
 
     val scanOnce: suspend () -> Unit = {
-        if (!isScanning) {
+        scanMutex.withLock {
             isScanning = true
             try {
-                discoveredDevices = DiscoveryManager.discoverServers()
+                val results = DiscoveryManager.discoverServers()
+                // 同 IP:port 的设备身份变化（换机/重装）时同步新 deviceId 与命中网络句柄，
+                // 避免旧 targetDeviceId 让 ACK 被永久拒绝；设备暂时离线则保持原值。
+                reconcileDiscoveredTargetIdentity(
+                    currentDeviceId = Prefs.targetDeviceId,
+                    currentNetworkHandle = Prefs.targetNetworkHandle,
+                    targetIp = Prefs.targetIp,
+                    targetPort = Prefs.targetPort,
+                    results = results,
+                )?.let { update ->
+                    Prefs.targetDeviceId = update.deviceId
+                    Prefs.targetNetworkHandle = update.networkHandle
+                    targetDeviceId = update.deviceId
+                }
+                discoveredDevices = results
             } finally {
                 isScanning = false
             }
@@ -223,9 +338,9 @@ fun MainScreen(
     }
 
     // 首页可见且服务未运行时自动扫描；停留在首页期间周期重扫，
-    // 设备列表按 IP 去重（DiscoveryManager 保证）并整体刷新以反映上下线。
+    // 设备列表按 deviceId 去重并稳定排序（DiscoveryManager 保证）并整体刷新以反映上下线。
     LaunchedEffect(homeActive, isRunning, isResumed) {
-        if (!homeActive || isRunning || !isResumed) return@LaunchedEffect
+        if (!shouldAutoScan(homeActive, isRunning, isResumed)) return@LaunchedEffect
         while (true) {
             scanOnce()
             delay(DISCOVERY_RESCAN_INTERVAL_MS)
@@ -233,11 +348,14 @@ fun MainScreen(
     }
 
     val selectDevice: (DiscoveryManager.DiscoverResult) -> Unit = { device ->
+        val deviceId = Udp2CalProtocol.deviceIdToString(device.deviceId)
         targetIp = device.ip
         targetPort = device.port.toString()
         Prefs.targetIp = device.ip
         Prefs.targetPort = device.port
-        Prefs.targetDeviceId = Udp2CalProtocol.deviceIdToString(device.deviceId)
+        Prefs.targetDeviceId = deviceId
+        Prefs.targetNetworkHandle = device.networkHandle
+        targetDeviceId = deviceId
         notice = notice.onLocalMessage(
             ctx.getString(
                 R.string.device_selected,
@@ -251,6 +369,15 @@ fun MainScreen(
 
     // 目标非法时禁用「启动服务」，避免存下空 IP / 越界端口后永远连不上
     val target = parseTarget(targetIp, targetPort)
+
+    // 仅在归一化后的目标真正变化时清空已选发现设备的身份（deviceId / 命中网络句柄）
+    fun clearTargetIdentityIfChanged(normalizedIp: String, normalizedPort: Int) {
+        if (shouldClearTargetIdentity(Prefs.targetIp, Prefs.targetPort, normalizedIp, normalizedPort)) {
+            Prefs.targetDeviceId = ""
+            Prefs.targetNetworkHandle = 0L
+            targetDeviceId = ""
+        }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -285,10 +412,7 @@ fun MainScreen(
                     // IP / 端口始终显示在卡片顶部，启停开关在其下方
                     OutlinedTextField(
                         value = targetIp,
-                        onValueChange = {
-                            if (it != targetIp) Prefs.targetDeviceId = ""
-                            targetIp = it
-                        },
+                        onValueChange = { targetIp = it },
                         label = { Text(stringResource(R.string.target_ip)) },
                         singleLine = true,
                         enabled = !isRunning,
@@ -296,6 +420,8 @@ fun MainScreen(
                         modifier = Modifier.fillMaxWidth().onFocusChanged { fs ->
                             if (!fs.isFocused) {
                                 val normalized = normalizeTargetIpInput(targetIp)
+                                val normalizedPort = normalizeTargetPortInput(targetPort)
+                                clearTargetIdentityIfChanged(normalized, normalizedPort)
                                 if (normalized != targetIp) targetIp = normalized
                                 Prefs.targetIp = normalized
                             }
@@ -303,10 +429,7 @@ fun MainScreen(
                     )
                     OutlinedTextField(
                         value = targetPort,
-                        onValueChange = {
-                            if (it != targetPort) Prefs.targetDeviceId = ""
-                            targetPort = it
-                        },
+                        onValueChange = { targetPort = it },
                         label = { Text(stringResource(R.string.target_port)) },
                         singleLine = true,
                         enabled = !isRunning,
@@ -314,6 +437,8 @@ fun MainScreen(
                         modifier = Modifier.fillMaxWidth().onFocusChanged { fs ->
                             if (!fs.isFocused) {
                                 val port = normalizeTargetPortInput(targetPort)
+                                val normalizedIp = normalizeTargetIpInput(targetIp)
+                                clearTargetIdentityIfChanged(normalizedIp, port)
                                 Prefs.targetPort = port
                                 val text = port.toString()
                                 if (text != targetPort) targetPort = text
@@ -329,6 +454,13 @@ fun MainScreen(
                         onCheckedChange = { checked ->
                             if (checked) {
                                 target?.let {
+                                    // 未失焦直接启动时同样按归一化目标比较，真正变化才清发现设备身份
+                                    val normalizedIp = normalizeTargetIpInput(targetIp)
+                                    val normalizedPort = normalizeTargetPortInput(targetPort)
+                                    clearTargetIdentityIfChanged(normalizedIp, normalizedPort)
+                                    if (normalizedIp != targetIp) targetIp = normalizedIp
+                                    val portText = normalizedPort.toString()
+                                    if (portText != targetPort) targetPort = portText
                                     notice = notice.onUserRetry()
                                     onStart(it.first, it.second)
                                 }
@@ -344,8 +476,14 @@ fun MainScreen(
 
             // ── 状态 / 错误提示条（位于目标卡片与接收端胶囊之间） ──
             val banner = notice.banner
-            if (banner.message.isNotEmpty()) {
+            if (banner.hasContent) {
                 item {
+                    // 服务错误保存资源 id + 参数，组合期按当前语言实时取词（语言热切换自动重译）
+                    val bannerText = if (banner.errorRes != 0) {
+                        stringResource(banner.errorRes, *banner.errorArgs.toTypedArray())
+                    } else {
+                        banner.message
+                    }
                     Surface(
                         modifier = Modifier.fillMaxWidth().heightIn(min = CapsuleHeight),
                         shape = CapsuleShape,
@@ -358,7 +496,7 @@ fun MainScreen(
                             contentAlignment = Alignment.CenterStart
                         ) {
                             Text(
-                                text = banner.message,
+                                text = bannerText,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (banner.isError) MaterialTheme.colorScheme.onErrorContainer
                                 else MaterialTheme.colorScheme.onSecondaryContainer
@@ -374,6 +512,7 @@ fun MainScreen(
                     devices = discoveredDevices,
                     targetIp = targetIp.trim(),
                     targetPort = targetPort.trim(),
+                    targetDeviceId = targetDeviceId,
                     isScanning = isScanning,
                     refreshEnabled = !isRunning && !isScanning,
                     onRefresh = { scope.launch { scanOnce() } },
@@ -432,6 +571,7 @@ private fun DeviceCapsules(
     devices: List<DiscoveryManager.DiscoverResult>,
     targetIp: String,
     targetPort: String,
+    targetDeviceId: String,
     isScanning: Boolean,
     refreshEnabled: Boolean,
     onRefresh: () -> Unit,
@@ -449,7 +589,9 @@ private fun DeviceCapsules(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 devices.forEach { device ->
-                    val selected = device.ip == targetIp && device.port.toString() == targetPort
+                    val selected = isDiscoveredDeviceSelected(
+                        device, targetIp, targetPort, targetDeviceId
+                    )
                     FilterChip(
                         selected = selected,
                         onClick = hapticClick { onSelect(device) },

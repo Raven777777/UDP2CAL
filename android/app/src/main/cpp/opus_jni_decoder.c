@@ -33,7 +33,14 @@ Java_com_udp2cal_app_native_OpusDecodeNative_decoderCreate(
     }
 
     // Opus 1.5+：解码复杂度 >=5 启用 Deep PLC（库需 OPUS_DEEP_PLC 构建，见 CMakeLists）
-    opus_decoder_ctl(dec, OPUS_SET_COMPLEXITY(5));
+    // 与编码器逐项检查 ctl 的约定对齐：失败时记录并销毁已创建解码器，绝不静默退化
+    int ctl_err = opus_decoder_ctl(dec, OPUS_SET_COMPLEXITY(5));
+    if (ctl_err != OPUS_OK) {
+        __android_log_print(ANDROID_LOG_ERROR, TAG,
+            "Create: OPUS_SET_COMPLEXITY(5) failed: %d", ctl_err);
+        opus_decoder_destroy(dec);
+        return 0;
+    }
 
     DecoderState* state = (DecoderState*)malloc(sizeof(DecoderState));
     if (state == NULL) { opus_decoder_destroy(dec); return 0; }

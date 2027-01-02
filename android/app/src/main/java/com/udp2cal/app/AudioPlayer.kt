@@ -31,6 +31,29 @@ internal fun advancePlaybackHead(state: PlaybackHeadState, raw: Int): PlaybackHe
     }
 }
 
+/**
+ * AudioTrack 时间戳里的 `framePosition` 是 track 局部计数（重建后从 0 起）；
+ * 加上当前 track 的累计基准后，与 [AudioPlayer.playbackHeadFrames] 的累计播放头
+ * 处于同一单调口径，设备速率估计器不会在 recover 前后反复判定跳变而重置。
+ */
+internal fun cumulativeTimestampFrames(framePosition: Long, trackBaseFrames: Long): Long =
+    framePosition + trackBaseFrames
+
+/** 单调钟限频日志闸门：首次放行，此后每个 [intervalMs] 最多放行一次。 */
+internal class RateLimitedLog(private val intervalMs: Long) {
+    private var lastAtMs: Long? = null
+
+    @Synchronized
+    fun allow(nowMs: Long): Boolean {
+        val last = lastAtMs
+        if (last != null && nowMs >= last && nowMs - last < intervalMs) return false
+        lastAtMs = nowMs
+        return true
+    }
+}
+
+internal const val AUDIO_LOG_THROTTLE_MS = 5_000L
+
 /** AudioManager 路由读写的可注入抽象（JVM 单测用假实现验证所有权状态机） */
 internal interface AudioRoutePort {
     var mode: Int
@@ -65,12 +88,17 @@ private class AudioManagerRoutePort(private val am: AudioManager) : AudioRoutePo
  * 这里用引用计数（活跃 owner 集合）+ 首次激活基线快照：
  * * 仅第一个激活 owner 捕获原始路由（进入应用前状态）；
  * * 后续 owner 只复用该基线并重新应用目标路由，不覆盖基线；
+ * * 每个 owner 记录期望模式（语音/媒体），激活时按当前活跃 owner 中**最新**
+ *   的期望模式应用路由——旧语音 owner 滞留（延迟 stop）时，新会话切到音乐
+ *   模式也能立刻把路由切回媒体默认（NORMAL/扬声器），不再被留在听筒；
  * * 只有最后一个 owner 释放时才恢复原始路由（且当前值仍等于本控制器最后一次
  *   设置的值才恢复，避免覆盖外部新设置）。
  */
 internal class AudioRouteController {
+    private enum class ExpectedMode { VOICE, MEDIA }
+
     private val lock = Any()
-    private val owners = mutableSetOf<Any>()
+    private val owners = LinkedHashMap<Any, ExpectedMode>()
     private var baselineValid = false
     private var baselineMode = AudioManager.MODE_NORMAL
     private var baselineSpeakerphone = false
@@ -78,33 +106,63 @@ internal class AudioRouteController {
     private var appliedMode = AudioManager.MODE_NORMAL
     private var appliedSpeakerphone = false
 
-    /** 语音模式激活：首次 owner 捕获基线，所有 owner 共用；应用 VOICE_COMMUNICATION/听筒 */
+    /** 语音模式激活：首次 owner 捕获基线，所有 owner 共用；按最新期望模式应用路由 */
     fun acquireVoice(owner: Any, port: AudioRoutePort?) {
         synchronized(lock) {
             if (!baselineValid) captureBaselineLocked(port)
-            owners.add(owner)
-            applyLocked(port, AudioManager.MODE_IN_COMMUNICATION, earpiece = true)
+            // 重新登记到末尾：该 owner 的期望是本轮最新
+            owners.remove(owner)
+            owners[owner] = ExpectedMode.VOICE
+            applyLatestLocked(port)
         }
     }
 
-    /** VOICE_COMMUNICATION 不可用回退 MEDIA：保持 owner 不变，路由切到 NORMAL/扬声器 */
+    /** 媒体模式激活：记录 MEDIA 期望；旧语音 owner 滞留时也把路由切回媒体默认 */
+    fun acquireMedia(owner: Any, port: AudioRoutePort?) {
+        synchronized(lock) {
+            if (!baselineValid) captureBaselineLocked(port)
+            owners.remove(owner)
+            owners[owner] = ExpectedMode.MEDIA
+            applyLatestLocked(port)
+        }
+    }
+
+    /** VOICE_COMMUNICATION 不可用回退 MEDIA：期望模式改 MEDIA，路由切到 NORMAL/扬声器 */
     fun fallbackToMedia(owner: Any, port: AudioRoutePort?) {
         synchronized(lock) {
             if (owner !in owners) return
-            applyLocked(port, AudioManager.MODE_NORMAL, earpiece = false)
+            owners.remove(owner)
+            owners[owner] = ExpectedMode.MEDIA
+            applyLatestLocked(port)
         }
     }
 
     /** 释放 owner；仅最后一个 owner 释放时恢复首次激活前捕获的原始路由 */
     fun release(owner: Any, port: AudioRoutePort?) {
         synchronized(lock) {
-            if (!owners.remove(owner)) return
+            if (owners.remove(owner) == null) return
             if (owners.isNotEmpty()) return
             restoreBaselineLocked(port)
         }
     }
 
     internal fun activeOwnerCount(): Int = synchronized(lock) { owners.size }
+
+    private fun applyLatestLocked(port: AudioRoutePort?) {
+        when (owners.values.lastOrNull()) {
+            ExpectedMode.VOICE -> applyLocked(
+                port,
+                AudioManager.MODE_IN_COMMUNICATION,
+                earpiece = true,
+            )
+            ExpectedMode.MEDIA -> applyLocked(
+                port,
+                AudioManager.MODE_NORMAL,
+                earpiece = false,
+            )
+            null -> {}
+        }
+    }
 
     private fun captureBaselineLocked(port: AudioRoutePort?) {
         baselineValid = false
@@ -254,6 +312,24 @@ class AudioPlayer internal constructor(
     /** 本 player 在共享路由控制器里的所有权 token */
     private val routeOwner = Any()
 
+    /** 持续失败时的日志限频闸门（单调钟） */
+    private val recoverLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val recoverAbandonLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val startModeLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val startDoneLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val createFailLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val createFinalFailLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val fallbackMediaLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val playFailLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val startThresholdLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val writeFailLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+    private val headReadFailLogGate = RateLimitedLog(AUDIO_LOG_THROTTLE_MS)
+
+    /** 当前 track 的 framePosition 累计基准（recover 后接续旧播放头，见 deviceClockSample） */
+    private var trackBaseFrames: Long = 0L
+
+    private fun logNowMs(): Long = System.nanoTime() / 1_000_000L
+
     fun start(audioSessionId: Int = 0, voiceMode: Boolean = true): Boolean {
         // 与 writeBlocking/flush/stop 互斥：recover() 的重建不能被并发的
         // stop() 交错，否则新 track 会失去引用且路由不复位。
@@ -280,15 +356,18 @@ class AudioPlayer internal constructor(
 
         headRaw = 0
         headFrames = 0
+        trackBaseFrames = 0L
 
         // 语音模式：VOICE_COMMUNICATION + 听筒路由（共享控制器仅首次激活捕获原始状态）
-        // 音乐模式：MEDIA + 默认扬声器（不改变音频路由，避免干扰 AudioRecord）
-        Log.i(TAG, if (voiceMode) "AudioPlayer 语音模式" else "AudioPlayer 音乐模式")
+        // 音乐模式：MEDIA + 默认扬声器（记录 media 期望；即使旧语音 owner 滞留也恢复媒体路由）
+        if (startModeLogGate.allow(logNowMs())) {
+            Log.i(TAG, if (voiceMode) "AudioPlayer 语音模式" else "AudioPlayer 音乐模式")
+        }
         if (voiceMode) {
             routeController.acquireVoice(routeOwner, port)
         } else {
             isVoiceCommActive = false
-            routeController.release(routeOwner, port)
+            routeController.acquireMedia(routeOwner, port)
         }
         var ok = tryCreateTrack(
             if (voiceMode) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA,
@@ -297,7 +376,9 @@ class AudioPlayer internal constructor(
             finalBufSize,
         )
         if (!ok && voiceMode) {
-            Log.w(TAG, "VOICE_COMMUNICATION 不可用，回退到 MEDIA")
+            if (fallbackMediaLogGate.allow(logNowMs())) {
+                Log.w(TAG, "VOICE_COMMUNICATION 不可用，回退到 MEDIA")
+            }
             isVoiceCommActive = false
             routeController.fallbackToMedia(routeOwner, port)
             ok = tryCreateTrack(
@@ -305,7 +386,9 @@ class AudioPlayer internal constructor(
             )
         }
         if (!ok) {
-            Log.e(TAG, "AudioTrack 创建彻底失败")
+            if (createFinalFailLogGate.allow(logNowMs())) {
+                Log.e(TAG, "AudioTrack 创建彻底失败")
+            }
             routeController.release(routeOwner, port)
             return false
         }
@@ -313,14 +396,18 @@ class AudioPlayer internal constructor(
         try {
             audioTrack?.play()
         } catch (e: Exception) {
-            Log.e(TAG, "AudioTrack.play() 失败", e)
+            if (playFailLogGate.allow(logNowMs())) {
+                Log.e(TAG, "AudioTrack.play() 失败", e)
+            }
             audioTrack?.release()
             audioTrack = null
             routeController.release(routeOwner, port)
             return false
         }
 
-        Log.i(TAG, "AudioPlayer 已启动（${if (voiceMode) "语音模式" else "音乐模式"}·${if (isVoiceCommActive) "VOICE_COMMUNICATION" else "MEDIA"}·缓冲 ${finalBufSize / 4} 帧·low-latency)")
+        if (startDoneLogGate.allow(logNowMs())) {
+            Log.i(TAG, "AudioPlayer 已启动（${if (voiceMode) "语音模式" else "音乐模式"}·${if (isVoiceCommActive) "VOICE_COMMUNICATION" else "MEDIA"}·缓冲 ${finalBufSize / 4} 帧·low-latency）")
+        }
         return true
         }
     }
@@ -362,18 +449,22 @@ class AudioPlayer internal constructor(
                 val threshold = startThresholdFramesFor(bufSize / (BYTES_PER_SAMPLE * CHANNELS))
                 try {
                     val rc = track.setStartThresholdInFrames(threshold)
-                    if (rc != AudioTrack.SUCCESS) {
+                    if (rc != AudioTrack.SUCCESS && startThresholdLogGate.allow(logNowMs())) {
                         Log.w(TAG, "setStartThresholdInFrames($threshold) 失败: $rc")
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "setStartThresholdInFrames($threshold) 异常", e)
+                    if (startThresholdLogGate.allow(logNowMs())) {
+                        Log.w(TAG, "setStartThresholdInFrames($threshold) 异常", e)
+                    }
                 }
             }
             audioTrack = track
             isVoiceCommActive = (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION)
             true
         } catch (e: Exception) {
-            Log.e(TAG, "AudioTrack 创建失败", e)
+            if (createFailLogGate.allow(logNowMs())) {
+                Log.e(TAG, "AudioTrack 创建失败", e)
+            }
             audioTrack = null
             false
         }
@@ -393,7 +484,9 @@ class AudioPlayer internal constructor(
                 val n = try {
                     track.write(pcm, off, remaining)
                 } catch (e: Exception) {
-                    Log.e(TAG, "write 失败", e)
+                    if (writeFailLogGate.allow(logNowMs())) {
+                        Log.e(TAG, "write 失败", e)
+                    }
                     return@synchronized false
                 }
                 if (n <= 0) return@synchronized false
@@ -421,6 +514,10 @@ class AudioPlayer internal constructor(
         val track = audioTrack ?: return@synchronized false
         try {
             if (track.getTimestamp(out) && out.nanoTime > 0L) {
+                // 统一成与 playbackHeadFrames 相同的累计帧口径：recover 后新 track
+                // 的 framePosition 从 0 起，而回退路径观察的是 baseHead + 新 raw；
+                // 不共用基准会让估计器每次切换观测源都判跳变并重置。
+                out.framePosition = cumulativeTimestampFrames(out.framePosition, trackBaseFrames)
                 return@synchronized true
             }
         } catch (_: Exception) {
@@ -439,10 +536,17 @@ class AudioPlayer internal constructor(
         if (track == null) {
             headFrames
         } else {
-            // 读失败时回落到上次 raw，delta = 0，不推进播放头
+            // 读失败时回落到上次 raw，delta = 0，不推进播放头；限频告警但不伪造 0
             val raw = try {
                 track.playbackHeadPosition
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (headReadFailLogGate.allow(logNowMs())) {
+                    try {
+                        Log.w(TAG, "读取 playbackHeadPosition 失败，保持旧播放头", e)
+                    } catch (_: Throwable) {
+                        // JVM 单测中 Log 是未实现桩：日志失败不影响播放头逻辑
+                    }
+                }
                 headRaw
             }
             val next = advancePlaybackHead(PlaybackHeadState(headRaw, headFrames), raw)
@@ -465,6 +569,7 @@ class AudioPlayer internal constructor(
             headRaw = 0
             headFrames = 0
             writtenFrames = 0
+            trackBaseFrames = 0L
         }
     }
 
@@ -476,13 +581,17 @@ class AudioPlayer internal constructor(
      * （语音模式 / AEC sessionId）重建 track，调用方随后重试写入。
      */
     fun recover(): Boolean {
-        Log.w(TAG, "AudioTrack 失效，尝试原地重建")
+        if (recoverLogGate.allow(logNowMs())) {
+            Log.w(TAG, "AudioTrack 失效，尝试原地重建")
+        }
         // stop+start 必须在**同一个** trackLock 临界区内完成：否则会话收尾的
         // player.stop() 可能插在中间，把新 track 建在已失去引用的对象上（泄漏）。
         return synchronized(trackLock) {
             if (stopped) {
                 // 会话已收尾（teardown 已 stop 并把 player 置空）：不能再重建。
-                Log.w(TAG, "AudioPlayer 已停止，放弃重建")
+                if (recoverAbandonLogGate.allow(logNowMs())) {
+                    Log.w(TAG, "AudioPlayer 已停止，放弃重建")
+                }
                 return@synchronized false
             }
             // 保留累计播放头：DriftController 用 device_frames 做差分。
@@ -504,6 +613,9 @@ class AudioPlayer internal constructor(
             if (ok) {
                 headRaw = 0
                 headFrames = baseHead
+                // 新 track 的 AudioTimestamp.framePosition 也从 0 起：用 baseHead
+                // 作为基准接续累计播放头，保证设备时钟前馈观测口径在 recover 前后连续。
+                trackBaseFrames = baseHead
                 // 旧 track 未播出的数据已丢弃，新 track 初始欠载为 0
                 writtenFrames = baseHead
             }
@@ -539,6 +651,7 @@ class AudioPlayer internal constructor(
         headRaw = 0
         headFrames = 0
         writtenFrames = 0
+        trackBaseFrames = 0L
         routeController.release(routeOwner, routePort)
     }
 }

@@ -115,6 +115,7 @@ internal fun CaptureStatus.afterSessionStopped(): CaptureStatus = copy(
     isRunning = false,
     connected = false,
     reverseAudio = false,
+    bitrateKbps = 0f,
     reverseBitrateKbps = 0f,
     reverseJitter = "",
     errorRes = 0,

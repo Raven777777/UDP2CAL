@@ -108,4 +108,80 @@ class AudioRouteControllerTest {
         assertEquals(AudioManager.MODE_IN_COMMUNICATION, port.mode)
         assertFalse(port.speakerphoneOn)
     }
+
+    @Test
+    fun lingeringVoiceOwner_newMediaOwner_switchesToMediaDefaults() {
+        val port = FakePort(AudioManager.MODE_NORMAL, speakerphoneOn = false)
+        val controller = AudioRouteController()
+        val voice = Any()
+        val media = Any()
+        controller.acquireVoice(voice, port)
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, port.mode)
+        assertFalse(port.speakerphoneOn)
+
+        // 旧语音 owner 尚未 stop（延迟释放）时，新会话以音乐模式激活
+        controller.acquireMedia(media, port)
+        assertEquals(AudioManager.MODE_NORMAL, port.mode)
+        assertTrue("媒体模式应恢复扬声器默认", port.speakerphoneOn)
+        assertEquals(2, controller.activeOwnerCount())
+
+        // 旧语音 owner 迟到释放：仍有 media owner，保持媒体路由，不恢复基线
+        controller.release(voice, port)
+        assertEquals(AudioManager.MODE_NORMAL, port.mode)
+        assertTrue(port.speakerphoneOn)
+        assertEquals(1, controller.activeOwnerCount())
+
+        // 最后 media owner 释放：恢复进入应用前原始状态（speakerphone=false）
+        controller.release(media, port)
+        assertEquals(AudioManager.MODE_NORMAL, port.mode)
+        assertFalse(port.speakerphoneOn)
+        assertEquals(0, controller.activeOwnerCount())
+    }
+
+    @Test
+    fun mixedOwnership_latestActiveExpectationWins() {
+        val port = FakePort(AudioManager.MODE_NORMAL, speakerphoneOn = false)
+        val controller = AudioRouteController()
+        val a = Any()
+        val b = Any()
+        val c = Any()
+
+        controller.acquireMedia(a, port)
+        assertEquals(AudioManager.MODE_NORMAL, port.mode)
+        assertTrue(port.speakerphoneOn)
+        controller.acquireVoice(b, port)
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, port.mode)
+        assertFalse(port.speakerphoneOn)
+        // 最新激活的是媒体期望：立刻切回媒体默认
+        controller.acquireMedia(c, port)
+        assertEquals(AudioManager.MODE_NORMAL, port.mode)
+        assertTrue(port.speakerphoneOn)
+        // 旧 owner 重新以语音期望激活，成为最新 -> 语音路由
+        controller.acquireVoice(b, port)
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, port.mode)
+        assertFalse(port.speakerphoneOn)
+
+        // 释放非最后 owner 不改路由；仅最后一个释放恢复基线
+        controller.release(c, port)
+        controller.release(a, port)
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, port.mode)
+        controller.release(b, port)
+        assertEquals(AudioManager.MODE_NORMAL, port.mode)
+        assertFalse(port.speakerphoneOn)
+    }
+
+    @Test
+    fun mediaOnlyOwner_capturesBaseline_andRestoresOnRelease() {
+        val port = FakePort(AudioManager.MODE_NORMAL, speakerphoneOn = false)
+        val controller = AudioRouteController()
+        val owner = Any()
+        controller.acquireMedia(owner, port)
+        assertEquals(AudioManager.MODE_NORMAL, port.mode)
+        assertTrue(port.speakerphoneOn)
+        controller.release(owner, port)
+        assertEquals(AudioManager.MODE_NORMAL, port.mode)
+        assertFalse(port.speakerphoneOn)
+        assertEquals(0, controller.activeOwnerCount())
+    }
+
 }

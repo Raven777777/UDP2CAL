@@ -49,14 +49,34 @@ class OpusEncoder internal constructor(
                 cfg.dtx, cfg.vbr, cfg.fec, cfg.packetLoss, cfg.vbrConstraint
             )
             if (handle != 0L) {
-                Log.i(TAG, "Encoder: sr=$sampleRateHz br=${Udp2CalProtocol.clampBitrateKbps(cfg.bitrateKbps)}k cplx=${cfg.complexity} sig=${cfg.signal} bw=${cfg.bandwidth} dtx=${cfg.dtx} vbr=${cfg.vbr} fec=${cfg.fec} pl=${cfg.packetLoss} vbrc=${cfg.vbrConstraint}")
+                try {
+                    Log.i(TAG, "Encoder: sr=$sampleRateHz br=${Udp2CalProtocol.clampBitrateKbps(cfg.bitrateKbps)}k cplx=${cfg.complexity} sig=${cfg.signal} bw=${cfg.bandwidth} dtx=${cfg.dtx} vbr=${cfg.vbr} fec=${cfg.fec} pl=${cfg.packetLoss} vbrc=${cfg.vbrConstraint}")
+                } catch (_: Throwable) {
+                }
                 true
             } else {
-                Log.e(TAG, "Encoder create returned 0")
+                try {
+                    Log.e(TAG, "Encoder create returned 0")
+                } catch (_: Throwable) {
+                }
                 false
             }
+        } catch (e: LinkageError) {
+            // native 库加载失败（UnsatisfiedLinkError / ExceptionInInitializerError）
+            // 属于 Error 而非 Exception，不单独捕获会直接穿透并崩进程；
+            // Log 也兜住：JVM 单测中 android.util.Log 是未实现桩，日志不能再次抛出
+            try {
+                Log.e(TAG, "Encoder native library load failed", e)
+            } catch (_: Throwable) {
+            }
+            handle = 0
+            false
         } catch (e: Exception) {
-            Log.e(TAG, "Encoder create failed", e)
+            try {
+                Log.e(TAG, "Encoder create failed", e)
+            } catch (_: Throwable) {
+            }
+            handle = 0
             false
         }
     }
@@ -120,5 +140,11 @@ class OpusEncoder internal constructor(
             handle = 0
         }
         lastRejectedUpdate = null
+    }
+
+    /** native 句柄是裸指针：调用方遗漏 [stop] 时兜底释放（stop 幂等且加锁）。 */
+    @Suppress("deprecation")
+    protected fun finalize() {
+        stop()
     }
 }

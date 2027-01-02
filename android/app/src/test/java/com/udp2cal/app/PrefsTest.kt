@@ -57,6 +57,18 @@ class PrefsTest {
     }
 
     @Test
+    fun targetNetworkHandle_defaultsToZeroAndRoundTrips() {
+        bind()
+        assertEquals(0L, Prefs.targetNetworkHandle)
+        Prefs.targetNetworkHandle = 0x1_2345_6789L
+        assertEquals(0x1_2345_6789L, Prefs.targetNetworkHandle)
+        assertEquals(0x1_2345_6789L, fake.getLong("target_network_handle", -1L))
+        // 手动编辑目标清空为 0 后读回 0
+        Prefs.targetNetworkHandle = 0L
+        assertEquals(0L, Prefs.targetNetworkHandle)
+    }
+
+    @Test
     fun waterTarget_getterAndSetterSnapToSliderSteps() {
         bind()
         val steps = Udp2CalProtocol.WATER_TARGET_STEPS_MS.toList()

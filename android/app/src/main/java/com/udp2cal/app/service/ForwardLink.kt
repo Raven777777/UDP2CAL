@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AudioEffect
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.StringRes
@@ -50,13 +51,79 @@ internal fun shouldReportCaptureStall(readResult: Int, stillActive: Boolean): Bo
     readResult < 0 && stillActive
 
 /**
+ * 音源候选（按优先级）：首选音源初始化/启动失败时回退 MIC 直出。
+ * 3003=UNPROCESSED / 3004=VOICE_RECOGNITION 都不做系统降噪处理，
+ * 用于绕过系统级 AI 降噪对高频的削切。
+ */
+internal fun micSourceAttempts(signal: Int): List<Pair<Int, AudioSource>> = when (signal) {
+    3001 -> listOf(
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION to AudioSource.SYSTEM_NS,
+        MediaRecorder.AudioSource.MIC to AudioSource.SYSTEM_NS_FALLBACK,
+    )
+    3003 -> listOf(
+        MediaRecorder.AudioSource.UNPROCESSED to AudioSource.RAW_UNPROCESSED,
+        MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT_FALLBACK,
+    )
+    3004 -> listOf(
+        MediaRecorder.AudioSource.VOICE_RECOGNITION to AudioSource.VOICE_RECOGNITION,
+        MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT_FALLBACK,
+    )
+    else -> listOf(MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT)
+}
+
+/**
+ * 依次尝试候选音源，返回首个非 null 结果；某个候选抛异常或返回 null 时继续下一个。
+ * 全部失败返回 null（调用方映射为受控的 error_mic_init）。
+ */
+internal fun <T, R> firstSuccessfulAttempt(attempts: List<T>, attempt: (T) -> R?): R? {
+    for (item in attempts) {
+        val result = try {
+            attempt(item)
+        } catch (_: Exception) {
+            null
+        }
+        if (result != null) return result
+    }
+    return null
+}
+
+/** AEC 使能返回值判定：只有 AudioEffect.SUCCESS 才可上报 ENABLED。 */
+internal fun isAecEnableSuccess(result: Int): Boolean = result == AudioEffect.SUCCESS
+
+/**
+ * 30 s 发送诊断：按编码尝试帧数折算的平均耗时（µs）。
+ * 分母 `frames` 是窗口内**编码尝试帧数**（`statFrames`）；read/encode/send
+ * 三段总耗时均按同一分母换算，未执行的阶段（如未连接/DTX/写头失败时的
+ * encode/send）计 0。注意 `read` 在每一帧（含不编码的帧）都会执行并累加，
+ * 但同样除以编码尝试帧数，因此它表示"窗口内单帧 read 总耗时 / 编码尝试帧数"，
+ * 连接暂停或 DTX 比例越高该值被摊得越大，不等于单次 read 的实际耗时。
+ */
+internal fun avgFrameTimeUs(totalNs: Long, frames: Long): Long =
+    if (frames <= 0) 0L else totalNs / frames / 1_000L
+
+/**
+ * 正向发送码率（kbps）：窗口内成功发出的负载字节数 / 纳秒窗口。
+ * 单位换算：`bytes*8` bit ÷ `(windowNs/1e9)` s ÷ 1000 = `bytes*8*1e6/windowNs`；
+ * `windowNs` 下限取 1 防除零。
+ */
+internal fun kbpsFromBytesAndWindowNs(bytes: Long, windowNs: Long): Float {
+    val safeNs = windowNs.coerceAtLeast(1L)
+    return (bytes * 8.0 * 1_000_000.0 / safeNs).toFloat()
+}
+
+/** 未满一帧的装配余量峰值（采样数）换算为毫秒（向下取整）。 */
+internal fun assembleRemainderMs(samples: Int, sampleRate: Int): Int =
+    if (sampleRate <= 0) 0 else samples * 1000 / sampleRate
+
+/**
  * 正向发送状态机（纯逻辑，便于表驱动单测）。
  *
  * 规则（规范 4.3/4.4/8.1）：
  *   * 时间戳每帧无条件 +480（DTX/断连也保留媒体时间）；
  *   * 序列号只属于真正发出的包：编码失败/发送失败/DTX/无新鲜 ACK 都不 +1；
  *   * ACK 不新鲜时不编码不发送，时间戳照常推进；
- *   * marker = 首包或距上一个成功发送的包超过 RESYNC_GAP_MS（断流恢复）。
+ *   * marker = 首包 / 上帧应发未发（gapPending：DTX、编码失败、写头或发送失败）
+ *     后的首个成功包 / 距上一个成功发送的包超过 RESYNC_GAP_MS（断流恢复）。
  */
 internal class TxFrameState(seedSeq: Int, seedTimestamp: Int) {
     data class SendPlan(
@@ -78,9 +145,14 @@ internal class TxFrameState(seedSeq: Int, seedTimestamp: Int) {
     var sentPackets: Long = 0L
         private set
 
+    /** 应编码的帧未产出可发送包（DTX/编码失败/写头或发送失败）：下一成功包必须置 M=1 */
+    var gapPending: Boolean = false
+        private set
+
     fun plan(nowMono: Long, ackFresh: Boolean): SendPlan = SendPlan(
         shouldEncode = ackFresh,
-        marker = first || (nowMono - lastSentMono > Udp2CalProtocol.RESYNC_GAP_MS.toLong()),
+        marker = first || gapPending ||
+            (nowMono - lastSentMono > Udp2CalProtocol.RESYNC_GAP_MS.toLong()),
         seq = seq,
         timestamp = timestamp,
         nowMono = nowMono,
@@ -88,11 +160,17 @@ internal class TxFrameState(seedSeq: Int, seedTimestamp: Int) {
 
     /** 只有编码出数据且 send 成功才推出 seq/marker 状态（timestamp 由 [finishFrame] 推进）。 */
     fun complete(plan: SendPlan, encodedLen: Int, sent: Boolean) {
-        if (plan.shouldEncode && encodedLen > 0 && sent) {
+        if (!plan.shouldEncode) return
+        if (encodedLen > 0 && sent) {
             lastSentMono = plan.nowMono
             first = false
             seq = (plan.seq + 1) and 0xFFFF
             sentPackets++
+            gapPending = false
+        } else {
+            // 本应编码/发送却未发出（DTX、编码失败、写头或发送失败）：不占号，
+            // 但记下短断点，下一成功包用 M=1 标记（可能短于 RESYNC_GAP_MS）。
+            gapPending = true
         }
     }
 
@@ -122,6 +200,11 @@ internal class ForwardLink(
 
         /** 正向 Opus 帧采样数（10 ms @ 48 kHz，单声道） */
         private const val FRAME = Udp2CalProtocol.OPUS_FRAME_SAMPLES
+
+        /** AEC 启用失败日志限频窗口（跨会话共享，避免每次重启刷屏） */
+        private const val AEC_FAIL_LOG_INTERVAL_MS = 30_000L
+        private val aecFailLogLock = Any()
+        @Volatile private var lastAecFailLogAtMs = 0L
     }
 
     /** 正向链路向会话生命周期请求的动作 */
@@ -164,8 +247,11 @@ internal class ForwardLink(
      * 用户刚改完设置之后（例如语音↔音乐），用旧入参会把新设置丢掉。
      * 快照同时作为 appliedCfg 的初值，构造与"已生效"状态原子一致。
      */
-    fun prepare(testTone: Boolean): EncoderCfg? {
+    fun prepare(): EncoderCfg? {
         val cfg0 = EncoderCfg.fromPrefs()
+        // 测试音开关同样取当前 Prefs 快照（与 cfg0 同一时刻），不取调用方可能
+        // 已过期的 CaptureParams：挂起/重启排队期间用户切换开关也能立即生效。
+        val testTone = Prefs.testToneMode
         val enc = OpusEncoder(
             sampleRateHz = Udp2CalProtocol.OPUS_SAMPLE_RATE,
             cfg = cfg0,
@@ -188,9 +274,11 @@ internal class ForwardLink(
     }
 
     /** 采集热循环；运行在 [dispatcher] 这条专用单线程上（见 CaptureLifecycle 注释） */
-    suspend fun run(sender: UdpSender, cfg: EncoderCfg, testTone: Boolean) {
+    suspend fun run(sender: UdpSender, cfg: EncoderCfg) {
         val enc = encoder ?: return
         val voiceMode = cfg.voiceMode()
+        // 使用 prepare() 的快照，保证 actual 运行模式与 appliedTestTone 一致
+        val testTone = appliedTestTone
         // 会话开始统一清空上一次的音源/AEC 状态；失败分支不必逐处重置。
         status.update { it.copy(audioSource = AudioSource.MIC_DIRECT, aec = AecState.NONE) }
         withContext(dispatcher) {
@@ -238,63 +326,75 @@ internal class ForwardLink(
         }
         val bufferSize = minBufSize.coerceAtLeast(FRAME * 2 * 2)
 
-        // 音源候选（按优先级）：首选音源初始化失败时回退 MIC 直出。
-        // 3003=UNPROCESSED / 3004=VOICE_RECOGNITION 都不做系统降噪处理，
-        // 用于绕过系统级 AI 降噪对高频的削切。
-        val attempts: List<Pair<Int, AudioSource>> = when (cfg.signal) {
-            3001 -> listOf(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION to AudioSource.SYSTEM_NS,
-                MediaRecorder.AudioSource.MIC to AudioSource.SYSTEM_NS_FALLBACK,
-            )
-            3003 -> listOf(
-                MediaRecorder.AudioSource.UNPROCESSED to AudioSource.RAW_UNPROCESSED,
-                MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT_FALLBACK,
-            )
-            3004 -> listOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION to AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT_FALLBACK,
-            )
-            else -> listOf(MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT)
-        }
+        // 音源候选（按优先级）：首选音源初始化**或启动**失败时回退 MIC 直出。
+        // 构造 / startRecording 抛异常或未进入录制状态都视为该源失败，释放后试下一个。
+        val attempts = micSourceAttempts(cfg.signal)
         var source: AudioSource = AudioSource.MIC_DIRECT
-        for ((audioSource, label) in attempts) {
+        val record = firstSuccessfulAttempt(attempts) { (audioSource, label) ->
+            var candidate: AudioRecord? = null
             try {
-                audioRecord = AudioRecord(
+                candidate = AudioRecord(
                     audioSource,
                     Udp2CalProtocol.OPUS_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, bufferSize
                 )
+                if (candidate.state != AudioRecord.STATE_INITIALIZED) {
+                    try { candidate.release() } catch (_: Exception) {}
+                    null
+                } else {
+                    candidate.startRecording()
+                    if (candidate.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        try { candidate.stop() } catch (_: Exception) {}
+                        try { candidate.release() } catch (_: Exception) {}
+                        null
+                    } else {
+                        source = label
+                        candidate
+                    }
+                }
             } catch (_: Exception) {
+                // startRecording 可能抛 IllegalStateException / UnsupportedOperationException 等：
+                // 释放该源后继续回退，不能穿透成 error_unknown。
+                try { candidate?.stop() } catch (_: Exception) {}
+                try { candidate?.release() } catch (_: Exception) {}
+                null
             }
-            if (audioRecord?.state == AudioRecord.STATE_INITIALIZED) {
-                source = label
-                break
-            }
-            audioRecord?.release()
-            audioRecord = null
         }
 
-        val record = audioRecord
-        if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+        if (record == null) {
             status.update { it.copy(audioSource = AudioSource.MIC_DIRECT, aec = AecState.NONE, fatal = true) }
             host.fail(R.string.error_mic_init)
             return
         }
+        audioRecord = record
 
         var aecState = AecState.NONE
         if (voiceMode && AcousticEchoCanceler.isAvailable()) {
+            var aec: AcousticEchoCanceler? = null
             try {
-                val aec = AcousticEchoCanceler.create(record.audioSessionId)
-                if (aec != null) {
-                    aec.enabled = true
-                    aecInstance = aec
-                    aecState = AecState.ENABLED
-                } else {
+                aec = AcousticEchoCanceler.create(record.audioSessionId)
+                if (aec == null) {
                     aecState = AecState.UNAVAILABLE
+                } else {
+                    // 属性赋值会丢弃 setEnabled 的返回码：必须显式检查，失败则释放并如实标记
+                    val result = aec.setEnabled(true)
+                    if (isAecEnableSuccess(result)) {
+                        aecInstance = aec
+                        aecState = AecState.ENABLED
+                    } else {
+                        try { aec.release() } catch (_: Exception) {}
+                        aecState = AecState.UNAVAILABLE
+                        logAecEnableFailure(result)
+                    }
                 }
             } catch (e: Exception) {
+                try { aec?.release() } catch (_: Exception) {}
                 aecState = AecState.UNAVAILABLE
-                Log.w(TAG, "AEC create 失败", e)
+                try {
+                    Log.w(TAG, "AEC create 失败", e)
+                } catch (_: Throwable) {
+                    // JVM 单测中 Log 是未实现桩：日志失败不影响采集路径
+                }
             }
         }
 
@@ -302,7 +402,6 @@ internal class ForwardLink(
         // AudioTrack 与麦克风同属一条 AEC 管线
         host.ensurePlayer(voiceMode, record.audioSessionId)
 
-        record.startRecording()
         status.update { it.copy(audioSource = source, aec = aecState, isRunning = true) }
 
         try {
@@ -311,6 +410,21 @@ internal class ForwardLink(
             }
         } finally {
             try { record.stop() } catch (_: Exception) {}
+        }
+    }
+
+    /** AEC 启用失败日志限频记录（跨会话共享时间戳，避免重启刷屏） */
+    private fun logAecEnableFailure(result: Int) {
+        val nowMs = SystemClock.elapsedRealtime()
+        synchronized(aecFailLogLock) {
+            val last = lastAecFailLogAtMs
+            if (last != 0L && nowMs - last < AEC_FAIL_LOG_INTERVAL_MS) return
+            lastAecFailLogAtMs = nowMs
+        }
+        try {
+            Log.w(TAG, "AEC setEnabled(true) 失败（返回 $result），状态记为不可用")
+        } catch (_: Throwable) {
+            // JVM 单测中 Log 是未实现桩：日志失败不影响采集路径
         }
     }
 
@@ -416,25 +530,35 @@ internal class ForwardLink(
         val rnd = SecureRandom()
         val tx = TxFrameState(rnd.nextInt() and 0xFFFF, rnd.nextInt())
         var byteCount = 0L
-        var lastReport = System.currentTimeMillis()
+        /** 上次 1 s 码率统计时刻（nanoTime，单调时钟；校时回拨不影响间隔） */
+        var lastReportNs = System.nanoTime()
         /** 已累积但还不足一帧的样本数 */
         var filled = 0
         /** 节拍网格上的下一个发送时刻（nanoTime） */
         val frameNs = FRAME * 1_000_000_000L / Udp2CalProtocol.OPUS_SAMPLE_RATE
         var nextSendAt = System.nanoTime()
-        var lastCfgCheck = 0L
+        /** 上次运行期参数对齐时刻（nanoTime，单调时钟） */
+        var lastCfgCheckNs = 0L
         // Plan §6：发送端隐藏积压打点。read/encode/send 分段计时 + 装配缓冲峰值，
         // 30 s 打一行，用来判断“接收端看着均匀，发送端却越排越多”。
         var statsAt = System.nanoTime()
         var readNs = 0L
         var encodeNs = 0L
         var sendNs = 0L
+        /** 30 s 窗口内编码尝试帧数（shouldEncode 的帧）；三段平均耗时的共同分母 */
         var statFrames = 0L
         var maxFilled = 0
         /** 30 s 窗口内最大的节拍迟到量（nanoTime 差；仅诊断） */
         var paceLateMaxNs = 0L
         /** 30 s 窗口内因落后半帧以上而重锚的次数（仅诊断） */
         var paceRebases = 0L
+        /** RTP 头写入失败限频日志：上次记录时刻（nanoTime）与自上次记录以来的失败帧数 */
+        var headerFailLogAtNs = 0L
+        /**
+         * 自上次记录日志以来累计的写头失败帧数（非固定 1 s 窗口：长时间无失败后
+         * 下一次失败会立即记录，此后按 1 s 间隔记录并重置计数）。
+         */
+        var headerFailCount = 0L
 
         while (coroutineContext.isActive) {
             // AudioRecord.read 允许返回不足请求量的样本（缓冲区尚未填满）。
@@ -458,14 +582,19 @@ internal class ForwardLink(
                 continue
             }
             filled += n
-            if (filled > maxFilled) maxFilled = filled  // 仅未满一帧的装配余量，不是应用层队列
-            if (filled < FRAME) continue
+            if (filled < FRAME) {
+                // 只记录“未满一帧”的装配余量：整帧会被立即消费，若也计入 maxFilled
+                // 会恒顶到 480，导致 assemble_peak 恒为 10 ms（无诊断意义）。
+                if (filled > maxFilled) maxFilled = filled
+                continue
+            }
             filled = 0
 
-            val now = System.currentTimeMillis()
+            // 间隔/限频一律用单调时钟（nanoTime）：系统校时回拨不会冻结热更新或码率统计
+            val monoNowNs = System.nanoTime()
             // 每 100 ms 对齐一次 Prefs：设置页的改动在下一帧就生效
-            if (now - lastCfgCheck >= 100) {
-                lastCfgCheck = now
+            if (monoNowNs - lastCfgCheckNs >= 100_000_000L) {
+                lastCfgCheckNs = monoNowNs
                 applyRuntimeConfig(enc)
             }
             // ── 1 帧节拍整形（在 encode/send 之前）──
@@ -493,31 +622,49 @@ internal class ForwardLink(
                 val n = enc.encodeTo(pcm, packet, Udp2CalProtocol.RTP_HEADER_SIZE)
                 encodeNs += System.nanoTime() - encStart
                 statFrames++
-                if (n > 0) {
-                    Udp2CalProtocol.writeRtpHeader(
+                if (n <= 0) {
+                    // DTX 空帧/编码失败：不占号也不发送，但记断点（下一成功包 M=1）
+                    tx.complete(plan, n, sent = false)
+                } else {
+                    val headerOk = Udp2CalProtocol.writeRtpHeader(
                         packet, 0, plan.marker, plan.seq, plan.timestamp, sender.forwardSsrc
                     )
-                    val sendStart = System.nanoTime()
-                    rtpPacket.length = Udp2CalProtocol.RTP_HEADER_SIZE + n
-                    val sent = sender.send(rtpPacket)
-                    sendNs += System.nanoTime() - sendStart
-                    if (sent) byteCount += n
-                    tx.complete(plan, n, sent)
+                    if (!headerOk) {
+                        // native 未写入任何字节（dest 容量不足/offset 非法）：本次不发送，
+                        // 也不推进 seq（timestamp 照常走 finishFrame）。日志限频 1 s 一次。
+                        headerFailCount++
+                        if (monoNowNs - headerFailLogAtNs >= 1_000_000_000L) {
+                            headerFailLogAtNs = monoNowNs
+                            val skipped = headerFailCount
+                            headerFailCount = 0L
+                            host.runDiagnostic {
+                                Log.e(TAG, "RTP 头写入失败，跳过发送（窗口内 $skipped 帧）")
+                            }
+                        }
+                        // 写头失败同样算“应发未发”：不占号，下一成功包置 marker
+                        tx.complete(plan, n, sent = false)
+                    } else {
+                        val sendStart = System.nanoTime()
+                        rtpPacket.length = Udp2CalProtocol.RTP_HEADER_SIZE + n
+                        val sent = sender.send(rtpPacket)
+                        sendNs += System.nanoTime() - sendStart
+                        if (sent) byteCount += n
+                        tx.complete(plan, n, sent)
+                    }
                 }
             }
             // 时间戳无条件按媒体时间推进（DTX/断连期间也走），恢复后时间轴自然留缺口
             tx.finishFrame()
 
-            if (now - lastReport >= 1000) {
-                val elapsed = (now - lastReport).coerceAtLeast(1)
-                status.update { it.copy(bitrateKbps = byteCount * 8f / elapsed) }
+            if (monoNowNs - lastReportNs >= 1_000_000_000L) {
+                val kbps = kbpsFromBytesAndWindowNs(byteCount, monoNowNs - lastReportNs)
+                status.update { it.copy(bitrateKbps = kbps) }
                 byteCount = 0
-                lastReport = now
+                lastReportNs = monoNowNs
             }
             val statsElapsed = System.nanoTime() - statsAt
             if (statsElapsed >= 30_000_000_000L) {
                 // 诊断字符串格式化/Log 移出采集热循环线程
-                val sElapsed = statsElapsed
                 val sFrames = statFrames
                 val sRead = readNs
                 val sEncode = encodeNs
@@ -526,13 +673,13 @@ internal class ForwardLink(
                 val sLate = paceLateMaxNs
                 val sRebases = paceRebases
                 host.runDiagnostic {
-                    val ms = sElapsed / 1_000_000.0
                     Log.i(
                         TAG,
-                        "tx30s frames=$sFrames read=${(sRead / 1e6 / ms * 1000).toInt()}us" +
-                            " encode=${(sEncode / 1e6 / ms * 1000).toInt()}us" +
-                            " send=${(sSend / 1e6 / ms * 1000).toInt()}us" +
-                            " assemble_peak=${sPeak * 1000 / Udp2CalProtocol.OPUS_SAMPLE_RATE}ms" +
+                        "tx30s frames=$sFrames" +
+                            " read=${avgFrameTimeUs(sRead, sFrames)}us" +
+                            " encode=${avgFrameTimeUs(sEncode, sFrames)}us" +
+                            " send=${avgFrameTimeUs(sSend, sFrames)}us" +
+                            " assemble_peak=${assembleRemainderMs(sPeak, Udp2CalProtocol.OPUS_SAMPLE_RATE)}ms" +
                             " pace_late=${sLate / 1_000_000}ms rebase=$sRebases"
                     )
                 }

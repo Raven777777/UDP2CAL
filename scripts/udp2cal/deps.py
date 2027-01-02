@@ -436,6 +436,27 @@ def gradle_transform_roots(gradle_home) -> List[Path]:
     return roots
 
 
+_TRANSFORM_HASH_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
+
+
+def _looks_like_transform_entry(entry: Path) -> bool:
+    """判断目录是否像 Gradle transform 缓存条目。
+
+    Gradle 9.x 在 transforms/ 下还有 `.internal`（仅放自身锁文件等状态），
+    不是缓存条目；若按条目清理，每次构建都会误删锁目录并停 daemon（并发构建
+    时还会破坏 Gradle 自身的锁）。隐藏目录一律跳过，其余目录要求 32 位十六进制
+    hash 名，或包含条目特征（metadata.bin / results.bin / transformed 子目录），
+    以免误伤旧版本 Gradle 或其他工具留下的无关目录。
+    """
+    if entry.name.startswith("."):
+        return False
+    if _TRANSFORM_HASH_RE.match(entry.name):
+        return True
+    if (entry / _TRANSFORM_METADATA).exists() or (entry / "results.bin").exists():
+        return True
+    return (entry / "transformed").is_dir()
+
+
 def _transform_entry_corrupt(entry: Path) -> bool:
     meta = entry / _TRANSFORM_METADATA
     try:
@@ -454,7 +475,9 @@ def corrupt_transform_entries(gradle_home, min_age_s: float = 0.0) -> List[Path]
         except OSError:
             continue
         for entry in entries:
-            if not entry.is_dir() or not _transform_entry_corrupt(entry):
+            if not entry.is_dir() or not _looks_like_transform_entry(entry):
+                continue
+            if not _transform_entry_corrupt(entry):
                 continue
             if min_age_s > 0:
                 try:

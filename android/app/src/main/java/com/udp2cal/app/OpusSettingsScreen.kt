@@ -135,6 +135,29 @@ fun OpusSettingsScreen(
                 }
             }
 
+            // ═══ 最近错误（即使服务已停止也显示，覆盖层内也能看到失败原因） ═══
+            if (status.errorRes != 0) {
+                item {
+                    SettingsCard(containerColor = MaterialTheme.colorScheme.errorContainer) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = stringResource(R.string.settings_last_error),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = stringResource(
+                                    status.errorRes,
+                                    *status.errorArgs.toTypedArray()
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+            }
+
             // ═══ 运行时状态（仅采集运行时显示） ═══
             if (status.isRunning) {
                 item { SectionTitle(stringResource(R.string.opus_status_title)) }
@@ -185,33 +208,43 @@ fun OpusSettingsScreen(
                 }
             }
 
-            // ── 反向串流（仅反向活跃时显示，零值项不显示） ──
-            if (status.isRunning && status.reverseAudio) {
+            // ── 反向串流（反向活跃或暂不可用时显示；不可用时提示正在自动重建） ──
+            if (status.isRunning && (status.reverseAudio || status.reverseUnavailable)) {
                 item { SectionTitle(stringResource(R.string.reverse_title)) }
                 item {
                     SettingsCard {
-                        StatusRow(
-                            label = stringResource(R.string.reverse_title),
-                            value = stringResource(R.string.reverse_active),
-                            valueColor = MaterialTheme.colorScheme.primary
-                        )
-                        if (status.reverseBitrateKbps > 0f) {
+                        if (status.reverseUnavailable) {
                             StatusRow(
-                                label = stringResource(R.string.reverse_bitrate),
-                                value = "%.1fkbps".format(status.reverseBitrateKbps),
+                                label = stringResource(R.string.reverse_title),
+                                value = stringResource(R.string.reverse_unavailable),
+                                valueColor = MaterialTheme.colorScheme.error
+                            )
+                        } else {
+                            StatusRow(
+                                label = stringResource(R.string.reverse_title),
+                                value = stringResource(R.string.reverse_active),
                                 valueColor = MaterialTheme.colorScheme.primary
                             )
                         }
-                        if (status.reverseJitter.isNotEmpty()) {
+                        if (status.reverseAudio) {
+                            if (status.reverseBitrateKbps > 0f) {
+                                StatusRow(
+                                    label = stringResource(R.string.reverse_bitrate),
+                                    value = "%.1fkbps".format(status.reverseBitrateKbps),
+                                    valueColor = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (status.reverseJitter.isNotEmpty()) {
+                                StatusRow(
+                                    label = stringResource(R.string.reverse_jitter),
+                                    value = status.reverseJitter
+                                )
+                            }
                             StatusRow(
-                                label = stringResource(R.string.reverse_jitter),
-                                value = status.reverseJitter
+                                label = stringResource(R.string.reverse_bandwidth),
+                                value = stringResource(R.string.reverse_fb_stereo)
                             )
                         }
-                        StatusRow(
-                            label = stringResource(R.string.reverse_bandwidth),
-                            value = stringResource(R.string.reverse_fb_stereo)
-                        )
                     }
                 }
             }

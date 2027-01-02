@@ -1,8 +1,21 @@
 package com.udp2cal.app.native
 
 object OpusDecodeNative {
+    /** native 库加载失败原因；`null` 表示加载成功。失败后调用 native 方法仍会抛 LinkageError。 */
+    @Volatile internal var loadError: LinkageError? = null
+        private set
+
     init {
-        System.loadLibrary("opus_jni")
+        try {
+            System.loadLibrary("opus_jni")
+        } catch (e: LinkageError) {
+            loadError = e
+            try {
+                android.util.Log.e("OpusDecodeNative", "加载 libopus_jni 失败", e)
+            } catch (_: Throwable) {
+                // JVM 单测里 android.util.Log 是未实现桩：忽略日志调用本身，不影响失败状态
+            }
+        }
     }
 
     /** 创建 Opus 解码器，返回 handle */

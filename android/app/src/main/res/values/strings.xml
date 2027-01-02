@@ -24,6 +24,7 @@
     <string name="test_tone_title">1 kHz test tone</string>
 
     <string name="opus_status_title">Opus status</string>
+    <string name="settings_last_error">Last error</string>
     <string name="opus_exclusive">● Exclusive connection</string>
     <string name="opus_not_connected">● Not connected</string>
     <string name="opus_mode">Mode</string>
@@ -42,6 +43,7 @@
 
     <string name="reverse_title">Reverse stream (PC→Phone)</string>
     <string name="reverse_active">● Active</string>
+    <string name="reverse_unavailable">● Reverse audio unavailable, rebuilding</string>
     <string name="reverse_bitrate">Bitrate</string>
     <string name="reverse_jitter">Jitter buffer</string>
     <string name="reverse_bandwidth">Audio bandwidth</string>
@@ -96,6 +98,7 @@
     <string name="notification_connected">Connected</string>
     <string name="notification_waiting">Waiting for connection</string>
     <string name="notification_text">%1$s · %2$s · %3$s</string>
+    <string name="notification_stop">Stop</string>
 
     <string name="source_mic_direct">MIC direct</string>
     <string name="source_mic_direct_fallback">Fell back to MIC direct</string>
@@ -117,6 +120,7 @@
     <string name="error_mic_read">Microphone read failed; start capture again</string>
     <string name="status_network_switched">Network changed (reconnecting)</string>
     <string name="status_wifi_lost">Wi-Fi disconnected (waiting for network)</string>
+    <string name="status_cellular_blocked">Switched to mobile data; waiting for a safe network</string>
     <string name="status_disconnected_waiting">Disconnected (waiting to reconnect)</string>
 
     <string name="jitter_late">Late %1$d</string>

@@ -77,6 +77,15 @@ object Prefs {
         get() = prefs.getString("target_device_id", "") ?: ""
         set(v) = prefs.edit().putString("target_device_id", v).apply()
 
+    /**
+     * 发现时命中 PC 的 Wi-Fi 候选网络句柄（`Network.networkHandle`）；
+     * 0 表示未指定（手动配置或旧配置），连接时按既有候选排序取首个。
+     * 句柄可能随网络重建变化，连接时匹配不到会回退默认候选。
+     */
+    var targetNetworkHandle: Long
+        get() = prefs.getLong("target_network_handle", 0L)
+        set(v) = prefs.edit().putLong("target_network_handle", v).apply()
+
     var testToneMode: Boolean
         get() = prefs.getBoolean("test_tone", false)
         set(v) = prefs.edit().putBoolean("test_tone", v).apply()

@@ -143,8 +143,12 @@ object Udp2CalProtocol {
     fun parseControl(buf: ByteArray, len: Int): ControlHeader? =
         ProtocolNative.parseControl(buf, len)?.let { headerFrom(it) }
 
-    fun buildControl(msgType: Byte, deviceId: ByteArray, payload: ByteArray): ByteArray =
-        ProtocolNative.buildControl(msgType.toInt(), deviceId, payload) ?: ByteArray(0)
+    /**
+     * 构造控制数据报；`msgType` 越界、`deviceId` 非 8 字节或 `payload` 超过
+     * [CONTROL_MAX_PAYLOAD] 时返回 `null`，调用方必须跳过发送，不得把空数组当数据报发出。
+     */
+    fun buildControl(msgType: Byte, deviceId: ByteArray, payload: ByteArray): ByteArray? =
+        ProtocolNative.buildControl(msgType.toInt(), deviceId, payload)
 
     // ═══════════════════════ CONNECT（类型 1） ═══════════════════════
 
@@ -184,15 +188,21 @@ object Udp2CalProtocol {
             payloadType == OPUS_PAYLOAD_TYPE &&
                 frameMs == OPUS_FRAME_MS &&
                 forwardSsrc != 0 &&
+                // JNI `u16_arg` 只接受 0..=65535；不在此拦下会出现 isValid()==true 但 encode() 为 null
+                reversePort in 0..0xFFFF &&
+                bitrateKbps in 0..0xFFFF &&
                 complexity in 0..OPUS_COMPLEXITY_MAX &&
                 signal in 0..2 &&
                 bandwidth in 0..4 &&
+                // JNI `u8_arg` 只接受 0..=255；高位保留位必须为 0（仅低 4 位是已知标志）
+                opusFlags in 0..0xFF &&
                 opusFlags and OPUS_FLAGS_RESERVED_MASK == 0 &&
                 packetLoss in 0..100
 
         companion object {
             fun decode(buf: ByteArray, offset: Int, len: Int): ConnectPayload? {
                 val a = ProtocolNative.connectDecode(buf, offset, len) ?: return null
+                if (a.size != 10) return null
                 return ConnectPayload(
                     reversePort = a[0],
                     forwardSsrc = a[1],
@@ -266,6 +276,12 @@ object Udp2CalProtocol {
         val payloadLength: Int,
     )
 
+    /**
+     * 写 12 字节 RTP 头到 `dest[offset .. offset+11]`。
+     *
+     * @return false 表示 `dest` 容量不足或 `offset` 非法（native 未写入任何字节）；
+     *         调用方必须跳过本次发送，不得把旧头/半成品当有效包发出。
+     */
     fun writeRtpHeader(
         dest: ByteArray,
         offset: Int,
@@ -273,9 +289,8 @@ object Udp2CalProtocol {
         seq: Int,
         timestamp: Int,
         ssrc: Int,
-    ) {
+    ): Boolean =
         ProtocolNative.writeRtpHeader(dest, offset, marker, seq, timestamp, ssrc)
-    }
 
     fun parseRtp(buf: ByteArray, len: Int): RtpPacket? {
         val a = ProtocolNative.parseRtp(buf, len) ?: return null
@@ -389,7 +404,9 @@ object Udp2CalProtocol {
 
         /**
          * 取一帧到 [out]（返回 [Pull.PACKET] 时有效），或给出 PLC/静音/等待。
-         * [ringMs] 是 PCM 环占用、[pipeMs] 是"环 + 声卡"的播放管线延迟。
+         * [ringMs] 是 PCM 环占用、[pipeMs] 是"环 + 声卡"的播放管线延迟；Android 没有
+         * 独立 PCM 环，调用方把 AudioTrack 未播帧量同时作为 ring 与 pipe 语义传入
+         * （AudioTrack 阻塞写决定了真正的节流）。
          *
          * [out] 必须至少 [OPUS_MAX_PAYLOAD] 字节；容量不足时返回 [Pull.WAIT]
          * 且**不消费任何帧**（播放头、`pulledLength` 都不变，换足够大的缓冲后

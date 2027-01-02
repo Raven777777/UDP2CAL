@@ -1,17 +1,22 @@
 package com.udp2cal.app.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Network
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.udp2cal.app.AppLocale
+import com.udp2cal.app.MainActivity
 import com.udp2cal.app.R
 import com.udp2cal.app.WifiNetworkBinder
 import kotlinx.coroutines.CancellationException
@@ -185,6 +190,14 @@ internal class ForegroundGate {
 }
 
 /**
+ * 前台启动回滚时的错误提示：
+ * 麦克风未授权或 startForeground 因权限（如 API 34+ 缺 RECORD_AUDIO 的 microphone
+ * 前台类型权限）抛 SecurityException → `error_mic_init_denied`；其余保底 `error_unknown`。
+ */
+internal fun rollbackStartErrorRes(micPermissionGranted: Boolean, permissionFailure: Boolean): Int =
+    if (!micPermissionGranted || permissionFailure) R.string.error_mic_init_denied else R.string.error_unknown
+
+/**
  * `onStartCommand` 编排（可注入回调，便于 JVM 单测）：
  * 启动前台失败/缺 intent → 回滚已启动的采集链、置错误状态、停服务；
  * 会话已结束 → 停服务；正常 → 启动通知收集器。
@@ -298,6 +311,8 @@ internal class ShutdownGate(
 class CaptureService : Service(), WifiNetworkBinder.Listener {
     companion object {
         private const val TAG = SERVICE_TAG
+        /** 通知栏「停止」动作：onStartCommand 识别后停止采集并撤下前台服务 */
+        internal const val ACTION_STOP = "com.udp2cal.app.action.STOP_CAPTURE"
     }
 
     private val binder = LocalBinder()
@@ -327,16 +342,37 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
 
     override fun onWifiLost(network: Network) = lifecycle.onWifiLost(network)
 
+    // 默认网络回调线程转发：未绑定回退会话在默认路由切到蜂窝时立即停采
+    override fun onDefaultRouteChanged() = lifecycle.handleDefaultRouteChanged()
+
     // startForeground 必须在 startService→onStartCommand 时立即调用（5s 限制）
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 通知栏「停止」动作：不新建会话、不走 startForeground；直接停采集并撤下通知/服务。
+        // 运行中会话的 token 由 captureJob finally 的 finishSession 正常回收（gate 串行）。
+        if (intent?.action == ACTION_STOP) {
+            stopCapture()
+            try {
+                stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        var foregroundPermissionFailure = false
         runServiceStartCommand(
             gate = gate,
             intentPresent = intent != null,
             startId = startId,
             startForeground = {
-                createNotificationChannel()
-                startForeground(1, buildNotification())
-                true
+                try {
+                    createNotificationChannel()
+                    startForeground(1, buildNotification())
+                    true
+                } catch (e: SecurityException) {
+                    // 例如 API 34+ 拒绝 RECORD_AUDIO 后 microphone 类型前台服务抛 SecurityException
+                    foregroundPermissionFailure = true
+                    throw e
+                }
             },
             stopForeground = {
                 try {
@@ -344,7 +380,7 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
                 } catch (_: Exception) {
                 }
             },
-            rollbackCapture = ::rollbackCaptureOnStartFailure,
+            rollbackCapture = { rollbackCaptureOnStartFailure(foregroundPermissionFailure) },
             onCollector = ::launchNotificationCollector,
             stopSelf = { id -> stopSelf(id) },
         )
@@ -352,20 +388,19 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
     }
 
     /** 前台启动失败（intent 缺失/startForeground 抛异常）：回滚已启动的采集链并让 UI 见错误 */
-    private fun rollbackCaptureOnStartFailure() {
+    private fun rollbackCaptureOnStartFailure(permissionFailure: Boolean) {
         notificationJob?.let { runCatching { it.cancel() } }
         notificationJob = null
-        val discardedToken = lifecycle.stopCapture()
+        gate.stopCollector()
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        val errorRes = rollbackStartErrorRes(micGranted, permissionFailure)
+        // 用显式中止而非 stopCapture：终止错误由 finally 保留，不会被 userStopRequested
+        // 的 afterSessionStopped() 或启动体开头的 errorRes=0 清掉。
+        val discardedToken = lifecycle.abortSessionWithError(errorRes)
         if (discardedToken != null) cancelDiscardedSession(discardedToken)
-        statusBus.update {
-            it.copy(
-                isRunning = false,
-                connected = false,
-                reverseAudio = false,
-                errorRes = R.string.error_unknown,
-                errorArgs = emptyList(),
-            )
-        }
     }
 
     private fun launchNotificationCollector(gen: Long) {
@@ -516,11 +551,37 @@ class CaptureService : Service(), WifiNetworkBinder.Listener {
             source += " + " + AppLocale.s(this, key.aec.aecRes)
         }
         val text = AppLocale.s(this, R.string.notification_text, connected, mode, source)
+        // targetSdk 37 必须显式 IMMUTABLE/MUTABLE；requestCode 区分内容点击与停止动作
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+            },
+            piFlags,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
+            piFlags,
+        )
         return NotificationCompat.Builder(this, "udp2cal_capture")
             .setContentTitle(AppLocale.s(this, R.string.app_name))
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
+            .setContentIntent(contentIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                AppLocale.s(this, R.string.notification_stop),
+                stopIntent,
+            )
             .build()
     }
 

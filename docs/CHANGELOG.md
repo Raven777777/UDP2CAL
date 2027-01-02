@@ -5,6 +5,113 @@
 
 ---
 
+### 2027-01-03 · 从 git 历史移除旧调试签名密钥库
+
+- 按维护者要求用 `git filter-branch --index-filter` 重写全部 refs 与 tag，从 `android/lanmic-debug.keystore` 与更早的 `android_old/lanmic-debug.keystore`（同一 blob）两条历史路径移除旧调试密钥库，并 `git reflog expire` + `git gc --prune=now` 清理对象；本地对象库已无该 blob。
+- 重写后本地 `main` HEAD 为 `3b24966`；重写前哈希（`5fd7579`/`405e46a`/`2a2a991`、旧 tag 哈希）不再存在于本仓库。未提交的工作区改动完整保留。
+- 验证：`git log --all -- android/lanmic-debug.keystore android_old/lanmic-debug.keystore` 为空、`git rev-list --all --objects` 无 keystore 路径、旧 blob `69dc810` 已不可读；重写后重跑 Android 单测 280 项通过、Python `scripts/tests` 208 项通过。
+- 已强推 `origin`：`main`、`AOA`、tag v1.0.8–v1.5.6 全部强制更新为改写后提交（`git ls-remote origin` 与本地一致）；本地备份目录 `../UDP2CAL-git-backup-20270103/` 已删除。
+- 远端残留：GitHub 上已关闭并合并的 PR #3 只读引用 `refs/pull/3/head` 仍可追溯到旧 keystore blob（GitHub API 仍可取到），仓库有 3 个 fork 也保留旧历史；彻底清除需联系 GitHub Support 清除缓存/GC，fork 需其所有者处理。旧包用户公告待维护者决定。
+
+---
+
+### 2027-01-02 · 构建脚本、签名配置与 Android 工具链审计（模块 8）
+
+- 模块 8（Gradle 缓存自愈/签名校验/ADB 工具链，细节见 [BUGFIX.md](BUGFIX.md)）：
+  - Gradle transform 缓存自愈跳过 `.` 隐藏目录（`.internal` 不再被误删导致每次构建停 daemon/破坏自身锁），仅处理 hash 名或含条目特征文件的目录。
+  - 发布签名：`signingValue` 对属性/环境变量各自 trim 并忽略空串（空模板键不再遮蔽环境变量）；配置了密钥库路径但文件不存在或缺口令/别名/Key 口令时在 Gradle 配置阶段直接报错，不再静默回落 debug 签名；完全未配置时保持原有回落 + 告警。
+  - ADB：保留 unauthorized/offline 设备并提示；支持 `--serial` 与 `ANDROID_SERIAL`（所有 adb 命令带 `-s`），多设备未指定时列出设备并提示；`adb` 定位优先读 `local.properties` 的 `sdk.dir`；`--install` 用 `zipfile` 校验 APK 内 ABI 与 `--abi` 一致，不匹配报错要求先 `--build`；`--monitor` 补全应用实际 TAG 与 `AndroidRuntime:E`/`libc:F`/`*:E` 等崩溃兜底。
+  - Gradle：两个 cargo Exec 任务显式隔离 `CARGO_TARGET_DIR=protocol/target`；wrapper 增加官方 SHA-256 `distributionSha256Sum`（镜像 URL 保持不变）。
+  - 模块 7 收尾：`shouldClearTargetIdentity` 对 `oldIp`/`newIp` `trim()`；文档修正“高级设置覆盖层打开期间暂停计时（切后台仍照常计时）”，补记本地预解析提示与 `notifFlowStarted` 残留。
+- 未处理/需决策：M8-1 旧调试密钥库当时仍在 git 历史（已于 2027-01-03 重写本地历史移除，远端强推待确认，见上）；L8-7 启动图标密度/自适应图标留待后续；L8-8 `:app:lintRelease` 仍有 3 个 Compose lint error，`abortOnError` 保持 `false`。
+- 验证：`.\gradlew.bat :app:testDebugUnitTest --console=plain` 通过（280 个单测全部通过，0 失败，本轮新增 1）；`.\gradlew.bat :app:compileDebugKotlin --console=plain` 通过；`.\gradlew.bat --version` 通过；Python `scripts/tests` 208 项全部通过（本轮新增 19）；`.\gradlew.bat :app:lintRelease --console=plain` 完成（3 errors / 27 warnings / 7 hints）。
+
+---
+
+### 2027-01-02 · Android 界面提示、权限与目标输入审计（android）
+
+- 模块 7（提示条语言热切换/覆盖层错误可见性/反向不可用提示/权限流程/目标身份清理，细节见 [BUGFIX.md](BUGFIX.md)）：
+  - 服务状态错误改为结构化 `(errorRes, errorArgs)` 存于 `HomeNoticeState`/`HomeBanner`，Compose 渲染期按当前语言 `stringResource` 实时取词，语言热切换后已显示/新到错误自动重译。
+  - 提示条 3 s 自动消失计时仅在首页可见（`homeActive=true`）时推进，高级设置覆盖层打开期间错误保留、关闭后重新计时；高级设置新增「最近错误」卡片，即使 `isRunning=false` 也展示 `status.errorRes`（三语 `settings_last_error`）。
+  - 高级设置反向区在 `isRunning && (reverseAudio || reverseUnavailable)` 时显示：不可用显示「反向音频暂不可用，正在自动重建」（三语 `reverse_unavailable`），恢复后自动清除。
+  - `MainActivity` 增加进程级 `notifFlowStarted`/`batteryPromptRequested` 与「去设置」返回标记 `awaitingSettingsReturn`；拒绝麦克风后经系统设置授权返回时按纯函数 `shouldStartNotifFlow` 补跑通知权限/电池白名单流程，避免重复触发。
+  - 目标 IP/端口输入仅在失焦归一化或「启动服务」提交时按归一化值比较持久化目标，真正变化才清空 `targetDeviceId`/`targetNetworkHandle`（输入/删除空白不再丢失发现设备身份）。
+  - `DiscoveryManager` 外层扫描失败日志接入 60 s 限频、告警/构造失败限频改单调钟、无候选日志不再预设回退默认路由；`reconcileDiscoveredTargetIdentity` 同地址多条记录时优先当前 `deviceId` 或非零且唯一的命中网络句柄，无法唯一匹配不更新。
+- 验证：`.\gradlew.bat :app:testDebugUnitTest --console=plain` 通过（279 个单测全部通过，0 失败，本轮新增 5）；`.\gradlew.bat :app:compileDebugKotlin --console=plain` 通过；`python scripts/tests/test_i18n.py` 5 项通过。真机 Compose 语言热切换/覆盖层交互、权限与电池系统对话流程、输入法焦点事件未自动化；`AppLocale.forLanguage` 的 `remember(languageTag)` 缓存旋转后未随系统 `Configuration` 更新（当前无消费方）记录待确认。
+
+---
+
+### 2027-01-02 · Android 局域网发现与设备选择审计（android）
+
+- 模块 6（局域网发现/设备选择/默认路由兜底，细节见 [BUGFIX.md](BUGFIX.md)）：
+  - 发现结果携带命中 Wi-Fi 候选网络的 `networkHandle`；`Prefs` 新增 `targetNetworkHandle`（选中设备写入、手动编辑 IP/端口清空），`UdpSender.connect` 优先绑定发现命中网络，未指定/句柄失效时回退候选首个。
+  - 扫描完成后对账已选目标：同 IP:port 的 deviceId 或命中网络句柄变化时同步更新（设备离线保持原值），设备胶囊选中态校验 deviceId，避免同地址换代后旧选中态导致 ACK 永久被拒。
+  - 发现候选仅在真正成功发送过 `DISCOVER_REQ` 时视为 Wi-Fi 路径可用，绑定/发送失败继续后续候选；所有候选均未成功发送时才兜底默认路由，且默认路由经 `isCellularDefault()` 判为蜂窝/无法确认时跳过。
+  - 发现结果按 deviceId 去重（保留最先到达）并按 `(deviceName 忽略大小写, ip, port)` 稳定排序；发现告警日志 60 s 限频（无候选/绑定失败/发送失败/兜底跳过），日志经 `safeLogW` 兜住 JVM 桩。
+  - `MainScreen` 扫描改用 `Mutex` 串行化（新扫描等待旧扫描取消清理后立即执行，不再因 `isScanning` 残留跳过并延迟 4 s），自动扫描条件抽为 `shouldAutoScan`。
+  - `ControlLoopTest` 跨线程共享变量改原子类型；BUGFIX 模块 5 M5-1 措辞修正为“仍不安全而未 park 时退出不发包”。
+- 验证：`.\gradlew.bat :app:testDebugUnitTest --console=plain` 通过（274 个单测全部通过，0 失败，本轮新增 8）；`.\gradlew.bat :app:compileDebugKotlin --console=plain` 通过。真机多 Wi-Fi 候选/`Network.networkHandle` 变化、Compose UI 取消竞态与 Android 17 `ACCESS_LOCAL_NETWORK` 类本地网络权限未验证。
+
+---
+
+### 2027-01-02 · Android 生命周期、前台通知与网络回退审计（android）
+
+- 模块 5（生命周期/前台通知/网络回退，细节见 [BUGFIX.md](BUGFIX.md)）：
+  - 未绑定默认路由会话接入默认网络回调与 `ControlLoop` 发包前兜底检查：默认路由切到蜂窝/无法确认时立即停采/关 socket 并挂起等待安全网络（`status_cellular_blocked`），恢复安全或 Wi-Fi 可用后自动重建；`doStartCapture` 在 connect 成功后、起流前复核绑定（从安全路由唤醒后的重试再次遇到不安全默认路由时重新 park）；已绑定 Wi-Fi 会话不受默认路由变化影响；`WifiNetworkBinder` 默认路由回调仅在安全状态变化时通知。
+  - 模块 5 独立验证返工：`ControlLoop` 兜底检查回调后复查取消状态与谓词（路由已恢复安全时继续循环，避免控制环退出而采集继续的半死会话），断连写状态前复核取消/不安全默认路由（不覆盖 `status_cellular_blocked`）；`WifiNetworkBinder.start()` 按 `binderCallbackPlan` 分别补注册缺失的 Wi-Fi/默认回调，失败重试不重复泄漏；`isWaitingSafeDefaultRoute()` 不再因 `recoveryActive` 拒绝安全默认路由唤醒，未绑定重试开始时清掉混入的 Wi-Fi 恢复态；`abortSessionWithError` 后 ATOMIC 启动体见到 `terminalErrorRes` 即跳过运行态写入交 `finally` 落终态；通知 `contentIntent` 增加 `FLAG_ACTIVITY_NEW_TASK`。
+  - `CaptureLifecycle.abortSessionWithError` 显式中止保留终止错误供 finally 终态写入；`CaptureService` 前台启动回滚改用它并按权限失败映射 `error_mic_init_denied`；`MainActivity` 启动采集前校验 `RECORD_AUDIO` 未授权只引导授权。
+  - Wi-Fi 丢失/恢复退避/安全默认路由等待与 parked 收尾统一清零实时码率与反向统计（保留 `isRunning` 与错误提示）。
+  - 等待态重置 `lastLossSwitched`，无网络时不再误报「网络已切换（重连中）」。
+  - 失败/读失败清除非显式排队重启，finally 消费前校验会话仍有效，避免已失败会话被自动拉起并清掉错误。
+  - 前台通知增加返回应用的 `contentIntent` 与「停止」动作（三语 `notification_stop`），`onStartCommand` 处理 `ACTION_STOP`。
+- 验证：`.\gradlew.bat :app:testDebugUnitTest --console=plain` 通过（266 个单测全部通过，0 失败，本轮新增 23 项，其中模块 5 返工新增 6 项）；`.\gradlew.bat :app:compileDebugKotlin --console=plain` 通过。ConnectivityManager 默认网络回调线程、API 34+ 拒绝麦克风权限时的 `startForeground` `SecurityException`、通知点击/停止动作（含 `FLAG_ACTIVITY_NEW_TASK`）与 `MainActivity` 权限拦截真机路径未自动化。
+
+---
+
+### 2027-01-02 · Android 反向链路与音频播放审计（android）
+
+- 模块 4（反向播放/音频路由/计时，细节见 [BUGFIX.md](BUGFIX.md)）：
+  - 水位快照改为在 `linkLock` 内、裁剪与 `pull` 之前与 `pipeFrames` 同一时刻读取 `jb.waterMs()`；帧→毫秒改向上取整 `framesToMsCeil`，漂移控制与欠载门控不再偏一帧，`DECODE_LIMIT_MS`/PLC 提前量成为实际时长上界；`[Step]` 诊断日志 before→after 的 after 改为裁剪循环后、`pull` 前读取总水位（`occupancyMs() + pipeMs`，与 Windows 同口径，不影响漂移/欠载决策）。
+  - 反向码率/抖动统计与延迟日志限频全部改用单调钟；无包期由播放循环 tick 按 1 s 发布统计，超过 1.5 s 无 accepted 包时码率归零并清空抖动摘要；非正窗口/0 字节不产生负值或 NaN；窗口起点字段初值改为哨兵 `-1L`，首个会话不再以 0 为起点发布巨大窗口。
+  - `jitter.peek` 移入 `pull` 同一把 `linkLock`，消除 rebase/reset 期间用新时间线包做旧帧 FEC 的竞态。
+  - `DECODER_FAILED` 收尾的清空/停止/状态迁移绑定发起协程的解码器与代次；`WRITE_FAILED/ERROR` 状态更新加代次判断。
+  - 阶跃裁剪帧解码失败补 `plc` conceal 并计入 `decodeFailureRun`，与主路径口径一致。
+  - AudioTrack 持续失败时 `writeOrRecover` 的 `recover()` 至少间隔 500 ms；`AudioPlayer` 的 recover/建轨/启动/回退 MEDIA/`play()` 失败/`setStartThresholdInFrames` 失败与异常/写失败/播放头读取失败日志按 5 s 限频。
+  - `AudioRouteController` 记录每个 owner 的期望模式（voice/media）：新媒体 owner 激活时按活跃 owner 最新期望恢复 `MODE_NORMAL`/扬声器，旧语音 owner 滞留不再把媒体音留在听筒；最后 owner 释放仍按原基线恢复语义。
+  - 设备时钟前馈统一为累计帧口径（`AudioTimestamp.framePosition + trackBaseFrames`，recover 后基准接续 `baseHead`），不再因两条观测路径切换反复重置 `DeviceRateEstimator`。
+  - `playbackHeadFrames()` 读取异常保持旧值语义并补 5 s 限频 `Log.w`。
+- 验证：`.\gradlew.bat :app:testDebugUnitTest --console=plain` 通过（243 个单测全部通过，0 失败，本轮新增 15 项）。API 29–30 无 `setStartThresholdInFrames` 的系统默认行为与真机 AudioTrack/HAL 路径未自动化验证。
+
+---
+
+### 2027-01-02 · Android 采集发送链路与生命周期审计（android）
+
+- 模块 3（采集/发送/生命周期，细节见 [BUGFIX.md](BUGFIX.md)）：
+  - 会话状态一致性：`ControlLoop` 退出（含取消）复位 `connected/reverseAudio`，采集任务起始与失败/读失败/异常终态复位 `connected` 并清零码率；真实失败保留 `errorRes`，用户主动停止统一走 `afterSessionStopped()` 清除断连错误与码率，不再把旧“已断开，等待重连”重弹成 banner。
+  - 30 s 发送诊断改为每帧平均 µs（`avgFrameTimeUs`，分母为编码尝试帧数），`assemble_peak` 只统计未满一帧的装配余量（不再恒为 10 ms）。
+  - 采集热循环的参数对齐、码率统计、RTP 头失败限频全部改用单调时钟（`System.nanoTime()`），系统校时回拨不再冻结热更新或产生异常码率。
+  - 音源回退覆盖 `AudioRecord.startRecording()` 异常与未进入录制状态：失败源释放后尝试下一候选，全部失败才映射 `error_mic_init`；`AEC setEnabled(true)` 返回码被检查，失败释放并标记 `UNAVAILABLE`（日志 30 s 限频）。
+  - 正向 RTP `marker` 增加 `gapPending`：DTX/编码失败/写头或发送失败后的首个成功包置 `M=1`（即使断点 <200 ms），失败帧仍不占 seq、时间戳照常推进。
+  - 测试音开关统一在 `ForwardLink.prepare()` 从当前 Prefs 取快照，重启排队/挂起恢复（Wi-Fi 重新可用、退避重试）也会刷新待重启参数。
+  - 收尾：修正模块 2 文档措辞；`OpusEncoder.start()` 成功/失败日志均兜住 JVM 日志桩；`UdpSender` 类 KDoc 移回类正上方。
+  - 返工修正（独立验证回归）：正向 1 s 码率换算改为 `kbpsFromBytesAndWindowNs`（修复 bit/s 误当 kbps 的 ×1000 单位错误，1 kbit/s = 1000 bit/s）；`ControlLoop` 退出复位增加“仍为当前会话”代次判定（`CaptureLifecycle.sessionGeneration`），旧会话滞留控制环的迟到收尾不再覆盖新会话状态；AEC 两处 `Log.w` 兜住 JVM 日志桩；同步 `docs/BUGFIX.md` 中 `gapPending` 与 Windows `dtx_gap_pending` 差别、null 会话 Wi-Fi 回调措辞及诊断注释口径。
+- 验证：`.\gradlew.bat :app:testDebugUnitTest --console=plain` 通过（228 个单测全部通过，0 失败，本轮新增 11 项，其中返工新增 2 项）。未在真机验证 `AudioRecord`/AEC 行为与系统校时场景。
+
+### 2027-01-02 · Android 协议封装、Opus 生命周期与网络层加固（android）
+
+- 模块 1（协议封装与 Opus 生命周期，细节见 [BUGFIX.md](BUGFIX.md)）：
+  - 正向 RTP 头写入失败不再照常发送旧头/半成品包，限频记录并跳过该帧（不推进 seq）。
+  - `buildControl` 失败返回 `null`：控制环记录一次日志、发现流程限频告警并跳过，不再发出 0 字节数据报；`ConnectPayload` 增加端口/码率范围校验，非法参数 `encode()` 返回 `null`。
+  - Opus 编码器/解码器在 native 库加载失败（`LinkageError`）时走受控失败路径而非崩进程；`OpusDecoder.reset()` 返回是否成功，未启动/已停止不再凭空创建句柄，反向链路据此重建；Deep PLC 复杂度设置失败会回滚创建；编码器/解码器增加 `finalize()` 兜底释放句柄。
+- 模块 2（发送、Wi-Fi 绑定与地址解析）：
+  - `send()` 不再持会话锁执行阻塞发送：`close()` 可立即关闭 socket 唤醒阻塞发送，修复极端网络下停机卡死；关闭竞态返回 false，其余发送失败限频记录。
+  - `boundNetwork` 改为发布实际绑定的 Wi-Fi：绑定失败回退默认路由时发布 `null`，非承载 Wi-Fi 的丢失/可用回调不再误取消或误重启会话；恢复期仍要求绑定到可用 Wi-Fi。
+  - 主机名解析改为 `getAllByName` 并优先 IPv4（仅无 IPv4 时用 IPv6 且限频提示），避免双栈主机名解析到 IPv6 后对只监听 IPv4 的 Windows 端永久"等待连接"。
+  - 传输安全策略改为白名单：仅 Wi-Fi/以太网（或底层全部安全的 VPN）允许未绑定默认路由会话，蓝牙/USB 共享/卫星等未建模传输一律不安全；Wi-Fi 当前网络选择与发现候选共用确定性排序（含 IPv4 优先、系统默认优先）。保留既有"有 Wi-Fi 优先绑定 Wi-Fi"的产品策略。
+  - ACK 被拒绝（源地址/源端口/device_id/forward_ssrc）与 ACK 线程异常有诊断日志（限频，异常不再无痕杀死线程）；同一 `UdpSender` 重复 `connect()` 被拒绝，不再泄漏旧 socket 或无 ACK 线程。
+  - 遗留修复：`ConnectPayload.isValid()` 补齐 `opusFlags` u8 范围校验（256 等非法值不再通过）；Opus 失败分支日志调用兜住 JVM 单测日志桩异常。
+- 验证：`.\gradlew.bat :app:testDebugUnitTest --console=plain` 通过（217 个单测全部通过，0 失败，本轮新增 13 项）。
+
 ### 2027-01-02 · vendor/audiopus 依赖更新与剪枝（build）
 
 - 背景：`audiopus` / `audiopus_sys` 上游长期停更（crates.io 最新仍为 `0.3.0-rc.0` / `0.2.2`，绑定停留在 Opus 1.3.1），本仓库接管副本维护。

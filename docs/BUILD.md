@@ -56,12 +56,13 @@ build.bat win --x64 --release --upx
 > 依赖锁定：`windows/Cargo.lock` 存在时默认向 cargo 传 `--locked`；加 `--no-locked` 可关闭（锁文件缺失时不传）。
 > 链接器：Windows 构建默认使用 Rust 工具链内置的 `rust-lld`（`<sysroot>/lib/rustlib/<host>/bin/rust-lld.exe`，LLD 的 PE/COFF 驱动），脚本通过 `CARGO_TARGET_<TRIPLE>_LINKER` 注入（不改写 `RUSTFLAGS`）；实测 Release 构建中应用 crate 重编+链接由约 52 s 降到约 41 s（最终链接约 0.1 s）。加 `--no-lld` 可回退到 MSVC `link.exe`；工具链未随附 `rust-lld.exe` 时自动回退。
 > 脚本显式清除外部 `CARGO_TARGET_DIR`，始终按 `windows/target/<triple>/<profile>` 定位产物。
+> Gradle 的两个 cargo 任务显式设置 `CARGO_TARGET_DIR=<repo>/protocol/target`，忽略用户全局 `CARGO_TARGET_DIR`，保证产物落在任务声明输出路径。
 > `--proxy` 默认 `direct`（不继承系统/环境代理，避免环境污染）；`--proxy host:port` / `--proxy auto` 支持直连策略，传入的 host/port 会校验合法性（拒绝带认证信息的 URL）。`doctor` 也支持 `--proxy`（默认 direct）与 `--mirror`（默认 auto）。
 > `--java-home` / `--sdk-dir` 支持相对路径（脚本解析为绝对路径后使用）；`local.properties` 中的相对 `sdk.dir` 会被改写为绝对路径，空/纯空白 `sdk.dir` 视为缺失并补写，重复的 `sdk.dir` 键会合并为一条（修改前备份，非 UTF-8 字节保留）。
 > `find_apk` 只查看 `android/app/build/outputs/apk/<debug|release>/` 下的直接文件，并优先精确的 `app-<type>.apk`，不会误选 `androidTest` 子目录产物。
 > `build.bat` 退出时恢复原控制台代码页，`build.bat --version` 显示 `1.5.6`（与 `scripts/udp2cal/__init__.py`、Cargo/Android 版本一致）。
 > 并发构建对共享缓存/配置文件使用跨进程文件锁 + 唯一临时文件 `os.replace` 原子写。
-> Gradle 缓存自愈：Android 构建前扫描 `~/.gradle/caches/*/transforms/`，删除缺失或空 `metadata.bin` 的损坏条目并重启 Gradle daemon；若构建仍报 `Could not read workspace metadata from .../metadata.bin`，会按报错路径清理对应条目、停 daemon 后重试一次。
+> Gradle 缓存自愈：Android 构建前扫描 `~/.gradle/caches/*/transforms/`，跳过 `.` 隐藏目录（如 Gradle 9.x 自身的 `.internal` 锁目录）且只处理 32 位十六进制 hash 名或含 `metadata.bin`/`results.bin`/`transformed` 特征的条目，删除缺失或空 `metadata.bin` 的损坏条目并重启 Gradle daemon；若构建仍报 `Could not read workspace metadata from .../metadata.bin`，会按报错路径清理对应条目、停 daemon 后重试一次。
 > `windows/build.rs` 声明监视 `build.rs`、`icon.png` 与 `lang` 目录；`windows/icon.png` 缺失、解码失败、ICO 保存失败或 `winres::compile` 失败均使构建失败。
 >
 > 若系统中安装了 `upx.exe`，可加 `--upx` 压缩 EXE；压缩后的产物后缀为 `.upx.exe`（如 `udp2cal_x64.upx.exe`）。
@@ -166,7 +167,10 @@ build.bat adb --build       :: 编译 Debug APK
 build.bat adb --install     :: 安装到设备
 build.bat adb --monitor     :: Logcat 监控
 build.bat adb --all         :: 编译 + 安装 + 清缓冲 + 监控 + 打开 Windows 日志
+build.bat adb --serial S    :: 指定目标设备序列号（默认取环境变量 ANDROID_SERIAL）
 ```
+
+> ADB 细节：设备检测保留 `unauthorized`/`offline` 状态并提示；多设备时用 `--serial <serial>` 或环境变量 `ANDROID_SERIAL=<serial>` 指定目标设备，所有 `adb` 命令自动追加 `-s <serial>`。`adb` 定位与构建脚本一致，优先使用 `android/local.properties` 的 `sdk.dir`（无效时回退环境变量/搜索路径）。`--install` 会读取 APK 内 `lib/<abi>/` 校验是否与 `--abi` 一致（不匹配报错并提示先 `--build`，无原生库/非 zip 仅告警）。`--monitor` 过滤包含应用各 Kotlin/JNI Log tag 以及 `AndroidRuntime:E`/`ActivityManager:W`/`libc:F`/`*:E` 崩溃错误兜底。
 
 > `doctor` 的 `--proxy` 默认 `direct`（作用于 opus/sdkmanager/rustup），`--mirror` 默认 `auto`（与构建参数一致；doctor 本身不执行 Gradle/Cargo 构建）；`--java-home` / `--sdk-dir` 支持相对路径并解析为绝对路径。Rust 版本声明为 1.96+ 但脚本仅检查工具链可用，不强制版本号。空/纯空白 `sdk.dir` 视为缺失（`read_sdk_dir` 归一为 `None`），`doctor` 检查项目时用 `is_valid_sdk` 判定有效性；`doctor --fix` 检查 `ensure_local_properties()` 返回值，修复失败计入未解决问题并返回非 0。
 
@@ -183,21 +187,22 @@ build.bat adb --all         :: 编译 + 安装 + 清缓冲 + 监控 + 打开 Win
 
 ### 发布签名
 
-仓库内**不含任何密钥库**，签名信息由 `android/local.properties` 或环境变量提供：
+当前工作树与 **git 历史均不含任何密钥库**（旧调试密钥库曾存在于历史，2027-01-03 已重写历史并强推 `origin`，见 [BUGFIX.md](BUGFIX.md) 模块 8 M8-1；旧的 fork、GitHub PR 只读引用与本地旧克隆仍可能保留旧对象），签名信息由 `android/local.properties` 或环境变量提供：
 
 ```properties
 # android/local.properties（不入库）
 # 相对 android/ 目录
-RELEASE_STORE_FILE=lanmic-debug.keystore
+RELEASE_STORE_FILE=udp2cal-release.jks
 RELEASE_STORE_PASSWORD=******
-RELEASE_KEY_ALIAS=lanmic
+RELEASE_KEY_ALIAS=udp2cal
 RELEASE_KEY_PASSWORD=******
 ```
 
 对应环境变量为 `UDP2CAL_STORE_FILE / UDP2CAL_STORE_PASSWORD / UDP2CAL_KEY_ALIAS / UDP2CAL_KEY_PASSWORD`。
 
 - **已配置** → Release 使用该密钥签名，可覆盖升级旧版本（需与旧 APK 同一密钥）。
-- **未配置** → Release **照常构建**，回落到本机调试密钥 `~/.android/debug.keystore`（每台机器不同、不入库），构建日志打印警告。产物仅供自测/内部试用：只有同一台机器签出的新版能覆盖升级，且换正式密钥后需卸载旧版。
+- **配置错误不静默回落**：`RELEASE_STORE_FILE` / `UDP2CAL_STORE_FILE` 已非空但文件不存在（相对 `android/` 解析），或缺少口令/别名/Key 口令（空值视为未配置，不会遮蔽环境变量）时，Gradle 配置阶段直接失败并列出缺失字段/解析后的路径。
+- **完全未配置**（所有签名键为空/缺失）→ Release **照常构建**，回落到本机调试密钥 `~/.android/debug.keystore`（每台机器不同、不入库），构建日志打印警告。产物仅供自测/内部试用：只有同一台机器签出的新版能覆盖升级，且换正式密钥后需卸载旧版。
 - 想把这枚调试密钥当作发布密钥长期用（未上架时的常见做法）：不要直接指向 `~/.android/debug.keystore`（被 Studio 重建时签名会变），而是复制一份并改口令——私钥不变，签名不变，已装机可覆盖升级：
 
 ```bat
@@ -248,7 +253,7 @@ scripts/
 | CMake 报 `Compatibility with CMake < 3.5 has been removed` | CMake ≥ 4.0 的兼容性策略变更 | 脚本已自动设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`；手动构建时需自行设置 |
 | `icon.png` 缺失导致构建失败 | 图标被移动或重命名 | 恢复 `windows/icon.png`（EXE 资源图标）与项目根 `icon.png`（窗口/托盘，缺失即编译失败） |
 | Android 构建找不到 SDK / NDK | `local.properties` 路径错误 | 执行 `build.bat doctor --fix` 自动修正（`--fix` 写入 `local.properties` 失败会计入未解决问题并返回非 0，按提示手动处理） |
-| Gradle wrapper 版本不匹配 | 本地 gradle 缓存异常 | 脚本只校验 wrapper 文件是否存在；缺失时直接报错，需在 `android/` 下执行 `gradle wrapper --gradle-version 9.9.4`；版本异常时删除 `~/.gradle/caches` 后重试 |
+| Gradle wrapper 版本不匹配 | 本地 gradle 缓存异常 | 脚本只校验 wrapper 文件是否存在；缺失时直接报错，需在 `android/` 下执行 `gradle wrapper --gradle-version 9.9.4`；版本异常时删除 `~/.gradle/caches` 后重试。`gradle-wrapper.properties` 已配置 `distributionSha256Sum`（官方 9.9.4-bin 校验值，镜像分发同样校验），下载被篡改/截断时 wrapper 会拒绝使用 |
 | `Could not read workspace metadata from .../transforms/<hash>/metadata.bin` | Gradle transform 缓存条目损坏（缺 `metadata.bin`，daemon 残留旧索引） | 脚本会自动清理损坏条目、停止 daemon 并重试一次，无需手工清缓存；若手动复现，删除该 `transforms/<hash>` 目录后执行 `gradlew --stop` 再构建 |
 | `lintVitalAnalyzeRelease` 报 `IncompatibleClassChangeError: KaCallableMemberCall` | 旧版 AGP 8.7 的 lint 与 Kotlin 2.0 分析 API 不兼容（Google issue 374783344），崩溃点为 `NullSafeMutableLiveData` 检查 | 已升级 AGP 9.5.3（内置 Kotlin 2.5.0）并移除禁用项，该检查已恢复；若回退 AGP 至 8.7 需重新禁用 |
 | `--proxy` 构建报 `'127.0.0.1' 不是内部或外部命令` | `-Dhttp.nonProxyHosts` 中的 `\|` 被 cmd 当作管道符 | 已修复（`scripts/udp2cal/proxy.py` 为该参数加引号）；旧脚本可改用 `--proxy direct` 绕过 |

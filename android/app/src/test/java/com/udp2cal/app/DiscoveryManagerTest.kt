@@ -153,6 +153,54 @@ class DiscoveryManagerTest {
         assertEquals(Udp2CalProtocol.deviceIdToString(first), Prefs.deviceId)
     }
 
+    private fun result(
+        ip: String = "192.168.1.20",
+        port: Int = 44044,
+        id: Byte = 1,
+        name: String = "PC",
+        handle: Long = 0L,
+    ) = DiscoveryManager.DiscoverResult(
+        ip, port, ByteArray(8) { if (it == 7) id else 1 }, name, handle,
+    )
+
+    @Test
+    fun dedupeAndSortResults_dedupesByDeviceIdAndSortsStably() {
+        val firstA = result(ip = "192.168.1.20", port = 44044, id = 1, name = "beta-pc", handle = 10L)
+        // 同 deviceId 的另一网卡/候选网络回复：保留最先到达的那条
+        val dupA = result(ip = "10.0.0.20", port = 44045, id = 1, name = "beta-pc", handle = 20L)
+        val b = result(ip = "192.168.1.30", port = 44044, id = 2, name = "Alpha-pc")
+        val c = result(ip = "192.168.1.10", port = 44044, id = 3, name = "alpha-pc")
+
+        val sorted = DiscoveryManager.dedupeAndSortResults(listOf(firstA, dupA, b, c))
+        assertEquals(3, sorted.size)
+        // 名称忽略大小写同序（"Alpha-pc"/"alpha-pc"）再按 ip 排序，最后才是 "beta-pc"
+        assertEquals(listOf("192.168.1.10", "192.168.1.30", "192.168.1.20"), sorted.map { it.ip })
+        assertEquals(10L, sorted.last().networkHandle)
+        // 结果不含重复 deviceId
+        assertEquals(3, sorted.map { it.deviceId.toList() }.distinct().size)
+    }
+
+    @Test
+    fun shouldAttemptUnboundDiscoveryFallback_requiresNoCandidateSentAndSafeDefaultRoute() {
+        assertFalse(shouldAttemptUnboundDiscoveryFallback(anyCandidateSent = true, defaultRouteUnsafe = false))
+        assertFalse(shouldAttemptUnboundDiscoveryFallback(anyCandidateSent = true, defaultRouteUnsafe = true))
+        assertFalse(shouldAttemptUnboundDiscoveryFallback(anyCandidateSent = false, defaultRouteUnsafe = true))
+        assertTrue(shouldAttemptUnboundDiscoveryFallback(anyCandidateSent = false, defaultRouteUnsafe = false))
+    }
+
+    @Test
+    fun discoveryWarnRateLimit_suppressesWithinWindowAndReportsCount() {
+        val gate = RateLimitGate(DISCOVERY_WARN_LOG_INTERVAL_MS)
+        assertEquals("warn", rateLimitedLogMessage(gate, 1_000L, "warn"))
+        assertNull(rateLimitedLogMessage(gate, 2_000L, "warn"))
+        assertNull(rateLimitedLogMessage(gate, 60_999L, "warn"))
+        assertEquals(
+            "warn（窗口内另抑制 2 次）",
+            rateLimitedLogMessage(gate, 61_000L, "warn"),
+        )
+        assertNull(rateLimitedLogMessage(gate, 61_001L, "warn"))
+    }
+
     @Test
     fun getOrCreateDeviceId_regeneratesCorruptedAllZeroStoredId() {
         val fake = FakeSharedPreferences()

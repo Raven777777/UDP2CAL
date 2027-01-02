@@ -1,9 +1,12 @@
 package com.udp2cal.app.service
 
+import android.media.MediaRecorder
+import android.media.audiofx.AudioEffect
 import com.udp2cal.app.EncoderCfg
 import com.udp2cal.app.Udp2CalProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -150,5 +153,164 @@ class ForwardLinkTest {
             expectedSeq = (expectedSeq + 1) and 0xFFFF
             assertEquals(expectedSeq, tx.seq)
         }
+    }
+
+    @Test
+    fun txFrameState_shortGapAfterDtxOrSendFailureSetsMarkerThenClears() {
+        // 正常连续发送：除首包外 marker=0
+        val tx = TxFrameState(10, 0)
+        val p0 = tx.plan(1_000L, ackFresh = true)
+        assertTrue(p0.marker)
+        tx.complete(p0, encodedLen = 20, sent = true)
+        tx.finishFrame()
+        assertFalse(tx.gapPending)
+
+        // 短断点 1：DTX/编码失败（encodedLen<=0），间隔仅 10 ms（远小于 200 ms）
+        val p1 = tx.plan(1_010L, ackFresh = true)
+        assertFalse(p1.marker)
+        tx.complete(p1, encodedLen = 0, sent = true)
+        tx.finishFrame()
+        assertTrue(tx.gapPending)
+        assertEquals(11, tx.seq) // 不占号（p0 成功后为 11）
+        assertEquals(960, tx.timestamp) // 时间戳仍按帧推进（2 帧）
+
+        // 断点后的首个成功包：marker=1，占号并清除 gapPending
+        val p2 = tx.plan(1_020L, ackFresh = true)
+        assertTrue("DTX 间隙后首包必须置 M=1", p2.marker)
+        assertEquals(11, p2.seq)
+        assertEquals(960, p2.timestamp)
+        tx.complete(p2, encodedLen = 20, sent = true)
+        tx.finishFrame()
+        assertFalse(tx.gapPending)
+        assertEquals(12, tx.seq)
+
+        // 无断点连续发送：marker=0
+        val p3 = tx.plan(1_030L, ackFresh = true)
+        assertFalse(p3.marker)
+        tx.complete(p3, encodedLen = 20, sent = true)
+        tx.finishFrame()
+        assertEquals(13, tx.seq)
+
+        // 短断点 2：发送失败（含写头失败路径，统一走 sent=false）
+        val p4 = tx.plan(1_040L, ackFresh = true)
+        assertFalse(p4.marker)
+        tx.complete(p4, encodedLen = 20, sent = false)
+        tx.finishFrame()
+        assertTrue(tx.gapPending)
+        assertEquals(13, tx.seq)
+        val p5 = tx.plan(1_050L, ackFresh = true)
+        assertTrue("发送失败间隙后首包必须置 M=1", p5.marker)
+        tx.complete(p5, encodedLen = 20, sent = true)
+        tx.finishFrame()
+        assertFalse(tx.gapPending)
+        val p6 = tx.plan(1_060L, ackFresh = true)
+        assertFalse(p6.marker)
+    }
+
+    @Test
+    fun micSourceAttempts_fallbackPriorityTable() {
+        val voice = micSourceAttempts(3001)
+        assertEquals(
+            listOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION to AudioSource.SYSTEM_NS,
+                MediaRecorder.AudioSource.MIC to AudioSource.SYSTEM_NS_FALLBACK,
+            ),
+            voice,
+        )
+        val unprocessed = micSourceAttempts(3003)
+        assertEquals(
+            listOf(
+                MediaRecorder.AudioSource.UNPROCESSED to AudioSource.RAW_UNPROCESSED,
+                MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT_FALLBACK,
+            ),
+            unprocessed,
+        )
+        val recognition = micSourceAttempts(3004)
+        assertEquals(
+            listOf(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION to AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT_FALLBACK,
+            ),
+            recognition,
+        )
+        assertEquals(
+            listOf(MediaRecorder.AudioSource.MIC to AudioSource.MIC_DIRECT),
+            micSourceAttempts(3002),
+        )
+    }
+
+    @Test
+    fun firstSuccessfulAttempt_fallsBackOnExceptionOrNull_andReturnsNullWhenAllFail() {
+        val order = mutableListOf<Int>()
+        val result = firstSuccessfulAttempt(listOf(1, 2, 3)) { i ->
+            order.add(i)
+            when (i) {
+                1 -> throw IllegalStateException("startRecording failed")
+                2 -> null
+                else -> "ok-$i"
+            }
+        }
+        assertEquals("ok-3", result)
+        assertEquals(listOf(1, 2, 3), order)
+
+        // 全部失败（含异常）返回 null，由调用方映射为 error_mic_init
+        var attempts = 0
+        val none = firstSuccessfulAttempt(listOf(1, 2)) {
+            attempts++
+            if (it == 1) throw UnsupportedOperationException() else null
+        }
+        assertNull(none)
+        assertEquals(2, attempts)
+    }
+
+    @Test
+    fun aecEnableResult_onlySuccessIsAccepted() {
+        assertTrue(isAecEnableSuccess(AudioEffect.SUCCESS))
+        assertFalse(isAecEnableSuccess(AudioEffect.ERROR_INVALID_OPERATION))
+        assertFalse(isAecEnableSuccess(AudioEffect.ERROR_BAD_VALUE))
+        assertFalse(isAecEnableSuccess(AudioEffect.ERROR_DEAD_OBJECT))
+    }
+
+    @Test
+    fun txBitrate_kbpsFromBytesAndWindowNs_usesKbpsUnitsAndToleratesZeroWindow() {
+        // 8000 B / 1 s = 64000 bit/s = 64.0 kbps（旧的 ×1e9 公式会误得 64000.0）
+        assertEquals(64.0f, kbpsFromBytesAndWindowNs(8_000L, 1_000_000_000L), 0.0001f)
+        // 256 帧 × 80 B ≈ 8000 B/s 量级：20480 B / 1 s = 163.84 kbps
+        assertEquals(163.84f, kbpsFromBytesAndWindowNs(20_480L, 1_000_000_000L), 0.0001f)
+        // 32 kbps 典型码率：1 s 窗口 4000 B，10 ms 窗口 40 B
+        assertEquals(32.0f, kbpsFromBytesAndWindowNs(4_000L, 1_000_000_000L), 0.0001f)
+        assertEquals(32.0f, kbpsFromBytesAndWindowNs(40L, 10_000_000L), 0.0001f)
+        // 无数据为 0
+        assertEquals(0.0f, kbpsFromBytesAndWindowNs(0L, 1_000_000_000L), 0.0001f)
+
+        // 与旧公式 byteCount * 8f / elapsedMs 等价（窗口以毫秒计，>= 1 s 的统计窗口）
+        for (bytes in longArrayOf(0L, 1L, 123L, 8_000L, 20_480L, 64_000L)) {
+            val oldKbps = bytes * 8f / 1_000f
+            val newKbps = kbpsFromBytesAndWindowNs(bytes, 1_000_000_000L)
+            assertEquals(oldKbps, newKbps, 1e-4f)
+        }
+        val twoSecondOld = 8_000L * 8f / 2_000f
+        assertEquals(twoSecondOld, kbpsFromBytesAndWindowNs(8_000L, 2_000_000_000L), 1e-4f)
+
+        // windowNs=0（或负值）不得除零崩溃：按 1 ns 下限换算为有限值
+        val zeroWindow = kbpsFromBytesAndWindowNs(8_000L, 0L)
+        assertTrue(zeroWindow.isFinite() && zeroWindow > 0f)
+        assertTrue(kbpsFromBytesAndWindowNs(8_000L, -5L).isFinite())
+        assertEquals(zeroWindow, kbpsFromBytesAndWindowNs(8_000L, 1L), 0.0001f)
+    }
+
+    @Test
+    fun txDiagnostic_avgFrameTimeUsAndAssemblePeak() {
+        // 30 s 窗口 3000 帧（10 ms/帧），总耗时 30 s → 每帧 10000 µs
+        assertEquals(10_000L, avgFrameTimeUs(30_000_000_000L, 3_000L))
+        // 30 s 窗口 read 总耗时 0.3 s / 3000 帧 = 100 µs（旧口径会误算成 10）
+        assertEquals(100L, avgFrameTimeUs(300_000_000L, 3_000L))
+        // 无帧时不得除零
+        assertEquals(0L, avgFrameTimeUs(1_000L, 0L))
+
+        // 未满一帧的装配余量峰值：479 采样 → 9 ms（整帧 480 不再计入，故不会恒为 10 ms）
+        assertEquals(0, assembleRemainderMs(0, Udp2CalProtocol.OPUS_SAMPLE_RATE))
+        assertEquals(5, assembleRemainderMs(240, Udp2CalProtocol.OPUS_SAMPLE_RATE))
+        assertEquals(9, assembleRemainderMs(479, Udp2CalProtocol.OPUS_SAMPLE_RATE))
     }
 }

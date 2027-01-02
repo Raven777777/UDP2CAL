@@ -24,6 +24,7 @@
     <string name="test_tone_title">1kHz 测试音</string>
 
     <string name="opus_status_title">Opus 编码状态</string>
+    <string name="settings_last_error">最近错误</string>
     <string name="opus_exclusive">● 独占连接</string>
     <string name="opus_not_connected">● 未连接</string>
     <string name="opus_mode">模式</string>
@@ -42,6 +43,7 @@
 
     <string name="reverse_title">反向串流 (PC→Phone)</string>
     <string name="reverse_active">● 活跃</string>
+    <string name="reverse_unavailable">● 反向音频暂不可用，正在自动重建</string>
     <string name="reverse_bitrate">码率</string>
     <string name="reverse_jitter">抖动缓冲</string>
     <string name="reverse_bandwidth">音频带宽</string>
@@ -96,6 +98,7 @@
     <string name="notification_connected">已连接</string>
     <string name="notification_waiting">等待连接</string>
     <string name="notification_text">%1$s · %2$s · %3$s</string>
+    <string name="notification_stop">停止</string>
 
     <string name="source_mic_direct">MIC直出</string>
     <string name="source_mic_direct_fallback">已回退MIC直出</string>
@@ -117,6 +120,7 @@
     <string name="error_mic_read">麦克风读取失败，请重新开始采集</string>
     <string name="status_network_switched">网络已切换（正在重连）</string>
     <string name="status_wifi_lost">Wi-Fi 已断开（等待网络恢复）</string>
+    <string name="status_cellular_blocked">已切换到移动数据，等待安全网络</string>
     <string name="status_disconnected_waiting">已断开（等待重连）</string>
 
     <string name="jitter_late">迟到 %1$d</string>

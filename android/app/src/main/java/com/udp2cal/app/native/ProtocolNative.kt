@@ -16,10 +16,24 @@ package com.udp2cal.app.native
  */
 internal object ProtocolNative {
 
+    /** native 库加载失败原因；`null` 表示加载成功。失败后调用 native 方法仍会抛 LinkageError。 */
+    @Volatile internal var loadError: LinkageError? = null
+        private set
+
     init {
-        System.loadLibrary("udp2cal_protocol")
-        // 建立 Java System.nanoTime() ↔ Rust Instant 的基准；必须紧随 load 之后
-        clockSync(System.nanoTime())
+        try {
+            System.loadLibrary("udp2cal_protocol")
+            // 建立 Java System.nanoTime() ↔ Rust Instant 的基准；必须紧随 load 之后
+            clockSync(System.nanoTime())
+        } catch (e: LinkageError) {
+            // 不把 Error 从 object 初始化里抛出：留下明确失败状态供上层检查
+            loadError = e
+            try {
+                android.util.Log.e("ProtocolNative", "加载 libudp2cal_protocol 失败", e)
+            } catch (_: Throwable) {
+                // JVM 单测里 android.util.Log 是未实现桩：忽略日志调用本身，不影响失败状态
+            }
+        }
     }
 
     // ── 时钟桥 ────────────────────────────────────────────────────────────

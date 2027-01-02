@@ -25,20 +25,21 @@ internal data class TransportFacts(
 )
 
 /**
- * 默认路由是否属于蜂窝或无法确认非蜂窝（VPN 底层未知 / capabilities 缺失）。
+ * 默认路由是否属于蜂窝或无法确认安全（VPN 底层未知 / capabilities 缺失 / 未建模传输）。
  *
- * 安全策略：无 Wi-Fi 回退默认路由时，任何「无法确认」都按不安全拒绝，
- * 避免 VPN 承载于蜂窝时 activeNetwork 是 TRANSPORT_VPN（不报 CELLULAR）
- * 而绕过了「禁止走移动数据」的保护。
+ * 安全策略采用**白名单**：只有可确认安全的传输（Wi-Fi、以太网；VPN 需底层全部安全）
+ * 才返回 false；其余任何传输——蜂窝、蓝牙/USB 共享、卫星、以及未来新增但未建模的
+ * 传输类型——一律按不安全处理，避免未绑定会话悄悄跑在移动数据回传的链路上。
  */
 internal fun isCellularOrUnsafeTransport(facts: TransportFacts?): Boolean {
     if (facts == null || !facts.known) return true
     if (facts.cellular) return true
     if (facts.vpn) {
+        // VPN 底层未知/为空或任一层不安全（递归白名单）→ 不安全
         if (facts.underlying.isEmpty()) return true
         return facts.underlying.any { isCellularOrUnsafeTransport(it) }
     }
-    return false
+    return !(facts.wifi || facts.ethernet)
 }
 
 /**
@@ -63,6 +64,72 @@ internal fun allowUnboundReverseFallback(
 ): Boolean = !forwardBound && !recoveringLostWifi && !defaultRouteUnsafe
 
 /**
+ * 默认路由安全状态变化检测（纯逻辑）：与上次缓存结果不同（含首次 null→已知）才通知。
+ * 首次通知用于补救「会话已连接、默认路由回调才首次送达」的窗口；之后
+ * `onCapabilitiesChanged` 等高频回调若结果不变不再重复通知。
+ */
+internal fun defaultRouteUnsafeNeedsNotify(previous: Boolean?, current: Boolean): Boolean =
+    previous != current
+
+/**
+ * [WifiNetworkBinder.start] 的幂等注册计划（纯逻辑，便于 JVM 单测）：
+ * 两个回调各自独立补注册——Wi-Fi 注册失败而默认回调成功时再次 start 只补 Wi-Fi，
+ * 反之只补默认回调，避免重复注册泄漏回调或失败的默认回调永不重试。
+ */
+internal data class BinderCallbackPlan(val wifi: Boolean, val default: Boolean)
+
+internal fun binderCallbackPlan(
+    hasWifiCallback: Boolean,
+    hasDefaultCallback: Boolean,
+): BinderCallbackPlan = BinderCallbackPlan(
+    wifi = !hasWifiCallback,
+    default = !hasDefaultCallback,
+)
+
+/**
+ * Wi-Fi 候选网络的确定性排序（纯逻辑，泛型 token 便于 JVM 单测——
+ * `android.net.Network` 在 JVM 单测中不可实例化）。
+ *
+ * 顺序口径（`currentNetwork()` 与 `candidateNetworks()` 共用）：
+ *   1. 只保留 Wi-Fi 且不在 [exclude] 中；按 系统默认 active → 回调上报在线
+ *      → 全部在线网络 的顺序去重收集（同组内 active 最先）；
+ *   2. 稳定排序：含 IPv4 地址的网络在前，同组内保持上述顺序。
+ */
+internal fun <T> orderWifiCandidates(
+    active: T?,
+    fromCallback: Collection<T>,
+    all: Collection<T>,
+    exclude: Set<T>,
+    hasIpv4: (T) -> Boolean,
+    isWifi: (T) -> Boolean,
+): List<T> {
+    val ordered = LinkedHashSet<T>()
+    fun add(network: T?) {
+        if (network != null && network !in exclude && isWifi(network)) {
+            ordered.add(network)
+        }
+    }
+    add(active)
+    fromCallback.forEach(::add)
+    all.forEach(::add)
+    return ordered.sortedByDescending(hasIpv4)
+}
+
+/** 发现时命中 PC 的 Wi-Fi 候选选择（纯逻辑，泛型 token 便于 JVM 单测）。 */
+internal fun <T> selectPreferredCandidateByHandle(
+    candidates: List<T>,
+    targetHandle: Long,
+    handleOf: (T) -> Long,
+): T? {
+    if (candidates.isEmpty()) return null
+    if (targetHandle != 0L) {
+        candidates.firstOrNull { handleOf(it) == targetHandle }?.let { return it }
+    }
+    // 未指定（0）或目标网络重建/已断开导致 handle 未命中：回退首个候选
+    return candidates.first()
+}
+
+/**
  * Wi-Fi 网络选择与 socket 绑定（P1）。
  *
  * 手机同时有蜂窝/VPN 时，未绑定的 UDP socket 走系统默认路由：Wi-Fi 一断，
@@ -81,6 +148,8 @@ object WifiNetworkBinder {
     interface Listener {
         fun onWifiAvailable(network: Network)
         fun onWifiLost(network: Network)
+        /** 默认路由的安全状态发生变化（蜂窝⇄安全网络）；默认空实现兼容既有监听者 */
+        fun onDefaultRouteChanged() {}
     }
 
     private val lock = Any()
@@ -93,6 +162,11 @@ object WifiNetworkBinder {
     private var wifiNetworks: Set<Network> = emptySet()
 
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private var defaultCallback: ConnectivityManager.NetworkCallback? = null
+    private var defaultRouteGen = 0L
+    /** 上次已通知的默认路由不安全状态；null = 尚未建立基线 */
+    @Volatile
+    private var lastDefaultRouteUnsafe: Boolean? = null
 
     fun init(context: Context) {
         if (connectivity != null) return
@@ -104,53 +178,117 @@ object WifiNetworkBinder {
         }
     }
 
-    /** 开始监听 Wi-Fi 变化。重复调用不会重复注册。 */
+    /** 开始监听 Wi-Fi 变化。重复调用不会重复注册；缺哪个回调只补注册哪个。 */
     fun start(context: Context, listener: Listener) {
         init(context)
         synchronized(lock) {
-            if (callback != null) return
             val cm = connectivity ?: return
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build()
-            val cb = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    synchronized(lock) { wifiNetworks = wifiNetworks + network }
-                    listener.onWifiAvailable(network)
-                }
+            val plan = binderCallbackPlan(
+                hasWifiCallback = callback != null,
+                hasDefaultCallback = defaultCallback != null,
+            )
+            if (!plan.wifi && !plan.default) return
+            if (plan.wifi) {
+                val request = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        synchronized(lock) { wifiNetworks = wifiNetworks + network }
+                        listener.onWifiAvailable(network)
+                    }
 
-                override fun onLost(network: Network) {
-                    synchronized(lock) { wifiNetworks = wifiNetworks - network }
-                    listener.onWifiLost(network)
+                    override fun onLost(network: Network) {
+                        synchronized(lock) { wifiNetworks = wifiNetworks - network }
+                        listener.onWifiLost(network)
+                    }
+                }
+                try {
+                    cm.registerNetworkCallback(request, cb)
+                    callback = cb
+                    Log.i(TAG, "Wi-Fi 网络监听已启动")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Wi-Fi 网络监听注册失败", e)
                 }
             }
-            try {
-                cm.registerNetworkCallback(request, cb)
-                callback = cb
-                Log.i(TAG, "Wi-Fi 网络监听已启动")
-            } catch (e: Exception) {
-                Log.w(TAG, "Wi-Fi 网络监听注册失败", e)
+            // 默认网络回调：覆盖未绑定回退会话（默认路由 以太网→蜂窝 / Wi-Fi 绑定失败
+            // 回退默认路由后变蜂窝）的安全变化；与 Wi-Fi 回调独立注册，互不影响。
+            if (plan.default) {
+                val gen = ++defaultRouteGen
+                val dcb = object : ConnectivityManager.NetworkCallback() {
+                    private fun onChanged() = notifyDefaultRouteIfChanged(listener, gen)
+                    override fun onAvailable(network: Network) = onChanged()
+                    override fun onLost(network: Network) = onChanged()
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        capabilities: NetworkCapabilities,
+                    ) = onChanged()
+                    override fun onUnavailable() = onChanged()
+                }
+                try {
+                    lastDefaultRouteUnsafe = null
+                    cm.registerDefaultNetworkCallback(dcb)
+                    defaultCallback = dcb
+                    Log.i(TAG, "默认路由监听已启动")
+                } catch (e: Exception) {
+                    Log.w(TAG, "默认路由监听注册失败", e)
+                }
             }
+        }
+    }
+
+    /** 计算当前默认路由安全状态，仅在与上次缓存结果变化时通知监听者 */
+    private fun notifyDefaultRouteIfChanged(listener: Listener, gen: Long) {
+        val unsafe = isCellularDefault()
+        val changed = synchronized(lock) {
+            when {
+                gen != defaultRouteGen -> false
+                !defaultRouteUnsafeNeedsNotify(lastDefaultRouteUnsafe, unsafe) -> false
+                else -> {
+                    lastDefaultRouteUnsafe = unsafe
+                    true
+                }
+            }
+        }
+        if (!changed) return
+        try {
+            listener.onDefaultRouteChanged()
+        } catch (e: Exception) {
+            Log.w(TAG, "默认路由变化回调异常：${e.message}")
         }
     }
 
     fun stop() {
         synchronized(lock) {
-            val cb = callback ?: return
+            defaultRouteGen++
+            lastDefaultRouteUnsafe = null
+            val cb = callback
             callback = null
             wifiNetworks = emptySet()
-            try {
-                connectivity?.unregisterNetworkCallback(cb)
-            } catch (e: Exception) {
-                Log.w(TAG, "Wi-Fi 网络监听注销失败：${e.message}")
+            if (cb != null) {
+                try {
+                    connectivity?.unregisterNetworkCallback(cb)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Wi-Fi 网络监听注销失败：${e.message}")
+                }
+            }
+            val dcb = defaultCallback
+            defaultCallback = null
+            if (dcb != null) {
+                try {
+                    connectivity?.unregisterNetworkCallback(dcb)
+                } catch (e: Exception) {
+                    Log.w(TAG, "默认路由监听注销失败：${e.message}")
+                }
             }
         }
     }
 
     /**
-     * 当前应绑定的 Wi-Fi 网络。优先系统默认路由（若它本身是 Wi-Fi），
-     * 否则从在线网络里挑一张 Wi-Fi——VPN 场景下默认路由是 VPN，
-     * 底层 Wi-Fi 仍能被这里选中。
+     * 当前应绑定的 Wi-Fi 网络：与 [candidateNetworks] 使用同一套确定性排序
+     * （系统默认 active Wi-Fi 优先、含 IPv4 的 Wi-Fi 优先、其余按回调/系统顺序），
+     * 取首个候选。注意：只要存在可用 Wi-Fi 就优先绑定 Wi-Fi（而不是默认路由的
+     * 以太网/USB），这是既有产品策略，本次不改变优先级。
      *
      * [exclude] 是已知丢失的网络集合：系统回调/查询时序可能在 onLost 后
      * 仍返回刚丢失的网络，必须排除，避免重连立即绑回死网络。
@@ -158,13 +296,14 @@ object WifiNetworkBinder {
     fun currentNetwork(exclude: Set<Network> = emptySet()): Network? {
         val cm = connectivity ?: return null
         return try {
-            val active = cm.activeNetwork
-            if (active != null && active !in exclude && isWifi(cm, active)) {
-                active
-            } else {
-                wifiNetworks.firstOrNull { it !in exclude && isWifi(cm, it) }
-                    ?: cm.allNetworks.firstOrNull { it !in exclude && isWifi(cm, it) }
-            }
+            orderWifiCandidates(
+                active = cm.activeNetwork,
+                fromCallback = wifiNetworks,
+                all = cm.allNetworks.toList(),
+                exclude = exclude,
+                hasIpv4 = { hasIpv4(cm, it) },
+                isWifi = { isWifi(cm, it) },
+            ).firstOrNull()
         } catch (e: Exception) {
             Log.w(TAG, "查询 Wi-Fi 网络失败：${e.message}")
             null
@@ -172,8 +311,30 @@ object WifiNetworkBinder {
     }
 
     /**
+     * 连接时应绑定的 Wi-Fi 网络：若发现时记录了命中网络 [targetHandle]（非 0），
+     * 优先在候选网络中按网络句柄匹配（多 Wi-Fi 候选时避免绑到排序首个却到不了 PC 的网络）；
+     * 未指定或网络重建/已断开导致 handle 未命中时回退既有候选排序首个。
+     */
+    fun resolvePreferredNetwork(targetHandle: Long, exclude: Set<Network> = emptySet()): Network? {
+        if (targetHandle == 0L) return currentNetwork(exclude)
+        return selectPreferredCandidateByHandle(
+            candidates = candidateNetworks(exclude),
+            targetHandle = targetHandle,
+            handleOf = { handleOfNetwork(it) },
+        )
+    }
+
+    /** 读取 `Network.networkHandle`；异常/Android 桩环境按 0（未指定）处理。 */
+    internal fun handleOfNetwork(network: Network): Long = try {
+        network.networkHandle
+    } catch (_: Throwable) {
+        0L
+    }
+
+    /**
      * 返回所有可尝试的 Wi-Fi 候选网络（去重）：系统默认 Wi-Fi → 回调上报的在线
-     * Wi-Fi → 其余在线网络中的 Wi-Fi，并把含 IPv4 地址的网络排在前面。
+     * Wi-Fi → 其余在线网络中的 Wi-Fi，并把含 IPv4 地址的网络排在前面
+     * （排序由 [orderWifiCandidates] 统一实现）。
      *
      * 发现广播按候选顺序逐个尝试：多 Wi-Fi 网络（含 VPN 下的底层 Wi-Fi、Wi-Fi
      * Direct 等）或回调时序导致首选网络不对时，仍可在后续候选中发现。
@@ -181,16 +342,14 @@ object WifiNetworkBinder {
     fun candidateNetworks(exclude: Set<Network> = emptySet()): List<Network> {
         val cm = connectivity ?: return emptyList()
         return try {
-            val ordered = LinkedHashSet<Network>()
-            fun add(network: Network?) {
-                if (network != null && network !in exclude && isWifi(cm, network)) {
-                    ordered.add(network)
-                }
-            }
-            add(cm.activeNetwork)
-            wifiNetworks.forEach(::add)
-            cm.allNetworks.forEach(::add)
-            ordered.sortedByDescending { hasIpv4(cm, it) }
+            orderWifiCandidates(
+                active = cm.activeNetwork,
+                fromCallback = wifiNetworks,
+                all = cm.allNetworks.toList(),
+                exclude = exclude,
+                hasIpv4 = { hasIpv4(cm, it) },
+                isWifi = { isWifi(cm, it) },
+            )
         } catch (e: Exception) {
             Log.w(TAG, "枚举 Wi-Fi 候选网络失败：${e.message}")
             emptyList()

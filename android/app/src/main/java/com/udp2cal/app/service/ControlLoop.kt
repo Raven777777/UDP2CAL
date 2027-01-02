@@ -59,6 +59,15 @@ internal fun buildConnectPayloadFor(
 }
 
 /**
+ * 控制环退出时是否应复位共享状态总线上的连接态：
+ * 仅当本环确实建立过连接（`connected`）且仍属于当前会话时才写。
+ * 旧会话的 controlJob 若因收尾 join 超时而滞留，其 finally 迟到执行时
+ * 必须放弃写入，避免覆盖新会话已发布的状态。
+ */
+internal fun shouldResetControlStatusOnExit(connected: Boolean, isCurrentSession: Boolean): Boolean =
+    connected && isCurrentSession
+
+/**
  * 控制面：CONNECT 保活 + ACK 状态 + 反向开关。
  *
  * 只读 UdpSender 的 ACK/SSRC 状态，把反向动作全部交给 [ReverseLink]；
@@ -70,6 +79,14 @@ internal class ControlLoop(
     private val reverse: ReverseLink,
     /** Wi-Fi 断网等待恢复期间保留更具指导性的提示，不被通用“已断开”覆盖 */
     private val isWifiAwaitingReconnect: () -> Boolean,
+    /** 退出复位前确认本控制环仍属当前会话（默认恒真，兼容既有测试注入） */
+    private val isCurrentSession: () -> Boolean = { true },
+    /**
+     * 未绑定默认路由会话在当前默认路由为蜂窝/无法确认时为 true：
+     * 控制环在发送下一包 CONNECT 之前中止（先回调 [onUnboundSessionUnsafe] 再 return）。
+     */
+    private val isUnboundSessionUnsafe: () -> Boolean = { false },
+    private val onUnboundSessionUnsafe: () -> Unit = {},
 ) {
     companion object {
         private const val TAG = SERVICE_TAG
@@ -82,61 +99,102 @@ internal class ControlLoop(
         var connected = false
         var sinceConnect = 0L
         var invalidPayloadLogged = false
+        var invalidControlLogged = false
         // CONNECT 每秒按当前 reversePort/forwardSsrc 重建负载；包对象复用，
         // 只换数据与长度（发送时 send 会补上目标地址）。
         val connectPacket = DatagramPacket(ByteArray(0), 0)
-        while (coroutineContext.isActive) {
-            if (sinceConnect <= 0) {
-                val payload = buildConnectPayload()
-                if (payload != null) {
-                    invalidPayloadLogged = false
-                    val packet = Udp2CalProtocol.buildControl(
-                        Udp2CalProtocol.TYPE_CONNECT,
-                        DiscoveryManager.getOrCreateDeviceId(),
-                        payload
-                    )
-                    if (packet.isNotEmpty()) {
-                        connectPacket.data = packet
-                        connectPacket.length = packet.size
-                        sender.send(connectPacket)
+        try {
+            while (coroutineContext.isActive) {
+                if (sinceConnect <= 0) {
+                    // 未绑定默认路由且默认路由切到蜂窝/无法确认：先中止并不发 CONNECT，
+                    // 避免任何控制包被系统默认路由交给移动数据（finally 复位连接态）。
+                    // 回调与谓词探测之间路由可能已恢复安全（回调重新探测后不 park）：
+                    // 必须复查，不能无条件 return，否则控制环退出而采集继续（半死会话）。
+                    // park 成功会取消 captureJob（本控制环随之取消）→ isActive=false；
+                    // 路由已安全 → 谓词为 false，继续下一包 CONNECT；仍不安全且未 park
+                    // （极端竞态）则退出，绝不继续发包。
+                    if (isUnboundSessionUnsafe()) {
+                        onUnboundSessionUnsafe()
+                        if (!coroutineContext.isActive || isUnboundSessionUnsafe()) return
                     }
-                } else if (!invalidPayloadLogged) {
-                    invalidPayloadLogged = true
-                    Log.w(TAG, "CONNECT 负载无效（配置越界/编码失败），跳过发送")
-                }
-                sinceConnect = 1000
-            }
-            sinceConnect -= TICK_MS
-
-            val fresh = sender.isAckFresh()
-            if (fresh != connected) {
-                connected = fresh
-                if (fresh) {
-                    status.update {
-                        it.copy(connected = true, errorRes = 0, errorArgs = emptyList())
-                    }
-                } else {
-                    status.update {
-                        it.copy(
-                            connected = false, reverseAudio = false,
-                            errorRes = if (isWifiAwaitingReconnect()) {
-                                R.string.status_wifi_lost
-                            } else {
-                                R.string.status_disconnected_waiting
-                            },
-                            errorArgs = emptyList(),
+                    val payload = buildConnectPayload()
+                    if (payload != null) {
+                        invalidPayloadLogged = false
+                        val packet = Udp2CalProtocol.buildControl(
+                            Udp2CalProtocol.TYPE_CONNECT,
+                            DiscoveryManager.getOrCreateDeviceId(),
+                            payload
                         )
+                        if (packet != null) {
+                            invalidControlLogged = false
+                            connectPacket.data = packet
+                            connectPacket.length = packet.size
+                            sender.send(connectPacket)
+                        } else if (!invalidControlLogged) {
+                            invalidControlLogged = true
+                            Log.w(TAG, "CONNECT 控制包构造失败，跳过发送")
+                        }
+                    } else if (!invalidPayloadLogged) {
+                        invalidPayloadLogged = true
+                        Log.w(TAG, "CONNECT 负载无效（配置越界/编码失败），跳过发送")
                     }
-                    reverse.resetSession()
-                    // ACK 超时说明旧会话已不可用：换一个正向 SSRC，让对端在
-                    // 下一次 CONNECT 时走显式新会话路径（清抖动缓冲/重建反向流）。
-                    sender.regenerateForwardSsrc()
+                    sinceConnect = 1000
                 }
+                sinceConnect -= TICK_MS
+
+                val fresh = sender.isAckFresh()
+                if (fresh != connected) {
+                    // 取消后不再写状态：停止/重建时由会话收尾落终态，避免旧控制环
+                    // 把“已断开”错误写进停止后的状态总线。
+                    if (!coroutineContext.isActive) break
+                    connected = fresh
+                    if (fresh) {
+                        // 取消后不再写“已连接”：停止/park 收尾可能已落终态
+                        if (!coroutineContext.isActive) break
+                        status.update {
+                            it.copy(connected = true, errorRes = 0, errorArgs = emptyList())
+                        }
+                    } else {
+                        // 写断连态前复核取消与默认路由安全：控制环可能在 isActive 检查后
+                        // 到此处之间被 park 取消（park 已落 status_cellular_blocked 并
+                        // 取消 captureJob），不得再用通用断连错误覆盖 park 终态。
+                        // park 成功 → isActive=false 直接退出；路由已恢复安全 → 谓词为
+                        // false，正常写入断连态；仍不安全 → 交给 park 路径，不写通用错误。
+                        if (isUnboundSessionUnsafe()) {
+                            onUnboundSessionUnsafe()
+                            if (!coroutineContext.isActive) break
+                        }
+                        if (isUnboundSessionUnsafe()) break
+                        if (!coroutineContext.isActive) break
+                        status.update {
+                            it.copy(
+                                connected = false, reverseAudio = false,
+                                errorRes = if (isWifiAwaitingReconnect()) {
+                                    R.string.status_wifi_lost
+                                } else {
+                                    R.string.status_disconnected_waiting
+                                },
+                                errorArgs = emptyList(),
+                            )
+                        }
+                        reverse.resetSession()
+                        // ACK 超时说明旧会话已不可用：换一个正向 SSRC，让对端在
+                        // 下一次 CONNECT 时走显式新会话路径（清抖动缓冲/重建反向流）。
+                        sender.regenerateForwardSsrc()
+                    }
+                }
+
+                if (connected) reverse.applyRemoteSsrc(sender.reverseSsrc)
+
+                delay(TICK_MS)
             }
-
-            if (connected) reverse.applyRemoteSsrc(sender.reverseSsrc)
-
-            delay(TICK_MS)
+        } finally {
+            // 控制环退出（停止/取消/异常）时复位它维护的连接态：否则旧会话的
+            // connected 会残留在状态总线（重启/连接失败窗口会误报“已连接”）。
+            // 会话已换代时不得写入：旧控制环滞留后的迟到收尾会覆盖新会话状态。
+            if (shouldResetControlStatusOnExit(connected, isCurrentSession())) {
+                status.update { it.copy(connected = false, reverseAudio = false) }
+            }
         }
     }
 

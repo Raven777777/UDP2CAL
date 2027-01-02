@@ -27,12 +27,28 @@ class OpusDecoder(val sampleRateHz: Int = Udp2CalProtocol.OPUS_SAMPLE_RATE, val 
     fun start(): Boolean {
         if (handle != 0L) return true
         stopped = false
-        handle = OpusDecodeNative.decoderCreate(sampleRateHz, channels)
+        handle = try {
+            OpusDecodeNative.decoderCreate(sampleRateHz, channels)
+        } catch (e: LinkageError) {
+            // native 库加载失败属于 LinkageError，不捕获会穿透受控失败路径；
+            // Log 也兜住：JVM 单测中 android.util.Log 是未实现桩，日志不能再次抛出
+            try {
+                Log.e(TAG, "解码器 native 库加载失败", e)
+            } catch (_: Throwable) {
+            }
+            0L
+        }
         if (handle == 0L) {
-            Log.e(TAG, "解码器创建失败")
+            try {
+                Log.e(TAG, "解码器创建失败")
+            } catch (_: Throwable) {
+            }
             return false
         }
-        Log.i(TAG, "解码器已创建: sr=$sampleRateHz ch=$channels frame=${Udp2CalProtocol.OPUS_FRAME_SAMPLES}")
+        try {
+            Log.i(TAG, "解码器已创建: sr=$sampleRateHz ch=$channels frame=${Udp2CalProtocol.OPUS_FRAME_SAMPLES}")
+        } catch (_: Throwable) {
+        }
         return true
     }
 
@@ -81,15 +97,35 @@ class OpusDecoder(val sampleRateHz: Int = Udp2CalProtocol.OPUS_SAMPLE_RATE, val 
     /**
      * 重建解码器状态（重同步 / 新会话）。
      *
+     * 未启动（含 stop() 之后、或 start() 失败）直接返回 true，不凭空创建句柄。
      * destroy+create 在同一把锁内完成（方法本身 @Synchronized），不会被
-     * stop() 插在中间。stop() 之后不再重建：此时对象已无人持有新句柄。
+     * stop() 插在中间。已启动时重建失败返回 false：记录日志、handle 保持 0，
+     * 调用方后续 decode/plc 会失败并走既有解码器失败/重建路径。
      */
     @Synchronized
-    fun reset() {
-        if (stopped) return
+    fun reset(): Boolean {
+        if (stopped) return true
         val h = handle
-        if (h != 0L) OpusDecodeNative.decoderDestroy(h)
-        handle = OpusDecodeNative.decoderCreate(sampleRateHz, channels)
+        if (h == 0L) return true
+        OpusDecodeNative.decoderDestroy(h)
+        handle = 0
+        handle = try {
+            OpusDecodeNative.decoderCreate(sampleRateHz, channels)
+        } catch (e: LinkageError) {
+            try {
+                Log.e(TAG, "重建解码器时 native 库加载失败", e)
+            } catch (_: Throwable) {
+            }
+            0L
+        }
+        if (handle == 0L) {
+            try {
+                Log.e(TAG, "解码器重建失败")
+            } catch (_: Throwable) {
+            }
+            return false
+        }
+        return true
     }
 
     @Synchronized
@@ -100,5 +136,11 @@ class OpusDecoder(val sampleRateHz: Int = Udp2CalProtocol.OPUS_SAMPLE_RATE, val 
             OpusDecodeNative.decoderDestroy(h)
             handle = 0
         }
+    }
+
+    /** native 句柄是裸指针：调用方遗漏 [stop] 时兜底释放（stop 幂等且加锁）。 */
+    @Suppress("deprecation")
+    protected fun finalize() {
+        stop()
     }
 }

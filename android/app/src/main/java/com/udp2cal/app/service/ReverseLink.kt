@@ -51,6 +51,52 @@ internal fun reverseIdleExpired(lastAt: Long, nowMono: Long): Boolean =
 internal fun nextReverseIdleAt(lastAt: Long, nowMono: Long, accepted: Boolean): Long =
     if (accepted) nowMono else lastAt
 
+/** 反向码率/抖动统计发布周期（单调毫秒）。 */
+internal const val REVERSE_STAT_INTERVAL_MS = 1_000L
+/** 超过该时长没有 accepted 包时，统计发布 0 码率并清空抖动摘要。 */
+internal const val REVERSE_STAT_IDLE_MS = 1_500L
+
+/** 字节数/窗口（毫秒）→ kbit/s；非正窗口或零字节返回 0，绝不产生负值/NaN。 */
+internal fun reverseBitrateKbps(bytes: Long, windowMs: Long): Float =
+    if (bytes <= 0L || windowMs <= 0L) 0f else bytes * 8f / windowMs
+
+/** 统计窗口是否处于“无 accepted 包”的空闲态（0 = 本会话尚无 accepted 包）。 */
+internal fun reverseStatIdle(
+    lastAcceptedAt: Long,
+    nowMono: Long,
+    idleMs: Long = REVERSE_STAT_IDLE_MS,
+): Boolean = lastAcceptedAt == 0L || nowMono - lastAcceptedAt > idleMs
+
+/** 统计窗口是否到期（-1 = 尚未建立窗口，同样视为到期以进入锁内惰性初始化）。 */
+internal fun reverseStatsWindowDue(
+    startMs: Long,
+    nowMono: Long,
+    intervalMs: Long = REVERSE_STAT_INTERVAL_MS,
+): Boolean = startMs < 0L || nowMono - startMs >= intervalMs
+
+internal data class ReverseStatValues(val bitrateKbps: Float, val jitter: String)
+
+/** 发布值计算：空闲期归零并清空抖动摘要，避免设置页永久显示陈旧码率。 */
+internal fun reverseStatValues(
+    bytes: Long,
+    windowMs: Long,
+    lastAcceptedAt: Long,
+    nowMono: Long,
+    jitterSummary: String,
+    idleMs: Long = REVERSE_STAT_IDLE_MS,
+): ReverseStatValues = if (reverseStatIdle(lastAcceptedAt, nowMono, idleMs)) {
+    ReverseStatValues(0f, "")
+} else {
+    ReverseStatValues(reverseBitrateKbps(bytes, windowMs), jitterSummary)
+}
+
+/** 帧 → 毫秒向上取整（水位/已占用时长口径；向下取整会绕过 DECODE_LIMIT_MS / PLC 提前量）。 */
+internal fun framesToMsCeil(frames: Long, sampleRate: Int): Int {
+    if (frames <= 0L) return 0
+    val rate = sampleRate.coerceAtLeast(1)
+    return ((frames * 1000L + rate - 1L) / rate).toInt()
+}
+
 /** Tail-hold PLC does not advance the playhead, so the current packet cannot provide FEC for itself. */
 internal fun plcAllowsFec(prePullTs: Long, postPullTs: Long): Boolean = postPullTs != prePullTs
 
@@ -70,6 +116,29 @@ internal fun nextDecoderFailureCount(previous: Int, frameProduced: Boolean): Int
 
 internal fun decoderNeedsRebuild(consecutiveFailures: Int): Boolean =
     consecutiveFailures >= DECODER_REBUILD_FAILURE_FRAMES
+
+/** 解码失败按丢包处理补 conceal；返回最终产出的样本数（<=0 表示连 PLC 也失败）。 */
+internal fun concealDecode(decoded: Int, plc: () -> Int): Int =
+    if (decoded > 0) decoded else plc()
+
+/** DECODER_FAILED 收尾是否仍拥有当前会话/解码器：旧协程迟到退出不得改新会话状态。 */
+internal fun decoderExitOwnsStatus(
+    generation: Long,
+    currentGeneration: Long,
+    currentDecoder: ReverseAudioDecoder?,
+    exitingDecoder: ReverseAudioDecoder,
+): Boolean = generation == currentGeneration && currentDecoder === exitingDecoder
+
+/** 写入失败后重建 AudioTrack 的最小间隔（避免每 20–100 ms 反复重建/刷日志）。 */
+internal const val WRITE_RECOVER_MIN_INTERVAL_NS = 500_000_000L
+
+internal fun shouldAttemptRecover(
+    lastAttemptNs: Long?,
+    nowNs: Long,
+    minIntervalNs: Long = WRITE_RECOVER_MIN_INTERVAL_NS,
+): Boolean = lastAttemptNs == null ||
+    nowNs < lastAttemptNs ||
+    nowNs - lastAttemptNs >= minIntervalNs
 
 /**
  * 阶跃裁剪恢复期门控（与 windows/src/session/audio.rs 同构）：
@@ -218,6 +287,9 @@ internal interface ReverseAudioDecoder {
 }
 
 private class NativeReverseAudioDecoder(
+    private val onResetFailed: () -> Unit = {
+        Log.e(SERVICE_TAG, "反向 Opus 解码器重建失败")
+    },
     sampleRateHz: Int = Udp2CalProtocol.OPUS_SAMPLE_RATE,
     channels: Int = 2,
 ) : ReverseAudioDecoder {
@@ -229,7 +301,12 @@ private class NativeReverseAudioDecoder(
     override fun plc(out: ShortArray): Int = impl.plc(out)
     override fun decodeFec(data: ByteArray, offset: Int, length: Int, out: ShortArray): Int =
         impl.decodeFec(data, offset, length, out)
-    override fun reset() = impl.reset()
+
+    override fun reset() {
+        // 失败时 OpusDecoder 已记录日志且 handle 归零；后续 decode/plc 返回 -1，
+        // 由播放循环的连续失败计数走既有 PlaybackExit.DECODER_FAILED 重建路径。
+        if (!impl.reset()) onResetFailed()
+    }
     override fun stop() = impl.stop()
 }
 
@@ -336,6 +413,13 @@ internal class ReverseLink(
     @Volatile private var lastReverseStartAt = 0L
     /** 最近一次通过校验的反向 RTP 到达时刻（monotonic ms）；接收/播放协程共享 */
     @Volatile private var lastReversePacketAt = 0L
+
+    /** 反向码率/抖动统计窗口（单调毫秒；窗口起点供播放循环无锁快速判断是否到期，-1 = 尚未建立窗口） */
+    private val reverseStatsLock = Any()
+    @Volatile private var reverseStatsWindowStartMs = -1L
+    private var reverseStatsBytes = 0L
+    private var reverseStatsLastJitter: JitterCounters? = null
+    private var reverseStatsJitterSummary = ""
 
     private fun drainDeferredStops() {
         deferredPlayerStops.drain()
@@ -508,6 +592,15 @@ internal class ReverseLink(
         try {
             jitter.reset()
             lastReversePacketAt = 0L
+            synchronized(reverseStatsLock) {
+                // -1 = 尚未建立窗口起点，由下一次 publish 用当前单调时刻初始化；
+                // 这里不能调用 clock()（JVM 单测中默认 SystemClock 是未实现桩，
+                // 且 clearBuffered 会在从未启动反向会话的收尾路径被调用）。
+                reverseStatsWindowStartMs = -1L
+                reverseStatsBytes = 0L
+                reverseStatsLastJitter = null
+                reverseStatsJitterSummary = ""
+            }
             linkSignal.signalAll()
         } finally {
             linkLock.unlock()
@@ -592,14 +685,14 @@ internal class ReverseLink(
         synchronized(sessionLock) {
             if (gen != sessionGeneration) return
             lastReverseStartAt = clock()
-            playJob = launchPlayLoop(dec)
+            playJob = launchPlayLoop(dec, gen)
             status.update {
                 it.copy(reverseAudio = true, reverseUnavailable = false)
             }
         }
     }
 
-    private fun launchPlayLoop(dec: ReverseAudioDecoder): Job =
+    private fun launchPlayLoop(dec: ReverseAudioDecoder, generation: Long): Job =
         scope.launch(playDispatcher) {
             val exit = try {
                 reversePlayLoop(dec)
@@ -615,17 +708,32 @@ internal class ReverseLink(
             when (exit) {
                 PlaybackExit.DECODER_FAILED -> {
                     logE("反向解码持续失败，丢弃旧解码器并等待受控重建")
-                    val broken = decoder
-                    if (broken === dec) decoder = null
-                    broken?.let { runCatching { it.stop() } }
-                    status.update { it.afterPlaybackExit(exit) }
+                    // 清空、状态迁移必须绑定本协程入参 dec 与代次：竞态下若新会话已
+                    // 换上新解码器，不得停掉新解码器或覆盖新会话 reverseAudio=true。
+                    var stopBroken = false
+                    synchronized(sessionLock) {
+                        if (decoderExitOwnsStatus(generation, sessionGeneration, decoder, dec)) {
+                            decoder = null
+                            status.update { it.afterPlaybackExit(exit) }
+                            stopBroken = true
+                        }
+                    }
+                    if (stopBroken) runCatching { dec.stop() }
                 }
                 PlaybackExit.WRITE_FAILED -> {
                     logW("反向播放写入持续失败，等待受控重建")
-                    status.update { it.afterPlaybackExit(exit) }
+                    synchronized(sessionLock) {
+                        if (generation == sessionGeneration) {
+                            status.update { it.afterPlaybackExit(exit) }
+                        }
+                    }
                 }
                 PlaybackExit.ERROR -> {
-                    status.update { it.afterPlaybackExit(exit) }
+                    synchronized(sessionLock) {
+                        if (generation == sessionGeneration) {
+                            status.update { it.afterPlaybackExit(exit) }
+                        }
+                    }
                 }
                 PlaybackExit.STOPPED -> {}
             }
@@ -794,6 +902,64 @@ internal class ReverseLink(
         if (c.resyncs > 0) add(AppLocale.s(ctx, R.string.jitter_resync, c.resyncs))
     }.joinToString(" · ")
 
+    private fun readJitterCounters(): JitterCounters = JitterCounters(
+        late = jitter.late,
+        overflow = jitter.overflow,
+        plcFrames = jitter.plcFrames,
+        holdFrames = jitter.holdFrames,
+        maxPlcRun = jitter.maxPlcRun,
+        resyncs = jitter.resyncs,
+    )
+
+    /**
+     * 以单调钟发布反向码率/抖动统计：接收循环有包驱动，播放循环 tick 兜底空闲期；
+     * 无 accepted 包超过 [REVERSE_STAT_IDLE_MS] 时写 0 码率并清空抖动摘要。
+     */
+    private fun publishReverseStats(nowMono: Long, counters: JitterCounters?) {
+        if (activeSsrc == 0) return
+        val start = reverseStatsWindowStartMs
+        if (!reverseStatsWindowDue(start, nowMono)) return
+        val values: ReverseStatValues
+        synchronized(reverseStatsLock) {
+            if (reverseStatsWindowStartMs < 0L) {
+                reverseStatsWindowStartMs = nowMono
+                return
+            }
+            val windowMs = nowMono - reverseStatsWindowStartMs
+            if (windowMs < REVERSE_STAT_INTERVAL_MS) return
+            val bytes = reverseStatsBytes
+            reverseStatsBytes = 0L
+            reverseStatsWindowStartMs = nowMono
+            val lastAcceptedAt = lastReversePacketAt
+            if (counters != null &&
+                !reverseStatIdle(lastAcceptedAt, nowMono) &&
+                jitterCountersChanged(reverseStatsLastJitter, counters)
+            ) {
+                reverseStatsLastJitter = counters
+                val ctx = context
+                reverseStatsJitterSummary =
+                    if (ctx != null && counters.hasIssue) {
+                        buildJitterSummary(ctx, counters)
+                    } else {
+                        ""
+                    }
+            }
+            values = reverseStatValues(
+                bytes,
+                windowMs,
+                lastAcceptedAt,
+                nowMono,
+                reverseStatsJitterSummary,
+            )
+        }
+        status.update {
+            it.copy(
+                reverseBitrateKbps = values.bitrateKbps,
+                reverseJitter = values.jitter,
+            )
+        }
+    }
+
     /**
      * 反向接收：**阻塞** receive，不使用 `soTimeout` 驱动。
      * 只做校验与入队，绝不在此解码。
@@ -805,11 +971,6 @@ internal class ReverseLink(
         val pkt = DatagramPacket(buf, buf.size)
         // 复用解析结果数组：本循环每 10 ms 一包，避免每包分配 LongArray/RtpPacket
         val rtp = LongArray(6)
-        var byteCount = 0L
-        var lastReport = System.currentTimeMillis()
-        // 诊断文案缓存：无丢包/数值未变化时每秒只更新码率，不做文案格式化
-        var lastJitterCounters: JitterCounters? = null
-        var lastJitterSummary = ""
 
         // 接收线程是音频数据通路上游：被后台线程抢占一次就等于丢包。
         // 专用线程（rxDispatcher）不迁移，设置一次即全程有效；
@@ -867,40 +1028,15 @@ internal class ReverseLink(
             }
             // 只有真正入队的包才计入反向码率：被抖动缓冲丢弃（late/重复/溢出）
             // 的包不代表实际承载的音频。
-            if (accepted) byteCount += len
+            if (accepted) {
+                synchronized(reverseStatsLock) { reverseStatsBytes += len }
+            }
 
-            val now = System.currentTimeMillis()
-            if (now - lastReport >= 1000) {
-                if (activeSsrc != 0) {
-                    // 抖动缓冲的“生病”指标必须能被眼睛看到：这里只读数值，
-                    // 仅当计数变化时才做本地化文案格式化（避免每秒在音频
-                    // 线程上 buildList/AppLocale.s 分配）。
-                    val counters = JitterCounters(
-                        late = jitter.late,
-                        overflow = jitter.overflow,
-                        plcFrames = jitter.plcFrames,
-                        holdFrames = jitter.holdFrames,
-                        maxPlcRun = jitter.maxPlcRun,
-                        resyncs = jitter.resyncs,
-                    )
-                    if (jitterCountersChanged(lastJitterCounters, counters)) {
-                        lastJitterCounters = counters
-                        val ctx = context
-                        lastJitterSummary = if (ctx != null && counters.hasIssue) {
-                            buildJitterSummary(ctx, counters)
-                        } else {
-                            ""
-                        }
-                    }
-                    status.update {
-                        it.copy(
-                            reverseBitrateKbps = byteCount * 8f / (now - lastReport),
-                            reverseJitter = lastJitterSummary
-                        )
-                    }
-                }
-                byteCount = 0
-                lastReport = now
+            // 统计窗口与限频一律单调钟：系统校时回拨不会产生负码率/冻结刷新。
+            // 无包期由播放循环 tick 继续发布（空闲超时归零），这里只在到期时读
+            // 一次抖动计数，避免每秒在音频线程上做本地化文案分配。
+            if (activeSsrc != 0 && reverseStatsWindowDue(reverseStatsWindowStartMs, nowMono)) {
+                publishReverseStats(nowMono, readJitterCounters())
             }
         }
     }
@@ -915,6 +1051,7 @@ internal class ReverseLink(
         length: Int,
     ): Boolean {
         var failures = 0
+        var lastRecoverNs: Long? = null
         while (coroutineContext.isActive) {
             if (player.writeBlocking(pcm, 0, length)) return true
             failures++
@@ -928,7 +1065,14 @@ internal class ReverseLink(
             // 取消后不能再重建：否则 teardown 的 player.stop() 与新 track
             // 的创建/路由切换交错，新建的 track 无人释放、MODE_IN_COMMUNICATION 不恢复。
             coroutineContext.ensureActive()
-            if (!player.recover()) delay(100) else delay(20)
+            val nowNs = System.nanoTime()
+            if (shouldAttemptRecover(lastRecoverNs, nowNs)) {
+                lastRecoverNs = nowNs
+                if (!player.recover()) delay(100) else delay(20)
+            } else {
+                // 两次重建之间给系统恢复时间，避免持续失败时每 20 ms 重建一次。
+                delay(20)
+            }
         }
         return false
     }
@@ -967,6 +1111,7 @@ internal class ReverseLink(
         // 之后 activeSsrc 不再变化，就再也不会重启播放协程，
         // 表现为"首次连接反向没声音，重连一次才好"。
         while (localPlayer == null && coroutineContext.isActive) {
+            publishReverseStats(clock(), null)
             delay(10)
             localPlayer = player
         }
@@ -991,7 +1136,7 @@ internal class ReverseLink(
         // 设备时钟采样复用同一个对象：每 ~10 ms 调一次，不能每次分配
         val clockTs = AudioTimestamp()
         var lastEpoch = -1L
-        var lastLatencyLog = 0L
+        var lastLatencyLog = -1L
         var latencyMs = 0
         // 阶跃吸收（方案 C）：与 Windows 端同一套判据与限额
         val step = Udp2CalProtocol.StepAbsorber()
@@ -1028,10 +1173,12 @@ internal class ReverseLink(
             var jbOverflow = 0L
             var arrivalNanos = -1L
             var head = 0L
-            var fecAllowed = false
+            var fecLen = 0
+            var statCounters: JitterCounters? = null
             var driftTargetMs = 0
             // 阶跃吸收的本 tick 结论（锁内决定，锁外记日志）
             var stepBefore = 0
+            var stepAfter = 0
             var stepWant = 0
             var stepSkipped = 0
             var stepTotal = 0L
@@ -1055,10 +1202,16 @@ internal class ReverseLink(
                 }
                 head = player.playbackHeadFrames()
                 // Android 没有独立 PCM 环：解码输出直接阻塞写进 AudioTrack，
-                // 所以"已解码未播完"的只有播放缓冲这一段，ring 恒为 0。
+                // 所以"已解码未播完"的只有播放缓冲这一段；这里把 AudioTrack
+                // 未播帧量同时作为 jitter 的 ring 与 pipe 语义传入（两者同值）。
                 // 生产节流因此天然由 writeBlocking 承担，水位只做缺口判定。
                 val pipeFrames = player.pendingFrames(head)
-                pipeMs = (pipeFrames * 1000L / Udp2CalProtocol.OPUS_SAMPLE_RATE).toInt()
+                pipeMs = framesToMsCeil(pipeFrames, Udp2CalProtocol.OPUS_SAMPLE_RATE)
+                // 水位快照必须与 pipeFrames 同一时刻、在裁剪与 pull **之前**取值：
+                // pull 会把待消费的一帧移出 jb，之后读 jb.waterMs() 会恒少一帧
+                // （10 ms），漂移控制稳态把真实水位钉在 target + 10 ms 之上。
+                jbWaterMs = jitter.waterMs()
+                waterMs = jbWaterMs + pipeMs
 
                 // 可听点必须用**裁剪前**的播放头快照：trim 会推进 nextTs，
                 // 用裁剪后的值会把可听时间戳高估 trim 帧数，延迟显示偏小。
@@ -1111,6 +1264,12 @@ internal class ReverseLink(
                     }
                 }
                 stepTotal = jitter.stepTrims
+                // [Step] 日志的 after 总水位：裁剪循环结束后、`pull` 之前读取，
+                // 与 before 同为「占槽 + pipe」口径（对齐 Windows `after_total`）；
+                // 仅作诊断，漂移/欠载仍用裁剪前的 waterMs。
+                if (stepWant > 0) {
+                    stepAfter = jitter.occupancyMs() + pipeMs
+                }
 
                 // Android 没有独立 PCM 环：pendingFrames 就是"已提交、未播出"的
                 // 全部余量，用它做 PLC 截止判据（设备缓冲不是固定延迟）。
@@ -1121,19 +1280,33 @@ internal class ReverseLink(
                 // 为时间线推进过而允许 FEC，重复解码同一包。
                 val pullTs = jitter.nextTs
                 code = jitter.pull(pipeMs, pipeMs, payload)
-                fecAllowed = isFecAllowedForPull(code, pullTs, jitter.nextTs)
+                // FEC 前瞻必须与 pull 在同一把 linkLock 内完成：锁外再次加锁
+                // 期间网络线程可能 rebase/reset，会把新时间线的包当作旧帧 LBRR。
+                if (code == Udp2CalProtocol.Pull.PLC &&
+                    isFecAllowedForPull(code, pullTs, jitter.nextTs)
+                ) {
+                    fecLen = jitter.peek(fecPayload)
+                }
                 // 可听点之前还压着的媒体量（设备帧 → 媒体样本要用当前比率换算）
                 val queuedMedia = (pipeFrames.toDouble() * resampler.ratio).toLong()
                 val audibleTs = (playTs - queuedMedia).coerceAtLeast(0L)
                 // 延迟估算：可听点那一帧是多久以前到达的
                 arrivalNanos = jitter.arrivalNanosAt(audibleTs)
-                // 单一口径水位：抖动缓冲 + 解码/播放缓冲（声卡已接手的那段）
-                jbWaterMs = jitter.waterMs()
-                waterMs = jbWaterMs + pipeMs
                 jbPlaying = jitter.playing
                 pulledLen = jitter.pulledLength
+                if (activeSsrc != 0 &&
+                    reverseStatsWindowDue(reverseStatsWindowStartMs, nowMono)
+                ) {
+                    statCounters = readJitterCounters()
+                }
             } finally {
                 linkLock.unlock()
+            }
+
+            // 无包期接收协程阻塞在 receive 上，由播放循环 tick 按单调钟继续
+            // 发布统计（空闲超时归零）；有包期与接收循环互斥推进同一窗口。
+            if (activeSsrc != 0 && coroutineContext.isActive) {
+                publishReverseStats(nowMono, statCounters)
             }
 
             // 欠载判定：本次 tick 是 PLC/静音，或可播放总水位已触底（≤1 帧）。
@@ -1147,7 +1320,19 @@ internal class ReverseLink(
             if (!needReset) {
                 for (i in 0 until trimN) {
                     val len = trimLens[i]
-                    if (len >= 0) dec.decode(trimPayloads[i], 0, len, pcm) else dec.plc(pcm)
+                    val produced = if (len >= 0) {
+                        concealDecode(dec.decode(trimPayloads[i], 0, len, pcm)) {
+                            dec.plc(pcm)
+                        }
+                    } else {
+                        dec.plc(pcm)
+                    }
+                    decodeFailureRun =
+                        nextDecoderFailureCount(decodeFailureRun, produced > 0)
+                    if (decoderNeedsRebuild(decodeFailureRun)) {
+                        logE("反向解码/PLC 连续 $decodeFailureRun 帧失败，重建解码器")
+                        return PlaybackExit.DECODER_FAILED
+                    }
                 }
             }
 
@@ -1170,7 +1355,8 @@ internal class ReverseLink(
             }
 
             // 阶跃吸收的日志（锁外：Log 会走 binder）。水位一律用**总水位**
-            // （jitter + pipe）口径，与判据一致；限额分支每 60 s 窗口只放行一条：
+            // （占槽 + pipe）口径，与判据一致；before 在裁剪前、after 在裁剪
+            // 循环后 `pull` 前读取（与 Windows 同口径）；限额分支每 60 s 窗口只放行一条：
             // 被压制时水位不会自己降下来，不节流就是 ≈200 条/秒。
             if (stepWant > 0) {
                 if (stepLimited) {
@@ -1185,7 +1371,7 @@ internal class ReverseLink(
                     logI(
                         "[Step] 阶跃吸收：整帧跳 $stepSkipped / $stepWant 帧" +
                             "（${stepSkipped * Udp2CalProtocol.OPUS_FRAME_MS}ms），" +
-                            "水位 ${stepBefore}→${waterMs}ms，累计 $stepTotal 帧"
+                            "水位 ${stepBefore}→${stepAfter}ms，累计 $stepTotal 帧"
                     )
                 }
             }
@@ -1237,9 +1423,8 @@ internal class ReverseLink(
             if (arrivalNanos > 0L) {
                 val ageMs = ((System.nanoTime() - arrivalNanos) / 1_000_000L).toInt()
                 latencyMs = ageMs.coerceAtLeast(0)
-                val now = System.currentTimeMillis()
-                if (now - lastLatencyLog >= 10_000) {
-                    lastLatencyLog = now
+                if (lastLatencyLog < 0L || nowMono - lastLatencyLog >= 10_000L) {
+                    lastLatencyLog = nowMono
                     // 音频线程只快照数值；字符串格式化与 Log（binder）移到后台。
                     val sLatency = latencyMs
                     val sWater = waterMs
@@ -1272,10 +1457,11 @@ internal class ReverseLink(
 
             when (code) {
                 Udp2CalProtocol.Pull.PACKET -> {
-                    var n = dec.decode(payload, 0, pulledLen, pcm)
                     // 解码失败按丢包处理：本帧必须补上 PCM，否则 pull 已推进的
                     // 10 ms 与 AudioTrack 时间线会持续错位（Windows 同路径用 PLC）。
-                    if (n <= 0) n = dec.plc(pcm)
+                    var n = concealDecode(dec.decode(payload, 0, pulledLen, pcm)) {
+                        dec.plc(pcm)
+                    }
                     decodeFailureRun = nextDecoderFailureCount(decodeFailureRun, n > 0)
                     if (decoderNeedsRebuild(decodeFailureRun)) {
                         logE("反向解码连续 $decodeFailureRun 帧失败，重建解码器")
@@ -1306,15 +1492,6 @@ internal class ReverseLink(
                     // 现场最常见的就是"包没丢、只是来晚了"（AP 攒批/省电）：
                     // 一次 >100 ms 的停顿会连丢 3 帧，以前全 PLC，听起来就是
                     // 一下音量塌陷。判据与 windows/src/session/audio.rs 同源。
-                    var fecLen = 0
-                    linkLock.lock()
-                    try {
-                        if (fecAllowed) {
-                            fecLen = jitter.peek(fecPayload)
-                        }
-                    } finally {
-                        linkLock.unlock()
-                    }
                     var n = if (fecLen > 0) dec.decodeFec(fecPayload, 0, fecLen, pcm) else -1
                     if (n > 0) {
                         fecFrames++

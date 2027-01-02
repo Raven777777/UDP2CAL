@@ -16,11 +16,40 @@ val signingProps = Properties().apply {
 }
 
 fun signingValue(key: String, env: String): String? =
-    (signingProps.getProperty(key) ?: System.getenv(env))?.trim()?.takeIf { it.isNotEmpty() }
+    listOfNotNull(
+        signingProps.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() },
+        System.getenv(env)?.trim()?.takeIf { it.isNotEmpty() },
+    ).firstOrNull()
 
-val releaseStoreFile = signingValue("RELEASE_STORE_FILE", "UDP2CAL_STORE_FILE")
-    ?.let { rootProject.file(it) }
-    ?.takeIf { it.exists() }
+// 只要提供了密钥库路径就视为“已配置”：路径不存在或口令/别名缺失必须直接报错，
+// 不能静默回落到 debug 签名（否则 release 能构建成功却被 CN=Android Debug 签名）。
+val releaseStorePath = signingValue("RELEASE_STORE_FILE", "UDP2CAL_STORE_FILE")
+val releaseStoreFile: File? = releaseStorePath?.let { raw ->
+    val file = rootProject.file(raw)
+    if (!file.isFile) {
+        throw GradleException(
+            "配置了发布密钥库但文件不存在：$raw（解析为 ${file.absolutePath}）；" +
+                "请检查 RELEASE_STORE_FILE / UDP2CAL_STORE_FILE（相对 android/ 目录）或清空该配置"
+        )
+    }
+    file
+}
+val releaseStorePassword = signingValue("RELEASE_STORE_PASSWORD", "UDP2CAL_STORE_PASSWORD")
+val releaseKeyAlias = signingValue("RELEASE_KEY_ALIAS", "UDP2CAL_KEY_ALIAS")
+val releaseKeyPassword = signingValue("RELEASE_KEY_PASSWORD", "UDP2CAL_KEY_PASSWORD")
+if (releaseStoreFile != null) {
+    val missing = buildList {
+        if (releaseStorePassword == null) add("RELEASE_STORE_PASSWORD / UDP2CAL_STORE_PASSWORD")
+        if (releaseKeyAlias == null) add("RELEASE_KEY_ALIAS / UDP2CAL_KEY_ALIAS")
+        if (releaseKeyPassword == null) add("RELEASE_KEY_PASSWORD / UDP2CAL_KEY_PASSWORD")
+    }
+    if (missing.isNotEmpty()) {
+        throw GradleException(
+            "配置了发布密钥库 ${releaseStoreFile.absolutePath} 但缺少必需字段：${missing.joinToString("、")}；" +
+                "请在 android/local.properties 或环境变量中补齐（空值视为未配置）"
+        )
+    }
+}
 
 /** android {} 块内无法直接访问 Project.logger，先取出来 */
 val scriptLogger = logger
@@ -150,6 +179,8 @@ val cargoBuildAndroidProtocol = tasks.register<Exec>("cargoBuildAndroidProtocol"
     // Android 15+ 的 16 KB 页设备要求 .so 的 LOAD 段按 16 KB 对齐
     encodedFlags += "-Clink-arg=-Wl,-z,max-page-size=16384"
     environment("CARGO_ENCODED_RUSTFLAGS", encodedFlags.joinToString("\u001f"))
+    // 固定到 protocol/target，避免用户全局 CARGO_TARGET_DIR 把产物移走而破坏任务输出声明
+    environment("CARGO_TARGET_DIR", File(protocolDir, "target").absolutePath)
     commandLine(cargoBuildArgs("--target", rustTriple))
 }
 
@@ -172,6 +203,8 @@ val cargoBuildHostProtocol = tasks.register<Exec>("cargoBuildHostProtocol") {
     inputs.files(protocolInputs)
     outputs.file(hostProtocolLib)
     workingDir = protocolDir
+    // 与交叉编译任务一致：忽略用户全局 CARGO_TARGET_DIR，产物固定回 protocol/target
+    environment("CARGO_TARGET_DIR", File(protocolDir, "target").absolutePath)
     commandLine(cargoBuildArgs())
 }
 
@@ -218,9 +251,9 @@ android {
         if (releaseStoreFile != null) {
             create("release") {
                 storeFile = releaseStoreFile
-                storePassword = signingValue("RELEASE_STORE_PASSWORD", "UDP2CAL_STORE_PASSWORD")
-                keyAlias = signingValue("RELEASE_KEY_ALIAS", "UDP2CAL_KEY_ALIAS")
-                keyPassword = signingValue("RELEASE_KEY_PASSWORD", "UDP2CAL_KEY_PASSWORD")
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -267,8 +300,10 @@ android {
     lint {
         // lint 门禁重新启用：此前 checkReleaseBuilds/abortOnError 全关，
         // 正是清单里未使用权限、签名配置等问题没被拦下的原因
-        // 恢复"发布构建必跑 lint"；abortOnError 先保持非阻断，
-        // 待首次全绿后再改为 true 作为硬门禁
+        // 恢复"发布构建必跑 lint"；abortOnError 保持非阻断：
+        // 2027-01-02 实测 :app:lintRelease 仍有 3 个 Compose lint error
+        // （MainActivity LocalContext 强转 Activity、MainScreen/OpusSettingsScreen 用
+        // LocalContext.current 取资源），清零后再改为 true 作为硬门禁
         checkReleaseBuilds = true
         abortOnError = false
         warningsAsErrors = false

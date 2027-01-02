@@ -250,6 +250,7 @@ class LifecycleLogicTest {
                 isRunning = true,
                 connected = false,
                 reverseAudio = true,
+                bitrateKbps = 64f,
                 reverseBitrateKbps = 24f,
                 reverseJitter = "late",
                 errorRes = 0x7f001234,
@@ -274,6 +275,7 @@ class LifecycleLogicTest {
         assertFalse(v.isRunning)
         assertFalse(v.connected)
         assertFalse(v.reverseAudio)
+        assertEquals(0f, v.bitrateKbps)
         assertEquals(0f, v.reverseBitrateKbps)
         assertEquals("", v.reverseJitter)
         assertEquals(0, v.errorRes)
@@ -772,6 +774,151 @@ class LifecycleLogicTest {
         )
         assertFalse(gate2.run(listOf(worker2)))
         assertEquals(0, native2)
+    }
+
+    @Test
+    fun defaultRouteUnsafe_parksOnlyUnboundSessionsAndClearsOnNewIntentOrEnd() {
+        // 尚未绑定/连接中：不是未绑定会话，markDefaultRouteUnsafe 不生效
+        val s = WifiRecoveryState()
+        assertFalse(s.isUnboundSession())
+        assertFalse(s.markDefaultRouteUnsafe())
+        s.beginSessionIntent()
+        assertFalse(s.isUnboundSession())
+        assertFalse(s.markDefaultRouteUnsafe())
+        s.beginConnectAttempt()
+        assertFalse(s.markDefaultRouteUnsafe())
+
+        // 未绑定默认路由会话：park 后不得把事件塞进 lost
+        assertTrue(s.onConnected(null))
+        assertTrue(s.isUnboundSession())
+        assertTrue(s.markDefaultRouteUnsafe())
+        assertFalse(s.isUnboundSession())
+        assertFalse(s.bound)
+        assertNull(s.sessionNetwork)
+        assertTrue(s.waitingForWifi)
+        assertFalse(s.recoveryActive)
+        assertFalse(s.lastLossSwitched)
+        assertTrue(s.lostNetworks.isEmpty())
+        assertTrue(s.isWaitingSafeDefaultRoute())
+        // 幂等：已挂起时再次 mark 返回 false
+        assertFalse(s.markDefaultRouteUnsafe())
+
+        // 唤醒连接尝试期间仍标记为「不安全默认路由重试」，便于再次失败后重新挂起
+        s.beginConnectAttempt()
+        assertFalse(s.isWaitingSafeDefaultRoute())
+        assertTrue(s.isUnsafeDefaultAttempt())
+        assertTrue(s.onConnected(null))
+        assertFalse(s.isUnsafeDefaultAttempt())
+        assertFalse(s.isWaitingSafeDefaultRoute())
+        assertTrue(s.isUnboundSession())
+
+        // 重新 park 后：新会话意图 / endSession 必须清掉等待态
+        assertTrue(s.markDefaultRouteUnsafe())
+        assertTrue(s.isWaitingSafeDefaultRoute())
+        s.beginSessionIntent()
+        assertFalse(s.isWaitingSafeDefaultRoute())
+        assertFalse(s.isUnsafeDefaultAttempt())
+
+        s.beginConnectAttempt()
+        assertTrue(s.onConnected(null))
+        assertTrue(s.markDefaultRouteUnsafe())
+        s.endSession()
+        assertFalse(s.isWaitingSafeDefaultRoute())
+        assertFalse(s.isUnsafeDefaultAttempt())
+    }
+
+    @Test
+    fun defaultRouteUnsafe_neverParksWifiBoundSession() {
+        val s = WifiRecoveryState()
+        s.beginSessionIntent()
+        s.beginConnectAttempt()
+        assertTrue(s.onConnected("W"))
+        assertFalse(s.isUnboundSession())
+        assertFalse(s.markDefaultRouteUnsafe())
+        assertTrue(s.bound)
+        assertEquals("W", s.sessionNetwork)
+        assertFalse(s.waitingForWifi)
+        assertFalse(s.isWaitingSafeDefaultRoute())
+    }
+
+    @Test
+    fun markWaiting_resetsLastLossSwitched() {
+        val s = WifiRecoveryState()
+        s.beginSessionIntent()
+        s.beginConnectAttempt()
+        assertTrue(s.onConnected("A"))
+        // A 丢失且 B 在线：确已切换到新网络在重连
+        var available = setOf("B")
+        assertEquals(
+            WifiAction.RESTART,
+            s.markLost("A") { lost -> available.any { it !in lost } },
+        )
+        assertTrue(s.lastLossSwitched)
+
+        // B 也消失：ParkWait → markWaiting 必须重置，避免文案误报「网络已切换（重连中）」
+        s.beginConnectAttempt()
+        available = emptySet()
+        assertEquals(
+            RecoveryFailure.ParkWait,
+            s.onRecoveryConnectFailure(isAvailable = false),
+        )
+        s.markWaiting()
+        assertTrue(s.waitingForWifi)
+        assertFalse(s.lastLossSwitched)
+    }
+
+    @Test
+    fun defaultRouteUnsafe_waitingAfterRetryFailure_stillWakesOnSafeDefaultRoute() {
+        val s = WifiRecoveryState()
+        s.beginSessionIntent()
+        s.beginConnectAttempt()
+        assertTrue(s.onConnected(null))
+        assertTrue(s.markDefaultRouteUnsafe())
+        // 安全默认路由唤醒后的重试（beginConnectAttempt 保留 unsafeDefaultParked）
+        s.beginConnectAttempt()
+        assertTrue(s.isUnsafeDefaultAttempt())
+        // 模拟重试失败进入等待：waitingForWifi=true、recoveryActive=true，且丢失集合可能混入
+        val waitAction = s.markLost("W2") { false }
+        assertEquals(WifiAction.PARK_WAIT, waitAction)
+        s.markWaiting()
+        assertTrue(s.waitingForWifi)
+        assertTrue(s.recoveryActive)
+        // 处于等待即应被安全默认路由唤醒（不再因 !recoveryActive 拒绝）
+        assertTrue(s.isWaitingSafeDefaultRoute())
+
+        // 唤醒后的连接尝试恢复未绑定默认路由语义：清掉误入的 Wi-Fi 恢复态与丢失集合
+        s.beginConnectAttempt()
+        assertFalse(s.isWaitingSafeDefaultRoute())
+        assertTrue(s.isUnsafeDefaultAttempt())
+        assertFalse(s.isRecoveringConnectFailure())
+        assertTrue(s.lostNetworks.isEmpty())
+        assertTrue(s.onConnected(null))
+        assertFalse(s.isUnsafeDefaultAttempt())
+        assertTrue(s.isUnboundSession())
+    }
+
+    @Test
+    fun evaluateUnboundSessionUnsafe_table() {
+        assertTrue(evaluateUnboundSessionUnsafe(unsafeRoute = true, hasNewCapture = true, isUnboundSession = true))
+        assertFalse(evaluateUnboundSessionUnsafe(unsafeRoute = false, hasNewCapture = true, isUnboundSession = true))
+        assertFalse(evaluateUnboundSessionUnsafe(unsafeRoute = true, hasNewCapture = false, isUnboundSession = true))
+        assertFalse(evaluateUnboundSessionUnsafe(unsafeRoute = true, hasNewCapture = true, isUnboundSession = false))
+    }
+
+    @Test
+    fun rollbackStartErrorRes_distinguishesPermissionFailure() {
+        assertEquals(
+            com.udp2cal.app.R.string.error_mic_init_denied,
+            rollbackStartErrorRes(micPermissionGranted = false, permissionFailure = false),
+        )
+        assertEquals(
+            com.udp2cal.app.R.string.error_mic_init_denied,
+            rollbackStartErrorRes(micPermissionGranted = true, permissionFailure = true),
+        )
+        assertEquals(
+            com.udp2cal.app.R.string.error_unknown,
+            rollbackStartErrorRes(micPermissionGranted = true, permissionFailure = false),
+        )
     }
 
     @Test

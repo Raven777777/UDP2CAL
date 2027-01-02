@@ -63,8 +63,16 @@ class MainActivity : ComponentActivity() {
     /** 麦克风权限被拒（Compose 侧据此弹窗） */
     private val permissionDenied = mutableStateOf(false)
 
-    /** 本次进程是否已发起过电池优化白名单申请（避免 onResume 反复弹系统确认页） */
-    private var batteryPromptRequested = false
+    /** 已点击「去设置」跳到系统设置；返回时若麦克风已授权需补跑通知/电池权限流程 */
+    private var awaitingSettingsReturn = false
+
+    companion object {
+        /** 本次进程是否已启动过通知/电池权限流程（避免 onResume / Activity 重建重复触发） */
+        @Volatile private var notifFlowStarted = false
+
+        /** 本次进程是否已发起过电池优化白名单申请（避免 onResume / Activity 重建反复弹系统确认页） */
+        @Volatile private var batteryPromptRequested = false
+    }
 
     /**
      * 息屏后 Doze/国产 ROM 可能掐断 UDP 心跳：启动时随录音/通知权限一起申请加入电池优化白名单。
@@ -107,6 +115,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openAppSettings() {
+        awaitingSettingsReturn = true
         try {
             startActivity(
                 Intent(
@@ -115,16 +124,25 @@ class MainActivity : ComponentActivity() {
                 )
             )
         } catch (_: Exception) {
+            awaitingSettingsReturn = false
         }
     }
 
     override fun onResume() {
         super.onResume()
         // 用户从系统设置返回后重新判定麦克风权限
-        if (permissionDenied.value &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        ) {
+        val micGranted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val wasDenied = permissionDenied.value
+        val returningFromSettings = awaitingSettingsReturn
+        awaitingSettingsReturn = false
+        if (wasDenied && micGranted) {
             permissionDenied.value = false
+        }
+        // 「去设置」路径在点击时已清 permissionDenied，旧条件不会触发；
+        // 用独立标志补跑通知/电池权限流程，且每个进程只启动一次。
+        if (shouldStartNotifFlow(micGranted, notifFlowStarted, returningFromSettings, wasDenied)) {
             requestNotifIfNeeded()
         }
     }
@@ -237,6 +255,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun doStart(ip: String, port: Int) {
+        // 未授权麦克风时不得启动采集/前台服务：API 34+ 的 microphone 前台服务类型
+        // 缺 RECORD_AUDIO 会在 startForeground 抛 SecurityException。直接引导授权，
+        // 不调用 startService（避免无意义的服务启动与回滚提示）。
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
         Prefs.targetIp = ip; Prefs.targetPort = port
 
         val action = {
@@ -250,6 +277,8 @@ class MainActivity : ComponentActivity() {
     private fun doStop() {pendingStart = null; captureService?.stopCapture(); stopService(Intent(this, CaptureService::class.java))}
 
     private fun requestNotifIfNeeded() {
+        if (notifFlowStarted) return
+        notifFlowStarted = true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -267,3 +296,16 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 }
+
+/**
+ * 是否应补启动通知/电池权限流程（纯逻辑，便于 JVM 单测）：
+ * 麦克风权限已授予、流程尚未在本进程启动，且本次 onResume 来自授权返回
+ * （「去设置」返回，或权限被拒后重新授权）。
+ */
+internal fun shouldStartNotifFlow(
+    micGranted: Boolean,
+    notifFlowStarted: Boolean,
+    awaitingSettingsReturn: Boolean,
+    micPermissionDenied: Boolean,
+): Boolean = micGranted && !notifFlowStarted &&
+    (awaitingSettingsReturn || micPermissionDenied)

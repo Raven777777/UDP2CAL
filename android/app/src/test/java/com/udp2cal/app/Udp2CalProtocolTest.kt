@@ -86,7 +86,7 @@ class Udp2CalProtocolTest {
     fun controlHeader_matchesSpecVectorB4() {
         val packet = Udp2CalProtocol.buildControl(
             Udp2CalProtocol.TYPE_CONNECT, deviceId, ByteArray(15)
-        )
+        )!!
         val expected = bytes(
             0x03, 0x00, 0x01, 0x00, 0x0F, 0x00, 0x00,
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
@@ -212,6 +212,53 @@ class Udp2CalProtocolTest {
     }
 
     @Test
+    fun connectPayload_validatesU16PortAndBitrateRange() {
+        // JNI `u16_arg` 只接受 0..=65535：越界必须 isValid()==false 且 encode()==null，
+        // 不能出现 isValid()==true 而 encode() 返回 null 的不一致。
+        for (badPort in intArrayOf(-1, 0x10000, Int.MIN_VALUE, Int.MAX_VALUE)) {
+            val p = Udp2CalProtocol.ConnectPayload(badPort, 1)
+            assertFalse("reversePort=$badPort 应非法", p.isValid())
+            assertNull("reversePort=$badPort 编码应为 null", p.encode())
+        }
+        for (badBitrate in intArrayOf(-1, 0x10000, Int.MIN_VALUE, Int.MAX_VALUE)) {
+            val p = Udp2CalProtocol.ConnectPayload(1, 1, bitrateKbps = badBitrate)
+            assertFalse("bitrateKbps=$badBitrate 应非法", p.isValid())
+            assertNull("bitrateKbps=$badBitrate 编码应为 null", p.encode())
+        }
+        // 边界合法值
+        for (good in intArrayOf(0, 1, 65535)) {
+            val p = Udp2CalProtocol.ConnectPayload(good, 1, bitrateKbps = good)
+            assertTrue("reversePort/bitrate=$good 应合法", p.isValid())
+            val encoded = p.encode()
+            assertNotNull(encoded)
+            assertEquals(Udp2CalProtocol.CONNECT_PAYLOAD_SIZE, encoded!!.size)
+        }
+    }
+
+    @Test
+    fun connectPayload_validatesOpusFlagsByteRange() {
+        // JNI `u8_arg` 只接受 0..=255：256（0x100）虽满足保留位掩码为 0，也必须判非法，
+        // 不能出现 isValid()==true 而 encode() 抛错/返回 null 的不一致。
+        for (bad in intArrayOf(-1, 0x100, 0x101, Int.MIN_VALUE, Int.MAX_VALUE)) {
+            val p = Udp2CalProtocol.ConnectPayload(1, 1, opusFlags = bad)
+            assertFalse("opusFlags=$bad 应非法", p.isValid())
+            assertNull("opusFlags=$bad 编码应为 null", p.encode())
+        }
+        // 保留位非 0 仍非法（既有语义）
+        for (bad in intArrayOf(0x10, 0xF0, 0x11)) {
+            assertFalse("opusFlags=$bad 保留位非 0 应非法", Udp2CalProtocol.ConnectPayload(1, 1, opusFlags = bad).isValid())
+        }
+        // 0 与 0x0F（全部已知标志位）合法
+        for (good in intArrayOf(0, 0x0F)) {
+            val p = Udp2CalProtocol.ConnectPayload(1, 1, opusFlags = good)
+            assertTrue("opusFlags=$good 应合法", p.isValid())
+            val encoded = p.encode()
+            assertNotNull(encoded)
+            assertEquals(Udp2CalProtocol.CONNECT_PAYLOAD_SIZE, encoded!!.size)
+        }
+    }
+
+    @Test
     fun connectAckPayload_encodeRoundtripsAndRejectsInvalidParams() {
         val ack = Udp2CalProtocol.ConnectAckPayload(
             reverseSsrc = 0x11223344,
@@ -242,21 +289,42 @@ class Udp2CalProtocolTest {
     fun buildControl_requiresExactDeviceIdLength() {
         val payload = ByteArray(0)
         // 8 字节合法 ID：正常产出 15 字节控制头
-        assertTrue(
-            Udp2CalProtocol.buildControl(
-                Udp2CalProtocol.TYPE_DATA, deviceId, payload
-            ).isNotEmpty()
+        val ok = Udp2CalProtocol.buildControl(
+            Udp2CalProtocol.TYPE_DATA, deviceId, payload
         )
-        // 7 字节（短）与 9 字节（长）都必须被 JNI 拒绝，不能静默截断
-        assertTrue(
+        assertNotNull(ok)
+        assertTrue(ok!!.isNotEmpty())
+        // 7 字节（短）与 9 字节（长）都必须被 JNI 拒绝并返回 null，不能静默截断
+        assertNull(
             Udp2CalProtocol.buildControl(
                 Udp2CalProtocol.TYPE_DATA, ByteArray(7) { 1 }, payload
-            ).isEmpty()
+            )
         )
-        assertTrue(
+        assertNull(
             Udp2CalProtocol.buildControl(
                 Udp2CalProtocol.TYPE_DATA, ByteArray(9) { 1 }, payload
-            ).isEmpty()
+            )
+        )
+    }
+
+    @Test
+    fun buildControl_rejectsOutOfRangeTypeAndOversizedPayload() {
+        // Byte 0xFF 符号扩展成 -1：超出 Rust 的 u8 合法范围，必须返回 null
+        assertNull(Udp2CalProtocol.buildControl((-1).toByte(), deviceId, ByteArray(0)))
+        // 负载超过 CONTROL_MAX_PAYLOAD(512) 同样返回 null（不能伪造截断包）
+        assertNull(
+            Udp2CalProtocol.buildControl(
+                Udp2CalProtocol.TYPE_DATA, deviceId, ByteArray(Udp2CalProtocol.CONTROL_MAX_PAYLOAD + 1)
+            )
+        )
+        // 边界：恰好 512 字节负载仍合法
+        val max = Udp2CalProtocol.buildControl(
+            Udp2CalProtocol.TYPE_DATA, deviceId, ByteArray(Udp2CalProtocol.CONTROL_MAX_PAYLOAD)
+        )
+        assertNotNull(max)
+        assertEquals(
+            Udp2CalProtocol.CONTROL_HEADER_SIZE + Udp2CalProtocol.CONTROL_MAX_PAYLOAD,
+            max!!.size
         )
     }
 
@@ -275,7 +343,7 @@ class Udp2CalProtocolTest {
     fun controlHeader_rejectsMismatchedLength() {
         val packet = Udp2CalProtocol.buildControl(
             Udp2CalProtocol.TYPE_CONNECT, deviceId, ByteArray(15)
-        )
+        )!!
         assertNull(Udp2CalProtocol.parseControl(packet, packet.size - 1))
         assertNotNull(Udp2CalProtocol.parseControl(packet, packet.size))
 
@@ -292,12 +360,12 @@ class Udp2CalProtocolTest {
 
     @Test
     fun controlTypeZero_isNotKnown() {
-        val packet = Udp2CalProtocol.buildControl(Udp2CalProtocol.TYPE_DATA, deviceId, ByteArray(0))
+        val packet = Udp2CalProtocol.buildControl(Udp2CalProtocol.TYPE_DATA, deviceId, ByteArray(0))!!
         val hdr = Udp2CalProtocol.parseControl(packet, packet.size)!!
         assertEquals(0, hdr.msgType)
         assertFalse(hdr.isKnownType)
 
-        val reserved = Udp2CalProtocol.buildControl(9.toByte(), deviceId, ByteArray(0))
+        val reserved = Udp2CalProtocol.buildControl(9.toByte(), deviceId, ByteArray(0))!!
         assertFalse(Udp2CalProtocol.parseControl(reserved, reserved.size)!!.isKnownType)
     }
 
@@ -328,6 +396,51 @@ class Udp2CalProtocolTest {
         // M=0 时第二字节为 0x6F
         Udp2CalProtocol.writeRtpHeader(buf, 0, false, 1, 0, 1)
         assertEquals(0x6F, buf[1].toInt() and 0xFF)
+    }
+
+    @Test
+    fun writeRtpHeader_reportsFailureWithoutTouchingDest() {
+        val sentinel = 0x5A.toByte()
+        // dest 过短（不足 12 字节）
+        val shortDest = ByteArray(Udp2CalProtocol.RTP_HEADER_SIZE - 1) { sentinel }
+        assertFalse(
+            Udp2CalProtocol.writeRtpHeader(shortDest, 0, true, 1, 2, 3)
+        )
+        assertArrayEquals(ByteArray(shortDest.size) { sentinel }, shortDest)
+
+        // offset 为负
+        val negOffsetDest = ByteArray(20) { sentinel }
+        assertFalse(
+            Udp2CalProtocol.writeRtpHeader(negOffsetDest, -1, true, 1, 2, 3)
+        )
+        assertArrayEquals(ByteArray(20) { sentinel }, negOffsetDest)
+
+        // offset 越界（offset + 12 > dest.size）
+        val oobDest = ByteArray(20) { sentinel }
+        assertFalse(
+            Udp2CalProtocol.writeRtpHeader(oobDest, 20 - Udp2CalProtocol.RTP_HEADER_SIZE + 1, false, 1, 2, 3)
+        )
+        assertArrayEquals(ByteArray(20) { sentinel }, oobDest)
+
+        // 正常成功路径：返回 true，只覆盖目标区间
+        val okDest = ByteArray(20) { sentinel }
+        assertTrue(
+            Udp2CalProtocol.writeRtpHeader(okDest, 4, true, 0x1234, 0x4B0, 0xDEADBEEF.toInt())
+        )
+        for (i in 0 until 4) assertEquals(sentinel, okDest[i])
+        for (i in 16 until 20) assertEquals(sentinel, okDest[i])
+        val expected = bytes(
+            0x80, 0xEF, 0x12, 0x34, 0x00, 0x00, 0x04, 0xB0,
+            0xDE, 0xAD, 0xBE, 0xEF
+        )
+        assertArrayEquals(expected, okDest.copyOfRange(4, 16))
+    }
+
+    @Test
+    fun writeRtpHeader_succeedsAtExactFittingOffset() {
+        val dest = ByteArray(Udp2CalProtocol.RTP_HEADER_SIZE)
+        assertTrue(Udp2CalProtocol.writeRtpHeader(dest, 0, false, 1, 0, 1))
+        assertEquals(0x6F, dest[1].toInt() and 0xFF)
     }
 
     @Test

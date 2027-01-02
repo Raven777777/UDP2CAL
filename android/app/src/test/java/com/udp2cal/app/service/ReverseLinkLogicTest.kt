@@ -303,4 +303,168 @@ class ReverseLinkLogicTest {
         assertTrue(jitterCountersChanged(zero, withLate))
         assertTrue(jitterCountersChanged(withLate, zero))
     }
+
+    // ── 模块 4：水位口径（向上取整 + pull 前快照） ──
+
+    @Test
+    fun framesToMsCeil_roundsUpAtWaterBoundaries() {
+        val rate = Udp2CalProtocol.OPUS_SAMPLE_RATE
+        assertEquals(0, framesToMsCeil(0, rate))
+        assertEquals(1, framesToMsCeil(1, rate))
+        assertEquals(10, framesToMsCeil(480, rate))
+        assertEquals(20, framesToMsCeil(960, rate))
+        assertEquals(21, framesToMsCeil(961, rate))
+        // 1919 帧 @48k = 39.98 ms：向下取整会绕过 DECODE_LIMIT_MS=40 再写一帧
+        assertEquals(40, framesToMsCeil(1919, rate))
+        assertEquals(40, framesToMsCeil(1920, rate))
+        assertEquals(41, framesToMsCeil(1921, rate))
+        assertEquals(0, framesToMsCeil(-5, rate))
+    }
+
+    @Test
+    fun realJitterBuffer_waterMsDropsOneFrameAfterPull() {
+        val jb = Udp2CalProtocol.JitterBuffer()
+        val out = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)
+        val payload = byteArrayOf(1)
+        try {
+            jb.setStartPrebufferMs(Udp2CalProtocol.JITTER_START_MS)
+            for (i in 0 until 4) {
+                assertTrue(jb.insert(i, i * 480L, i == 0, payload, 0, 1))
+            }
+            val beforePull = jb.waterMs()
+            assertEquals(Udp2CalProtocol.Pull.PACKET, jb.pull(0, 0, out))
+            val afterPull = jb.waterMs()
+            // 同一时刻快照必须取 pull 前的值；pull 后读会恒少一帧（10 ms）
+            assertEquals(40, beforePull)
+            assertEquals(30, afterPull)
+            assertEquals(10, beforePull - afterPull)
+        } finally {
+            jb.close()
+        }
+    }
+
+    // ── 模块 4：FEC 前瞻与 pull 同锁语义 ──
+
+    @Test
+    fun realJitterBuffer_peekAfterPlc_readsNextPacketWithoutConsuming() {
+        val jb = Udp2CalProtocol.JitterBuffer()
+        val out = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)
+        val payload = byteArrayOf(1)
+        try {
+            jb.setStartPrebufferMs(Udp2CalProtocol.JITTER_START_MS)
+            for (i in 0 until 4) {
+                assertTrue(jb.insert(i, i * 480L, i == 0, payload, 0, 1))
+            }
+            repeat(4) { assertEquals(Udp2CalProtocol.Pull.PACKET, jb.pull(0, 0, out)) }
+            assertTrue(jb.insert(4, 2400L, false, payload, 0, 1))
+            val before = jb.nextTs
+            assertEquals(Udp2CalProtocol.Pull.PLC, jb.pull(0, 0, out))
+            assertTrue(isFecAllowedForPull(Udp2CalProtocol.Pull.PLC, before, jb.nextTs))
+            val peekOut = ByteArray(Udp2CalProtocol.OPUS_MAX_PAYLOAD)
+            assertEquals(1, jb.peek(peekOut))
+            assertEquals(1.toByte(), peekOut[0])
+            // peek 不消费：下一次 pull 仍取到同一个真实包
+            assertEquals(Udp2CalProtocol.Pull.PACKET, jb.pull(0, 0, out))
+            assertEquals(1, jb.pulledLength)
+        } finally {
+            jb.close()
+        }
+    }
+
+    // ── 模块 4：反向码率/抖动统计（单调窗口 + 空闲归零） ──
+
+    @Test
+    fun reverseStats_monotonicWindow_neverNegativeOrNaN() {
+        assertEquals(0f, reverseBitrateKbps(0, 1000), 0.0f)
+        assertEquals(0f, reverseBitrateKbps(16000, 0), 0.0f)
+        assertEquals(0f, reverseBitrateKbps(16000, -5), 0.0f)
+        assertEquals(128f, reverseBitrateKbps(16000, 1000), 0.0f)
+        val zeroBytes = reverseStatValues(
+            bytes = 0,
+            windowMs = 1000,
+            lastAcceptedAt = 1000,
+            nowMono = 2000,
+            jitterSummary = "late 1",
+        )
+        assertEquals(0f, zeroBytes.bitrateKbps, 0.0f)
+        assertTrue(zeroBytes.bitrateKbps.isFinite())
+        assertEquals("late 1", zeroBytes.jitter)
+    }
+
+    @Test
+    fun reverseStats_idleTimeout_clearsBitrateAndJitter() {
+        val active = reverseStatValues(16000, 1000, 1000, 2000, "late 1")
+        assertEquals(128f, active.bitrateKbps, 0.0f)
+        assertEquals("late 1", active.jitter)
+
+        // 与最后 accepted 的间隔 == idleMs 仍算活跃，超过才归零
+        assertFalse(reverseStatIdle(1000, 1000 + REVERSE_STAT_IDLE_MS))
+        assertTrue(reverseStatIdle(1000, 1000 + REVERSE_STAT_IDLE_MS + 1))
+        val idle = reverseStatValues(
+            0, 1000, 1000, 1000 + REVERSE_STAT_IDLE_MS + 1, "late 1",
+        )
+        assertEquals(0f, idle.bitrateKbps, 0.0f)
+        assertEquals("", idle.jitter)
+        assertTrue(reverseStatIdle(0L, 9_999L))
+    }
+
+    @Test
+    fun reverseStatsWindowDue_treatsSentinelAsDueAndHonorsInterval() {
+        // -1 = 尚未建立窗口：即使 nowMono 很小也必须视为到期以进入锁内初始化
+        assertTrue(reverseStatsWindowDue(-1L, 0L))
+        assertTrue(reverseStatsWindowDue(-1L, 500L))
+        // 已有窗口：间隔未满不发布，满 1 s 才发布
+        assertFalse(reverseStatsWindowDue(1_000L, 1_500L))
+        assertFalse(reverseStatsWindowDue(1_000L, 1_999L))
+        assertTrue(reverseStatsWindowDue(1_000L, 2_000L))
+        assertTrue(reverseStatsWindowDue(1_000L, 2_001L))
+    }
+
+    // ── 模块 4：阶跃裁剪解码失败补 PLC + 失败计数 ──
+
+    @Test
+    fun concealDecode_fallsBackToPlcOnlyOnFailure() {
+        var plcCalls = 0
+        assertEquals(480, concealDecode(480) { plcCalls++; 123 })
+        assertEquals(0, plcCalls)
+        assertEquals(480, concealDecode(0) { plcCalls++; 480 })
+        assertEquals(1, plcCalls)
+        assertEquals(-1, concealDecode(-1) { plcCalls++; -1 })
+        assertEquals(2, plcCalls)
+    }
+
+    // ── 模块 4：DECODER_FAILED 收尾绑定代次/解码器身份 ──
+
+    private fun stubDecoder(): ReverseAudioDecoder = object : ReverseAudioDecoder {
+        override fun start(): Boolean = true
+        override fun decode(data: ByteArray, offset: Int, length: Int, out: ShortArray): Int = -1
+        override fun plc(out: ShortArray): Int = -1
+        override fun decodeFec(data: ByteArray, offset: Int, length: Int, out: ShortArray): Int = -1
+        override fun reset() {}
+        override fun stop() {}
+    }
+
+    @Test
+    fun decoderExitOwnership_bindsGenerationAndDecoderIdentity() {
+        val d1 = stubDecoder()
+        val d2 = stubDecoder()
+        assertTrue(decoderExitOwnsStatus(1, 1, d1, d1))
+        assertFalse(decoderExitOwnsStatus(1, 2, d1, d1))
+        assertFalse(decoderExitOwnsStatus(1, 1, d2, d1))
+        assertFalse(decoderExitOwnsStatus(1, 1, null, d1))
+    }
+
+    // ── 模块 4：写入失败重建退避 ──
+
+    @Test
+    fun writeRecoverBackoff_throttlesRepeatedRebuilds() {
+        val ns = 1_000_000_000L
+        assertTrue(shouldAttemptRecover(null, ns))
+        assertFalse(shouldAttemptRecover(ns, ns))
+        assertFalse(shouldAttemptRecover(ns, ns + WRITE_RECOVER_MIN_INTERVAL_NS - 1))
+        assertTrue(shouldAttemptRecover(ns, ns + WRITE_RECOVER_MIN_INTERVAL_NS))
+        // 单调钟回退（测试时钟重置）放行，不永久冻结重建
+        assertTrue(shouldAttemptRecover(ns, ns - 1))
+    }
+
 }

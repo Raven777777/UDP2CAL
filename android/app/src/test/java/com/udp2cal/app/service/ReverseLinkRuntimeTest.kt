@@ -264,6 +264,34 @@ class ReverseLinkRuntimeTest {
     }
 
     @Test(timeout = 10_000)
+    fun reverseStatsWindowStart_initialValueIsUnsetSentinel() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val link = ReverseLink(
+            context = null,
+            status = StatusBus(),
+            scope = scope,
+            rxDispatcher = Dispatchers.Unconfined,
+            playDispatcher = HoldingDispatcher(),
+            clock = { 0L },
+            decoderFactory = { FakeDecoder(startOk = true) },
+            waterTargetMsProvider = { 120 },
+            logError = { _, _ -> },
+            logWarn = {},
+            logInfo = {},
+        )
+        try {
+            // 初值必须与 clearBuffered 的 -1 哨兵一致：否则首个会话在建立窗口前
+            // 会以 0 为起点算出巨大的统计窗口并发布一次 ≈0 码率。
+            val field = ReverseLink::class.java.getDeclaredField("reverseStatsWindowStartMs")
+            field.isAccessible = true
+            assertEquals(-1L, field.getLong(link))
+        } finally {
+            scope.cancel()
+            link.closeNative()
+        }
+    }
+
+    @Test(timeout = 10_000)
     fun decoderStartFailure_neverReportsReverseAudioTrue() {
         val status = StatusBus()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

@@ -14,6 +14,31 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 
+/** 发现告警日志限频间隔：自动重扫约每 4 s 一轮，避免无 Wi-Fi/绑定失败时刷屏 */
+internal const val DISCOVERY_WARN_LOG_INTERVAL_MS = 60_000L
+
+/**
+ * 发现告警限频格式化（纯逻辑，便于 JVM 单测）：返回本次应记录的消息
+ * （窗口内有抑制时附带次数）；被限频时返回 null。
+ */
+internal fun rateLimitedLogMessage(
+    gate: RateLimitGate,
+    nowMs: Long,
+    message: String,
+): String? {
+    val suppressed = gate.acquire(nowMs) ?: return null
+    return if (suppressed > 0L) "$message（窗口内另抑制 $suppressed 次）" else message
+}
+
+/**
+ * 是否允许走未绑定默认路由的发现兜底（纯逻辑）：
+ * 只有没有任何 Wi-Fi 候选成功发出 DISCOVER_REQ，且默认路由已确认非蜂窝/非未知时允许。
+ */
+internal fun shouldAttemptUnboundDiscoveryFallback(
+    anyCandidateSent: Boolean,
+    defaultRouteUnsafe: Boolean,
+): Boolean = !anyCandidateSent && !defaultRouteUnsafe
+
 /**
  * 局域网发现（v3）
  *
@@ -34,6 +59,21 @@ object DiscoveryManager {
     private const val BROADCAST_PORT = Udp2CalProtocol.DISCOVER_PORT
     private const val RECEIVE_TIMEOUT_MS = 500L
     private const val DISCOVERY_ATTEMPTS = 3
+    /** DISCOVER_REQ 构造失败日志限频间隔：避免每次自动扫描都刷屏 */
+    private const val BUILD_FAILURE_LOG_INTERVAL_MS = 60_000L
+
+    /** 上次记录 DISCOVER_REQ 构造失败日志的时刻（单调钟毫秒；null = 尚未记录） */
+    @Volatile private var lastBuildFailureLogAt: Long? = null
+
+    private val noCandidateLogGate = RateLimitGate(DISCOVERY_WARN_LOG_INTERVAL_MS)
+    private val bindFailureLogGate = RateLimitGate(DISCOVERY_WARN_LOG_INTERVAL_MS)
+    private val sendTargetFailureLogGate = RateLimitGate(DISCOVERY_WARN_LOG_INTERVAL_MS)
+    private val sendAllFailedLogGate = RateLimitGate(DISCOVERY_WARN_LOG_INTERVAL_MS)
+    private val allCandidatesFailedLogGate = RateLimitGate(DISCOVERY_WARN_LOG_INTERVAL_MS)
+    private val unsafeFallbackLogGate = RateLimitGate(DISCOVERY_WARN_LOG_INTERVAL_MS)
+    private val scanFailureLogGate = RateLimitGate(DISCOVERY_WARN_LOG_INTERVAL_MS)
+
+    private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
 
     private val LIMITED_BROADCAST_V4: InetAddress =
         InetAddress.getByName("255.255.255.255")
@@ -43,8 +83,22 @@ object DiscoveryManager {
         val ip: String,
         val port: Int,
         val deviceId: ByteArray,
-        val deviceName: String
+        val deviceName: String,
+        /** 命中 PC 的 Wi-Fi 候选网络句柄（`Network.networkHandle`）；0 = 默认路由兜底/未指定 */
+        val networkHandle: Long = 0L,
     )
+
+    /** try/catch 包住 android.util.Log：JVM 单测中 Log 是未实现桩（调用抛异常）。 */
+    private fun safeLogW(msg: String) {
+        try {
+            Log.w(TAG, msg)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun warnRateLimited(gate: RateLimitGate, msg: String) {
+        rateLimitedLogMessage(gate, monotonicNowMs(), msg)?.let(::safeLogW)
+    }
 
     /**
      * 由 IPv4 地址与前缀长度计算子网定向广播地址（如 192.168.1.10/24 → 192.168.1.255）。
@@ -88,44 +142,67 @@ object DiscoveryManager {
         val reqPacket = Udp2CalProtocol.buildControl(
             Udp2CalProtocol.TYPE_DISCOVER_REQ, deviceId, ByteArray(0)
         )
+        if (reqPacket == null) {
+            // 构造失败（msgType/deviceId 非法或 native 拒绝）：不得发 0 字节数据报
+            val now = monotonicNowMs()
+            val last = lastBuildFailureLogAt
+            if (last == null || now - last >= BUILD_FAILURE_LOG_INTERVAL_MS) {
+                lastBuildFailureLogAt = now
+                safeLogW("DISCOVER_REQ 控制包构造失败，跳过发现")
+            }
+            return@withContext results
+        }
 
         val candidates = WifiNetworkBinder.candidateNetworks()
         if (candidates.isEmpty()) {
-            Log.w(TAG, "未找到 Wi-Fi 候选网络，使用系统默认路由发现")
+            warnRateLimited(noCandidateLogGate, "未找到 Wi-Fi 候选网络")
         }
-        var boundAttempted = false
+        var sentOnAnyCandidate = false
         for (network in candidates) {
             currentCoroutineContext().ensureActive()
-            val bound = scanWithSocket(
+            val sent = scanWithSocket(
                 network = network,
                 reqPacket = reqPacket,
                 targets = targetsForNetwork(network),
                 results = results,
             )
-            if (bound) boundAttempted = true
-            if (results.isNotEmpty()) return@withContext results
+            if (sent) sentOnAnyCandidate = true
+            if (results.isNotEmpty()) return@withContext dedupeAndSortResults(results)
         }
 
-        // 没有任何 Wi-Fi 候选成功绑定（无 Wi-Fi 或全部绑定失败）时兜底默认路由。
-        // 若已绑定的 Wi-Fi 扫描过则不再走可能落到 VPN/蜂窝的默认路由。
-        if (!boundAttempted) {
+        // 仅当没有任何 Wi-Fi 候选真正发出发现请求（无 Wi-Fi、全部绑定失败或全部发送
+        // 失败）时才兜底系统默认路由；默认路由为蜂窝/无法确认时同样跳过，避免发现落到
+        // 移动数据。已成功发送过的 Wi-Fi 路径不再叠加可能走 VPN/蜂窝的默认路由。
+        if (!sentOnAnyCandidate) {
             if (candidates.isNotEmpty()) {
-                Log.w(TAG, "所有 Wi-Fi 候选网络绑定失败，回退系统默认路由发现")
+                warnRateLimited(
+                    allCandidatesFailedLogGate,
+                    "所有 Wi-Fi 候选网络未能成功发送发现请求，尝试回退系统默认路由",
+                )
             }
-            currentCoroutineContext().ensureActive()
-            scanWithSocket(
-                network = null,
-                reqPacket = reqPacket,
-                targets = unboundTargets(),
-                results = results,
-            )
+            val defaultRouteUnsafe = WifiNetworkBinder.isCellularDefault()
+            if (shouldAttemptUnboundDiscoveryFallback(sentOnAnyCandidate, defaultRouteUnsafe)) {
+                currentCoroutineContext().ensureActive()
+                scanWithSocket(
+                    network = null,
+                    reqPacket = reqPacket,
+                    targets = unboundTargets(),
+                    results = results,
+                )
+            } else {
+                warnRateLimited(
+                    unsafeFallbackLogGate,
+                    "默认路由为蜂窝或无法确认，跳过未绑定默认路由发现兜底",
+                )
+            }
         }
-        return@withContext results
+        return@withContext dedupeAndSortResults(results)
     }
 
     /**
      * 在一个绑定（或未绑定）socket 上完成 3 轮「发送所有目标 → 收 500ms 回复」。
-     * 返回是否成功绑定到指定网络（未绑定兜底视为 true）。
+     * 返回该 socket 是否**真正成功发出过**至少一个发现请求：绑定失败或全部发送失败
+     * 均为 false，供调用方决定是否继续尝试/回退默认路由。
      */
     private suspend fun scanWithSocket(
         network: Network?,
@@ -134,16 +211,17 @@ object DiscoveryManager {
         results: MutableList<DiscoverResult>,
     ): Boolean {
         var socket: DatagramSocket? = null
-        var bound = network == null
+        var sentAnyTotal = false
         try {
             socket = DatagramSocket()
             socket.broadcast = true
+            var networkHandle = 0L
             if (network != null) {
                 if (!WifiNetworkBinder.bind(socket, network)) {
-                    Log.w(TAG, "发现 socket 绑定 Wi-Fi 网络失败")
+                    warnRateLimited(bindFailureLogGate, "发现 socket 绑定 Wi-Fi 网络失败")
                     return false
                 }
-                bound = true
+                networkHandle = WifiNetworkBinder.handleOfNetwork(network)
             }
 
             repeat(DISCOVERY_ATTEMPTS) { attempt ->
@@ -157,14 +235,21 @@ object DiscoveryManager {
                         sentAny = true
                     } catch (e: Exception) {
                         if (attempt == 0) {
-                            Log.w(TAG, "发现请求发送失败 target=$target: ${e.message}")
+                            warnRateLimited(
+                                sendTargetFailureLogGate,
+                                "发现请求发送失败 target=$target: ${e.message}",
+                            )
                         }
                     }
                 }
                 if (!sentAny) {
-                    Log.w(TAG, "发现请求全部发送失败（targets=${targets.size}）")
-                    return bound
+                    warnRateLimited(
+                        sendAllFailedLogGate,
+                        "发现请求全部发送失败（targets=${targets.size}）",
+                    )
+                    return sentAnyTotal
                 }
+                sentAnyTotal = true
 
                 val deadlineNs = System.nanoTime() + RECEIVE_TIMEOUT_MS * 1_000_000L
                 val recvBuf = ByteArray(1024)
@@ -178,19 +263,19 @@ object DiscoveryManager {
                     try {
                         val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
                         socket.receive(recvPacket)
-                        handleReply(recvBuf, recvPacket, results)
+                        handleReply(recvBuf, recvPacket, results, networkHandle)
                     } catch (_: SocketTimeoutException) {
                         break
                     }
                 }
             }
-            return bound
+            return sentAnyTotal
         } catch (e: CancellationException) {
             // 自动扫描在切后台/启动服务时会被取消：不能被下面的网络异常兜底吞掉
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "发现扫描失败: ${e.message}")
-            return bound
+            warnRateLimited(scanFailureLogGate, "发现扫描失败: ${e.message}")
+            return sentAnyTotal
         } finally {
             socket?.close()
         }
@@ -200,23 +285,41 @@ object DiscoveryManager {
         recvBuf: ByteArray,
         recvPacket: DatagramPacket,
         results: MutableList<DiscoverResult>,
+        networkHandle: Long,
     ) {
         val len = recvPacket.length
         val hdr = Udp2CalProtocol.parseControl(recvBuf, len) ?: return
         if (hdr.msgType != Udp2CalProtocol.TYPE_DISCOVER_REPLY.toInt()) return
 
         val pcIp = recvPacket.address?.hostAddress ?: return
-        if (results.any { it.ip == pcIp }) return
         // 规范 §5.6：DISCOVER_REPLY 源端口为 44043，且设备 ID 不得全零
         if (!isAcceptableDiscoverReply(recvPacket.port, hdr.deviceId)) return
+        // 同一设备只保留最先到达的一条（同设备多网卡/多候选网络回复不重复）
+        if (results.any { it.deviceId.contentEquals(hdr.deviceId) }) return
 
         val reply = Udp2CalProtocol.DiscoverReply.decode(
             recvBuf, Udp2CalProtocol.CONTROL_HEADER_SIZE, hdr.payloadLen
         ) ?: return
 
         results.add(
-            DiscoverResult(pcIp, reply.listenPort, hdr.deviceId, reply.deviceName)
+            DiscoverResult(pcIp, reply.listenPort, hdr.deviceId, reply.deviceName, networkHandle)
         )
+    }
+
+    /**
+     * 结果去重并稳定排序（纯逻辑）：同一 deviceId 只保留最先到达的一条
+     * （发现候选按优先顺序扫描，首选网络通常先回复），再按
+     * (deviceName 忽略大小写, ip, port) 排序，保证列表顺序可复现。
+     */
+    internal fun dedupeAndSortResults(results: List<DiscoverResult>): List<DiscoverResult> {
+        val seen = HashSet<String>()
+        return results
+            .filter { seen.add(Udp2CalProtocol.deviceIdToString(it.deviceId)) }
+            .sortedWith(
+                compareBy<DiscoverResult> { it.deviceName.lowercase() }
+                    .thenBy { it.ip }
+                    .thenBy { it.port }
+            )
     }
 
     /** 指定 Wi-Fi 网络的发现目标：受限广播 + 其 IPv4 网段的子网定向广播。 */

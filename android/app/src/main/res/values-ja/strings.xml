@@ -24,6 +24,7 @@
     <string name="test_tone_title">1 kHz テストトーン</string>
 
     <string name="opus_status_title">Opus エンコード状態</string>
+    <string name="settings_last_error">直近のエラー</string>
     <string name="opus_exclusive">● 専用接続</string>
     <string name="opus_not_connected">● 未接続</string>
     <string name="opus_mode">モード</string>
@@ -42,6 +43,7 @@
 
     <string name="reverse_title">逆方向 (PC→スマホ)</string>
     <string name="reverse_active">● アクティブ</string>
+    <string name="reverse_unavailable">● 逆方向オーディオは一時利用不可（自動再構築中）</string>
     <string name="reverse_bitrate">ビットレート</string>
     <string name="reverse_jitter">ジッターバッファ</string>
     <string name="reverse_bandwidth">音声帯域幅</string>
@@ -96,6 +98,7 @@
     <string name="notification_connected">接続済み</string>
     <string name="notification_waiting">接続待ち</string>
     <string name="notification_text">%1$s · %2$s · %3$s</string>
+    <string name="notification_stop">停止</string>
 
     <string name="source_mic_direct">MIC 直通</string>
     <string name="source_mic_direct_fallback">MIC 直通にフォールバック</string>
@@ -117,6 +120,7 @@
     <string name="error_mic_read">マイクの読み取りに失敗しました。キャプチャを再開してください</string>
     <string name="status_network_switched">ネットワークが切り替わりました（再接続中）</string>
     <string name="status_wifi_lost">Wi-Fi が切断されました（ネットワークの復帰を待機中）</string>
+    <string name="status_cellular_blocked">モバイルデータに切り替わりました（安全なネットワークを待機中）</string>
     <string name="status_disconnected_waiting">切断されました（再接続待ち）</string>
 
     <string name="jitter_late">遅延 %1$d</string>
